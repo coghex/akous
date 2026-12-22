@@ -24,9 +24,6 @@ cabal build all
 cabal test all
 ```
 
-There is no test suite yet. The change that adds one, or that alters these
-commands, updates this section.
-
 - **Automated checks are silent.** They render to memory or to a temporary
   file. Never open an audio device or play sound in a test, in CI or while
   checking your own work.
