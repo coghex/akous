@@ -46,6 +46,26 @@ perform config music effects blocks = do
             length output `shouldBe` (2 * audioFrames audio)
             pure (Result output (outputClamped rendering) (skippedEffects rendering))
 
+-- Exactly equal. Names the first difference, since comparing whole renders with
+-- shouldBe spends minutes describing a failure.
+same :: [Float] -> [Float] -> Expectation
+same actual expected = do
+    length actual `shouldBe` length expected
+    take 1 [(i, a, b) | (i, a, b) <- zip3 [0 :: Int ..] actual expected, castFloatToWord32 a /= castFloatToWord32 b]
+        `shouldBe` []
+
+sameResult :: Result -> Result -> Expectation
+sameResult actual expected = do
+    (clamped actual, skipped actual) `shouldBe` (clamped expected, skipped expected)
+    same (heard actual) (heard expected)
+
+-- One compressor on the music bus, and then on a group holding every instrument.
+compressing :: Compressor -> Music -> [Music]
+compressing compressor music =
+    [ music {musicBus = plainBus {musicCompressor = Just compressor}}
+    , music { musicChannels = [channel {channelGroup = Just 1} | channel <- musicChannels music]
+            , musicGroups = [Group Nothing (Just compressor) Nothing] } ]
+
 -- The plain sum of some instruments. The ceiling would hide what happens above
 -- full scale, so render at an eighth of the level and scale back, both exact.
 samples :: RenderSettings -> [Instrument] -> [Event] -> [Int] -> IO [Float]
@@ -292,7 +312,7 @@ main = hspec $ do
             forM_ [blocksOf 1 total, blocksOf 64 total, blocksOf 1021 total,
                    varying total (cycle [7, 101, 1, 256])] $ \blocks -> do
                 split <- samples settings [patch] events blocks
-                map castFloatToWord32 split `shouldBe` map castFloatToWord32 whole
+                split `same` whole
             changed <- samples settings {noiseSeed = 99} [patch] events [total]
             changed `shouldNotBe` whole
 
@@ -322,13 +342,25 @@ main = hspec $ do
             alone <- heard <$> perform settings (plain [quiet, quiet] (drop 1 events)) noEffects [2000]
             near mixed (zipWith (+) inGroup alone)
 
+        it "gives each group its own settings" $ do
+            let dense = Group (Just 0.8) (Just (Compressor (-30) 8 1 20)) (Just (Reverb 0.6 0.4))
+                light = Group (Just 0.2) (Just (Compressor (-10) 2 5 100)) (Just (Reverb 0.3 0.1))
+                quiet = sine {instrumentLevel = 0.4}
+                run music = heard <$> perform settings music noEffects [9600]
+            both <- run (plain [quiet, quiet] [on 0 57 127, Event 0 2 (NoteOn 76 127), off 4800 57])
+                { musicChannels = [Channel quiet (Just 1), Channel quiet (Just 2)]
+                , musicGroups = [dense, light] }
+            first <- run (grouping dense quiet [on 0 57 127, off 4800 57])
+            second <- run (grouping light quiet [on 0 76 127])
+            near both (zipWith (+) first second)
+
         it "leaves the signal unchanged when every processor is left out" $ do
             let events = [on 0 57 127, off 1000 57]
                 patch = sine {instrumentDrive = 0.4, instrumentPan = 0.3}
                 grouped = (plain [patch] events)
                     {musicChannels = [Channel patch (Just 1)], musicGroups = [Group Nothing Nothing Nothing]}
             bare <- perform settings (plain [patch] events) noEffects [2000]
-            perform settings grouped noEffects [2000] >>= (`shouldBe` bare)
+            perform settings grouped noEffects [2000] >>= (`sameResult` bare)
 
         it "drives before compressing" $ do
             let level = 0.1
@@ -348,10 +380,7 @@ main = hspec $ do
                 \(key, threshold, amount, attack, release) -> do
                     let compressor = Compressor threshold amount attack release
                         predicted = threshold - threshold / amount
-                    forM_ [ (plain [sine] [on 0 key 127])
-                                {musicBus = plainBus {musicCompressor = Just compressor}}
-                          , grouping (Group Nothing (Just compressor) Nothing) sine [on 0 key 127]
-                          ] $ \music -> do
+                    forM_ (compressing compressor (plain [sine] [on 0 key 127])) $ \music -> do
                         output <- left . heard <$> perform settings music noEffects [28800]
                         decibels (peak (drop 24000 output)) `shouldSatisfy` (\x -> abs (x - predicted) < 0.5)
 
@@ -363,13 +392,33 @@ main = hspec $ do
                     average = sum . map (realToFrac . abs) :: [Float] -> Double
                     nearby frame = take 96 . drop (frame - 48)
                 dry <- heard <$> perform settings music noEffects [9600]
-                output <- heard <$> perform settings
-                    music {musicBus = plainBus {musicCompressor = Just compressor}} noEffects [9600]
-                forM_ [left, left . drop 1] $ \side ->
-                    forM_ [240, 480, 960, 9000] $ \frame -> do
-                        let gain = average (nearby frame (side output)) / average (nearby frame (side dry))
-                            predicted = -4.5 * (1 - exp (-(fromIntegral frame / 48) / attack))
-                        abs (decibels gain - predicted) `shouldSatisfy` (< 0.1)
+                forM_ (compressing compressor music) $ \compressed -> do
+                    output <- heard <$> perform settings compressed noEffects [9600]
+                    forM_ [left, left . drop 1] $ \side ->
+                        forM_ [240, 480, 960, 9000] $ \frame -> do
+                            let gain = average (nearby frame (side output)) / average (nearby frame (side dry))
+                                predicted = -4.5 * (1 - exp (-(fromIntegral frame / 48) / attack))
+                            abs (decibels gain - predicted) `shouldSatisfy` (< 0.1)
+
+        it "recovers from a loud tone at the speed of its release" $
+            forM_ [20, 100] $ \release -> do
+                -- A quiet tone, below the threshold, shows the gain after a loud one ends.
+                let quiet = sine {instrumentLevel = 0.1}
+                    struck = [Event 0 2 (NoteOn 69 127), Event 9600 2 (NoteOff 69)]
+                    music = plain [quiet, sine] (on 0 100 127 : struck)
+                    compressor = Compressor (-12) 4 1 release
+                    average = sum . map (realToFrac . abs) :: [Float] -> Double
+                    nearby frame = take 96 . drop (9600 + frame - 48) . left . heard
+                    loudest = decibels 1.1
+                dry <- perform settings (plain [quiet] [on 0 100 127]) noEffects [19200]
+                forM_ (compressing compressor music) $ \compressed -> do
+                    output <- perform settings compressed noEffects [19200]
+                    forM_ [600, 1800, 2400, 3600, 6000] $ \frame -> do
+                        -- The peak is held for 25 ms, and up to one 1.7 ms bin more.
+                        let releasing = max 0 (fromIntegral frame - 1240) / 48
+                            predicted = -0.75 * (loudest + 12) * exp (-releasing / release)
+                            gain = average (nearby frame output) / average (nearby frame dry)
+                        abs (decibels gain - predicted) `shouldSatisfy` (< 0.4)
 
         it "leaves a tone below the threshold alone and recovers after a loud one" $ do
             let compressor = Compressor (-12) 8 1 20
@@ -378,7 +427,7 @@ main = hspec $ do
                 loud = plain [sine, sine]
                     [on 0 69 25, Event 4800 2 (NoteOn 81 127), Event 9600 2 (NoteOff 81)]
             bare <- perform settings quiet noEffects [4800]
-            perform settings quiet {musicBus = compressed} noEffects [4800] >>= (`shouldBe` bare)
+            perform settings quiet {musicBus = compressed} noEffects [4800] >>= (`sameResult` bare)
             output <- left . heard <$> perform settings loud {musicBus = compressed} noEffects [38400]
             peak (drop 33600 output) `shouldSatisfy` (\x -> abs (x - 25 / 127) < 0.001)
 
@@ -406,22 +455,25 @@ main = hspec $ do
         it "is dry at amount zero" $ do
             dry <- perform settings (plain [sine] [on 0 69 100]) noEffects [4000]
             perform settings (grouping (Group Nothing Nothing (Just (Reverb 0 2))) sine [on 0 69 100])
-                noEffects [4000] >>= (`shouldBe` dry)
+                noEffects [4000] >>= (`sameResult` dry)
 
     describe "music bus" $ do
         it "saturates, then softens the top end" $ do
             let tone key = plain [sine {instrumentLevel = 0.5}] [on 0 key 127]
                 level bus key = peak . drop 4800 . left . heard <$>
                     perform settings (tone key) {musicBus = bus} noEffects [9600]
-                softened = plainBus {musicTopHz = Just 1760}
-            saturated <- level plainBus {musicSaturation = Just 1} 45
-            abs (saturated - tanh 5) `shouldSatisfy` (< 0.001)
-            levels <- mapM (level softened) [45, 93, 117]
-            let relative = map (subtract (decibels 0.5) . decibels) levels
-            zipWith (\a b -> abs (a - b)) relative [0, -3.01, -25.31] `shouldSatisfy` all (< 0.1)
+                softened hz = plainBus {musicTopHz = Just hz}
+            forM_ [0.4, 1] $ \amount -> do
+                saturated <- level plainBus {musicSaturation = Just amount} 45
+                abs (saturated - (0.5 + amount * (tanh (0.5 + 4.5 * amount) - 0.5))) `shouldSatisfy` (< 0.001)
+            forM_ [(1760, [45, 93, 117], [0, -3.01, -25.31]), (440, [21, 69], [0, -3.01])] $
+                \(hz, keys, expected) -> do
+                    levels <- mapM (level (softened hz)) keys
+                    let relative = map (subtract (decibels 0.5) . decibels) levels
+                    zipWith (\a b -> abs (a - b)) relative expected `shouldSatisfy` all (< 0.1)
             -- Softening the saturated wave removes the harmonics saturation adds.
             both <- left . heard <$> perform settings
-                (tone 93) {musicBus = softened {musicSaturation = Just 1, musicTopHz = Just 500}} noEffects [6000]
+                (tone 93) {musicBus = (softened 500) {musicSaturation = Just 1}} noEffects [6000]
             let excerpt = map realToFrac (drop 4800 both)
             magnitude excerpt 132 / magnitude excerpt 44 `shouldSatisfy` (< 0.05)
 
@@ -477,7 +529,7 @@ main = hspec $ do
                 run triggers = perform config silence (Effects [sine] triggers 1)
             expected <- run [playing, first] [1000]
             forM_ (partitions 1000) $ \blocks ->
-                run [playing, first, second] blocks >>= (`shouldBe` expected {skipped = 1})
+                run [playing, first, second] blocks >>= (`sameResult` expected {skipped = 1})
             other <- run [playing, second, first] [1000]
             heard other `shouldNotBe` heard expected
 
@@ -494,10 +546,30 @@ main = hspec $ do
                 peak (take 100 (drop (frames - 10) output)) `shouldSatisfy` (> 0)
                 drop (100 + frames) output `shouldSatisfy` all (== 0)
                 early <- run release [strike 100, strike (99 + fromIntegral frames)]
-                early `shouldBe` once {skipped = 1}
+                early `sameResult` once {skipped = 1}
                 again <- run release [strike 100, strike (100 + fromIntegral frames)]
                 skipped again `shouldBe` 0
-                take 480 (drop (100 + frames) (left (heard again))) `shouldBe` take 480 (drop 100 output)
+                take 480 (drop (100 + frames) (left (heard again))) `same` take 480 (drop 100 output)
+
+        it "each play their own key, velocity, level, pan and hold time" $ do
+            let triggers = [Trigger 100 1 57 64 0.5 (-0.5) 5, Trigger 1000 1 81 100 0.8 0.25 8]
+                tone frequency amplitude start frames = [ if i < start || i >= start + frames then 0
+                    else amplitude * sin (2 * pi * frequency * fromIntegral (i - start) / 48000)
+                    | i <- [0 .. 1999 :: Int] ] :: [Double]
+                side low high = map realToFrac
+                    (zipWith (+) (tone 220 (low * 0.5 * 64 / 127) 100 240) (tone 880 (high * 0.8 * 100 / 127) 1000 384))
+            result <- perform settings silence (Effects [sine] triggers 1) [2000]
+            near (left (heard result)) (side 1 0.75)
+            near (left (drop 1 (heard result))) (take 1999 (side 0.5 1))
+
+        it "each play the instrument they name" $ do
+            let bright = sine {oscillators = [Oscillator Saw 4 0 0.5 0, Oscillator Square 8 0 0.2 0]}
+                run instruments triggers = heard <$> perform settings silence (Effects instruments triggers 1) [2000]
+                strike frame instrument = Trigger frame instrument 69 127 0.4 0 10
+            both <- run [sine, bright] [strike 0 2, strike 300 1, strike 1200 2]
+            sines <- run [sine] [strike 300 1]
+            brights <- run [bright] [strike 0 1, strike 1200 1]
+            near both (zipWith (+) sines brights)
 
         it "apply their own drive, level and pan, then the bus level" $ do
             let patch = sine {instrumentDrive = 0.5, instrumentLevel = 0.5}
@@ -517,7 +589,7 @@ main = hspec $ do
             over <- run 2
             clamped over `shouldBe` True
             peak (heard over) `shouldBe` 1
-            heard over `shouldBe` map (max (-1) . min 1 . (* 2)) (heard full)
+            heard over `same` map (max (-1) . min 1 . (* 2)) (heard full)
 
         it "clamps music and effects that exceed full scale only together" $ do
             let quieter = sine {instrumentLevel = 0.7}
@@ -538,8 +610,7 @@ main = hspec $ do
             heard whole `shouldSatisfy` any (/= 0)
             forM_ (partitions total) $ \blocks -> do
                 split <- perform settings wall strikes blocks
-                map castFloatToWord32 (heard split) `shouldBe` map castFloatToWord32 (heard whole)
-                (clamped split, skipped split) `shouldBe` (clamped whole, skipped whole)
+                split `sameResult` whole
 
     describe "validation" $ do
         it "refuses invalid mixer and effect settings" $ do
@@ -563,7 +634,10 @@ main = hspec $ do
                     , (echoing (Reverb 0.5 61), "reverbDecaySeconds")
                     , ((plain [sine] []) {musicChannels = [Channel sine (Just 1)]}, "channelGroup")
                     , ((group (Group Nothing Nothing Nothing)) {musicChannels = [Channel sine (Just 0)]}, "channelGroup")
+                    , (bus plainBus {musicCompressor = Just compressor {thresholdDb = -101}}, "musicCompressor.thresholdDb")
                     , (bus plainBus {musicCompressor = Just compressor {ratio = nan}}, "musicCompressor.ratio")
+                    , (bus plainBus {musicCompressor = Just compressor {compressorAttackMs = nan}}, "musicCompressor.compressorAttackMs")
+                    , (bus plainBus {musicCompressor = Just compressor {compressorReleaseMs = -1}}, "musicCompressor.compressorReleaseMs")
                     , (bus plainBus {musicSaturation = Just (-0.1)}, "musicSaturation")
                     , (bus plainBus {musicTopHz = Just 10}, "musicTopHz")
                     , (bus plainBus {musicLevel = 4.1}, "musicLevel")
