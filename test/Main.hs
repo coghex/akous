@@ -610,38 +610,52 @@ main = hspec $ do
             near actual expected
             peak expected `shouldSatisfy` (> 0.05)
 
-        it "steals the quietest releasing sampled note, by its level, recording and lanes still sounding" $ do
-            let config = settings
-                releasing patch = patch {amplitudeEnvelope = Envelope 0 0 1 100000}
+        it "steals the quietest releasing note, by what can be heard of it at that moment" $ do
+            let releasing patch = patch {amplitudeEnvelope = (amplitudeEnvelope patch) {releaseMs = 100000}}
                 tone level = releasing sine {oscillators = [Oscillator Sine 8 0 level 0]}
+                oscillating parts = sine {oscillators = [Oscillator Sine feet 0 level pan | (feet, level, pan) <- parts]}
                 levelled level patch = patch {instrumentSamples = [s {sampleLevel = level} | s <- instrumentSamples patch]}
                 recording rate parts = Recording rate (Vector.concat [Vector.replicate n x | (n, x) <- parts])
-                long = flat 12000 0.2
-                short = flat 50 0.2
+                constant value = recording 8000 [(2000, value)]
+                long = constant 0.2
+                short = recording 8000 [(50, 0.2)]
                 -- Loud for a quarter of a second and then quiet, or the reverse.
-                falling rate = recording rate [(rate `div` 4, -1), (rate `div` 4, 0.1)]
-                rising rate = recording rate [(rate `div` 4, 0.1), (rate `div` 4, -1)]
+                falling rate = recording rate [(rate `div` 4, -0.8), (rate `div` 4, 0.1)]
+                rising rate = recording rate [(rate `div` 4, 0.1), (rate `div` 4, -0.8)]
                 -- The instrument, its key, the frame of the new note and its loudness then.
                 cases =
                     [ (sampled [0, 0, 0] [long], 69, 200, 0.6)
                     , (sampled [0, 0, 0] [long, short, short], 69, 200, 0.2)
                     , (levelled 0.5 (sampled [0] [long]), 69, 200, 0.1)
-                    , (sampled [0] [flat 12000 0], 69, 200, 0)
-                    , (sampled [0] [falling 48000], 69, 6000, 1), (sampled [0] [falling 48000], 69, 18000, 0.1)
-                    , (sampled [0] [rising 48000], 69, 6000, 0.1), (sampled [0] [rising 48000], 69, 18000, 1)
-                    , (sampled [0] [falling 96000], 69, 6000, 1), (sampled [0] [falling 96000], 69, 18000, 0.1)
-                    , (following (sampled [0] [falling 48000]), 81, 3000, 1), (following (sampled [0] [falling 48000]), 81, 9000, 0.1)
-                    , (following (sampled [0] [falling 48000]), 57, 12000, 1), (following (sampled [0] [falling 48000]), 57, 36000, 0.1) ]
-            forM_ cases $ \(patch, key, frame, loudness) ->
-                -- A tone a little quieter or louder than the sample competes with it.
-                forM_ ([(0.64 * loudness, False) | loudness > 0] ++ [(max 0.001 loudness, True)]) $ \(gain, takesSample) -> do
-                    let sample = (releasing patch) {instrumentLevel = 0.8}
-                        events = [ on 0 key 127, Event 0 2 (NoteOn 81 127), off 1 key, Event 1 2 (NoteOff 81)
+                    , (sampled [0] [constant 0], 69, 200, 0)
+                    , (sampled [0] [falling 8000], 69, 1000, 0.8), (sampled [0] [falling 8000], 69, 3000, 0.1)
+                    , (sampled [0] [rising 8000], 69, 1000, 0.1), (sampled [0] [rising 8000], 69, 3000, 0.8)
+                    , (sampled [0] [falling 16000], 69, 1000, 0.8), (sampled [0] [falling 16000], 69, 3000, 0.1)
+                    , (following (sampled [0] [falling 8000]), 81, 500, 0.8), (following (sampled [0] [falling 8000]), 81, 1500, 0.1)
+                    , (following (sampled [0] [falling 8000]), 57, 2000, 0.8), (following (sampled [0] [falling 8000]), 57, 6000, 0.1)
+                    -- Pan, and the louder side of what is spread out.
+                    , (sampled [-1, 1, 1] [long], 69, 200, 0.4), (sampled [-1, -1, 1] [long], 69, 200, 0.4)
+                    , ((sampled [-1] [long]) {instrumentPan = 1}, 69, 200, 0), ((sampled [1] [long]) {instrumentPan = -0.5}, 69, 200, 0.1)
+                    , (oscillating [(8, 0.5, -1), (8, 0.3, 1)], 69, 200, 0.5)
+                    , (oscillating [(8, 0.3, -1), (8, 0.5, 1)], 69, 200, 0.5), ((oscillating [(8, 0.5, 1)]) {instrumentPan = -1}, 69, 200, 0)
+                    -- An oscillator above half the sample rate is silent.
+                    , (oscillating [(8, 0.1, 0), (1, 0.6, 0)], 81, 200, 0.1), (oscillating [(8, 0.1, 0), (1, 0.6, 0)], 69, 200, 0.7)
+                    , (sine {oscillators = [], noises = [Noise White 0.3, Noise Pink 0.2]}, 69, 200, 0.5)
+                    , (hiss {instrumentPan = -1}, 69, 200, 0.3), (hiss {instrumentPan = 1}, 69, 200, 0.3)
+                    , ((sampled [0] [constant 0.4]) {instrumentLevel = 0.5}, 69, 200, 0.2)
+                    , ((sampled [0] [constant 0.4]) {amplitudeEnvelope = Envelope 0 0 0.25 0}, 69, 200, 0.1)
+                    , ((oscillating [(8, 0.3, 0)]) {instrumentSamples = instrumentSamples (sampled [0] [long, short])}, 69, 200, 0.5) ]
+            forM_ [(c, velocity) | c <- cases, velocity <- [127, 64]] $ \((patch, key, frame, level), velocity) -> do
+                let loudness = level * fromIntegral velocity / 127
+                -- A tone a little quieter or louder than the note competes with it.
+                forM_ ([(0.8 * loudness, False) | loudness > 0] ++ [(max 0.001 (1.25 * loudness), True)]) $ \(gain, takesNote) -> do
+                    let note = releasing patch
+                        events = [ on 0 key velocity, Event 0 2 (NoteOn 81 127), off 1 key, Event 1 2 (NoteOff 81)
                                  , Event frame 3 (NoteOn 76 127) ]
-                        quieted = if takesSample then [sample {instrumentLevel = 0}, tone gain] else [sample, tone 0]
+                        quieted = if takesNote then [note {instrumentLevel = 0}, tone gain] else [note, tone 0]
                         run voices patches = drop (2 * fromIntegral frame) <$>
-                            samples config {voiceCount = voices} (patches ++ [releasing sine]) events [fromIntegral frame + 200]
-                    actual <- run 2 [sample, tone gain]
+                            samples settings {sampleRate = 8000, voiceCount = voices} (patches ++ [releasing sine]) events [fromIntegral frame + 200]
+                    actual <- run 2 [note, tone gain]
                     run 3 quieted >>= near actual
 
         it "steals the oldest held sampled note when none is releasing" $ do
@@ -1216,6 +1230,16 @@ main = hspec $ do
                 let strike frame = Trigger frame 1 69 127 1 0 hold
                 run [strike 10, strike (9 + frames)] >>= (`shouldBe` 1)
                 run [strike 10, strike (10 + frames)] >>= (`shouldBe` 0)
+
+        it "free their voice on the exact frame when their release is a whole number of frames" $
+            -- 25 ms at 280 Hz is 7 frames, but 25 * (280 / 1000) is a little more.
+            forM_ [(280, 25, 7), (140, 50, 7), (44100, 10, 441), (48000, 2.5, 120)] $ \(rate, release, frames) -> do
+                let patch = sine {amplitudeEnvelope = Envelope 0 0 1 release}
+                    strike frame = Trigger frame 1 69 127 1 0 0
+                    run second = skipped <$> perform settings {sampleRate = rate, effectVoiceCount = 1} silence
+                        (Effects [patch] [strike 5, strike second] 1) [500]
+                run (4 + frames) >>= (`shouldBe` 1)
+                run (5 + frames) >>= (`shouldBe` 0)
 
         it "with no hold or release time are silent and keep no voice" $ do
             let config = settings {effectVoiceCount = 1}

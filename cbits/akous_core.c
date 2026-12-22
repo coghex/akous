@@ -52,7 +52,7 @@ typedef struct {
     Noise *noises;
     Sample *samples;
     Envelope amplitude, filter_envelope;
-    double drive, level, left, right, source_gain;
+    double drive, left, right;
     double cutoff, resonance, envelope_octaves, velocity_octaves, filter_gain;
     size_t group;
     double sum_left, sum_right;
@@ -89,7 +89,7 @@ typedef struct {
 
 typedef struct {
     Playback playback;
-    double level, left, right;
+    double left, right;
 } Lane;
 
 typedef struct {
@@ -271,7 +271,6 @@ int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
     instrument->noises = calloc(noises, sizeof(Noise));
     instrument->samples = calloc(samples, sizeof(Sample));
     instrument->drive = drive;
-    instrument->level = level;
     balance(level, pan, &instrument->left, &instrument->right);
     return (!oscillators || instrument->oscillators) && (!noises || instrument->noises)
         && (!samples || instrument->samples);
@@ -283,7 +282,6 @@ int akous_oscillator(AkousCore *core, size_t instrument, size_t index,
 {
     Instrument *patch = &core->instruments[instrument];
     Oscillator *oscillator = &patch->oscillators[index];
-    patch->source_gain += level;
     oscillator->waveform = waveform;
     balance(level, pan, &oscillator->left, &oscillator->right);
     const double *tables = NULL;
@@ -316,7 +314,6 @@ void akous_noise(AkousCore *core, size_t instrument, size_t index,
 {
     Instrument *patch = &core->instruments[instrument];
     patch->noises[index] = (Noise){pink, level};
-    patch->source_gain += level;
 }
 
 int akous_sample(AkousCore *core, size_t instrument, size_t index, unsigned key,
@@ -557,20 +554,35 @@ static int exhausted(const AkousCore *core, const Voice *voice)
     return 1;
 }
 
-/* Estimate loudness from the current envelope, velocity, patch level and the
- * levels of the sources still sounding, without phase dependence. A lane counts
- * for as much as was recorded around the place it has reached. */
+/* Estimate loudness from the envelope, velocity and levels, on the louder side
+ * and without phase dependence. An oscillator too high to be heard counts for
+ * nothing, and a lane for as much as was recorded around the place it has
+ * reached. Filters and drive are left out. */
 static double loudness(const AkousCore *core, const Voice *voice)
 {
     const Instrument *patch = &core->instruments[voice->instrument];
-    double gain = patch->source_gain;
+    double left = 0.0, right = 0.0;
+    for (size_t i = 0; i < patch->oscillator_count; ++i) {
+        const Oscillator *oscillator = &patch->oscillators[i];
+        if (oscillator->pitches[voice->key].increment < 0.5) {
+            left += oscillator->left;
+            right += oscillator->right;
+        }
+    }
+    for (size_t i = 0; i < patch->noise_count; ++i) {
+        left += patch->noises[i].level;
+        right += patch->noises[i].level;
+    }
     for (size_t i = 0; i < voice->lane_count; ++i) {
         const Lane *lane = &voice->lanes[i];
-        if (lane_sounds(core, voice, lane))
-            gain += lane->level * akous_playback_peak(&lane->playback,
-                                                      (double)(core->frame - voice->start));
+        if (lane_sounds(core, voice, lane)) {
+            double peak = akous_playback_peak(&lane->playback,
+                                              (double)(core->frame - voice->start));
+            left += lane->left * peak;
+            right += lane->right * peak;
+        }
     }
-    return amplitude(core, voice) * patch->level * gain;
+    return amplitude(core, voice) * fmax(left * patch->left, right * patch->right);
 }
 
 /* Music always gets a voice, taken from another note if need be. */
@@ -622,7 +634,7 @@ static void start_lanes(Voice *voice, Sample *sample)
     size_t *turn = &sample->turns[voice->key];
     for (size_t i = 0; i < sample->lane_count; ++i) {
         const Take *take = &sample->takes[(*turn + i) % sample->take_count];
-        voice->lanes[voice->lane_count++] = (Lane){akous_play(take, factor), sample->level,
+        voice->lanes[voice->lane_count++] = (Lane){akous_play(take, factor),
                                                    sample->lanes[i][0], sample->lanes[i][1]};
     }
     *turn = (*turn + 1) % sample->take_count;

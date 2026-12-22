@@ -380,9 +380,9 @@ prepareSample core instrument index sample = do
             cTake core instrument index i (fromIntegral rate) (castPtr values)
                 (fromIntegral (Vector.length audio))
 
--- | Convert milliseconds to frames.
+-- | Convert milliseconds to frames. Multiplying first keeps whole numbers whole.
 framesIn :: Int -> Double -> Double
-framesIn rate ms = ms * (fromIntegral rate / 1000)
+framesIn rate ms = ms * fromIntegral rate / 1000
 
 prepareMix :: Ptr Core -> RenderSettings -> Music -> Effects -> IO ()
 prepareMix core settings music effects = do
