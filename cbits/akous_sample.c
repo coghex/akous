@@ -1,7 +1,6 @@
 #include "akous_sample.h"
 
 #include <math.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -63,45 +62,62 @@ static double interpolate(const double *kernel, const float *audio, size_t lengt
     return sum / stretch;
 }
 
-/* Split the division, as the product of length and rate can be too large for a
- * double to hold exactly. */
-static void measure(Take *take, unsigned rate, unsigned recorded_rate, size_t length)
+static double transposition(int semitones)
 {
-    uint64_t rest = (uint64_t)(length % recorded_rate) * rate;
-    double whole = (double)(length / recorded_rate) * rate + (double)(rest / recorded_rate);
-    take->duration = whole + (double)(rest % recorded_rate) / recorded_rate;
-    take->frames = whole + (rest % recorded_rate != 0);
+    return exp2(semitones / 12.0);
 }
 
-static int find_peaks(Take *take, unsigned recorded_rate, const float *audio, size_t length)
+/* Beyond any age that could be reached, but small enough to play ten octaves
+ * down without overflow. */
+#define LONGEST (UINT64_C(1) << 53)
+
+static void measure(Take *take, unsigned rate, unsigned recorded_rate, size_t length)
 {
-    take->peak_length = recorded_rate / 20 + 1;
-    take->peak_count = (length - 1) / take->peak_length + 1;
-    take->peaks = calloc(take->peak_count, sizeof(float));
-    if (!take->peaks)
-        return 0;
-    for (size_t i = 0; i < length; ++i) {
-        float *peak = &take->peaks[i / take->peak_length];
-        *peak = fmaxf(*peak, fabsf(audio[i]));
+    uint64_t seconds = length / recorded_rate;
+    uint64_t rest = (uint64_t)(length % recorded_rate) * rate;
+    take->recorded_rate = recorded_rate;
+    take->whole = seconds < LONGEST / rate ? seconds * rate + rest / recorded_rate : LONGEST;
+    take->rest = rest % recorded_rate;
+}
+
+/* The first whole frame at or after the end. Whole octaves are the only
+ * transpositions with a rational ratio, and their end is exact. Any other is at
+ * most one frame out, for an end below 2^51 frames. */
+static uint64_t end_of(const Take *take, int semitones)
+{
+    if (semitones % 12 == 0) {
+        int octaves = semitones / 12;
+        unsigned down = octaves < 0 ? -octaves : 0, up = octaves > 0 ? octaves : 0;
+        uint64_t rest = (take->rest << down) + take->recorded_rate - 1;
+        uint64_t frames = (take->whole << down) + rest / take->recorded_rate;
+        return (frames + (UINT64_C(1) << up) - 1) >> up;
     }
-    return 1;
+    double duration = (double)take->whole + (double)take->rest / take->recorded_rate;
+    return (uint64_t)ceil(duration / transposition(semitones));
+}
+
+static void add_level(Take *take, float *audio, size_t length)
+{
+    float peak = 0.0f;
+    for (size_t i = 0; i < length; ++i)
+        peak = fmaxf(peak, fabsf(audio[i]));
+    take->levels[take->level_count] = audio;
+    take->lengths[take->level_count] = length;
+    take->peaks[take->level_count++] = peak;
 }
 
 int akous_take_prepare(Take *take, const double *kernel, unsigned rate,
                        unsigned recorded_rate, const float *audio, size_t length,
-                       double fastest)
+                       int highest)
 {
     take->speed = (double)recorded_rate / rate;
     measure(take, rate, recorded_rate, length);
-    if (!find_peaks(take, recorded_rate, audio, length))
+    float *copy = malloc(length * sizeof(float));
+    if (!copy)
         return 0;
-    take->levels[0] = malloc(length * sizeof(float));
-    if (!take->levels[0])
-        return 0;
-    memcpy(take->levels[0], audio, length * sizeof(float));
-    take->lengths[0] = length;
-    take->level_count = 1;
-    for (double speed = take->speed * fastest; speed >= 2.0 && length > 1
+    memcpy(copy, audio, length * sizeof(float));
+    add_level(take, copy, length);
+    for (double speed = take->speed * transposition(highest); speed >= 2.0 && length > 1
          && take->level_count < TAKE_LEVELS; speed /= 2.0) {
         const float *previous = take->levels[take->level_count - 1];
         size_t half = length / 2 + length % 2;
@@ -110,8 +126,7 @@ int akous_take_prepare(Take *take, const double *kernel, unsigned rate,
             return 0;
         for (size_t i = 0; i < half; ++i)
             level[i] = (float)interpolate(kernel, previous, length, 2.0 * i, 2.0);
-        take->levels[take->level_count] = level;
-        take->lengths[take->level_count++] = half;
+        add_level(take, level, half);
         length = half;
     }
     return 1;
@@ -122,38 +137,26 @@ void akous_take_release(Take *take)
     for (size_t i = 0; i < take->level_count; ++i)
         free(take->levels[i]);
     take->level_count = 0;
-    free(take->peaks);
-    take->peaks = NULL;
 }
 
-Playback akous_play(const Take *take, double transposition)
+Playback akous_play(const Take *take, int semitones)
 {
-    double increment = take->speed * transposition;
-    double peak_increment = increment / take->peak_length;
+    double increment = take->speed * transposition(semitones);
     size_t level = 0;
     while (increment >= 2.0 && level + 1 < take->level_count) {
         increment /= 2.0;
         ++level;
     }
-    return (Playback){
-        .audio = take->levels[level], .length = take->lengths[level], .increment = increment,
-        .peaks = take->peaks, .peak_count = take->peak_count, .peak_increment = peak_increment,
-        .end = transposition == 1.0 ? take->frames : take->duration / transposition
-    };
+    return (Playback){take->levels[level], take->lengths[level], take->peaks[level],
+                      increment, end_of(take, semitones)};
 }
 
-double akous_playback_read(const Playback *playback, const double *kernel, double age)
+double akous_playback_read(const Playback *playback, const double *kernel, uint64_t age)
 {
-    double position = age * playback->increment;
+    double position = (double)age * playback->increment;
     /* As recorded, sample for sample. */
     if (playback->increment == 1.0)
         return position < playback->length ? playback->audio[(size_t)position] : 0.0;
     return interpolate(kernel, playback->audio, playback->length, position,
                        playback->increment);
-}
-
-double akous_playback_peak(const Playback *playback, double age)
-{
-    size_t index = (size_t)(age * playback->peak_increment);
-    return playback->peaks[index < playback->peak_count ? index : playback->peak_count - 1];
 }

@@ -571,14 +571,26 @@ main = hspec $ do
                 run (4 + len) >>= (`shouldBe` 1)
                 run (5 + len) >>= (`shouldBe` 0)
 
-        it "ends a take on the exact frame even where length times rate is beyond a double" $
-            -- A whole number of frames, then a two-thousandth of a frame more, then
-            -- a four-billionth more.
-            forM_ [ (4294967295, 4294967295, 2100001, 2100001), (4294967294, 4294967295, 2100001, 2100002)
-                  , (4294967291, 4290559666, 4200812, 4196502) ] $
-                \(from, to, frames, len) -> do
-                    let patch = sampled [0] [Recording from (Vector.replicate frames 0.5)]
-                        strike frame = Trigger frame 1 69 127 1 0 1000
+        it "ends a take at the first whole frame after its end at other transpositions" $
+            forM_ [(69 + 7, 1000 / 2 ** (7 / 12)), (69 - 5, 1000 * 2 ** (5 / 12)), (69 + 25, 1000 / 2 ** (25 / 12))] $ \(key, len) -> do
+                let patch = following (sampled [0] [flat 1000 0.5])
+                    strike frame = Trigger frame 1 key 127 1 0 1000
+                    run second = skipped <$> perform settings {effectVoiceCount = 1} silence
+                        (Effects [patch] [strike 0, strike second] 1) [2000]
+                    end = ceiling (len :: Double)
+                run (end - 1) >>= (`shouldBe` 1)
+                run end >>= (`shouldBe` 0)
+
+        it "ends a take on the exact frame at every octave, even where rounding in a double would miss it" $
+            -- Among these are a fraction of a frame as small as a four-billionth.
+            forM_ [ (4294967295, 4294967295, 2100001, 0), (4294967294, 4294967295, 2100001, 0), (4294967291, 4290559666, 4200812, 0)
+                  , (4294967291, 4290559666, 4200812, 1), (4294967291, 4290559666, 4200812, -1)
+                  , (44100, 48000, 1001, -3), (44100, 48000, 1001, 2), (96000, 44100, 77777, 4) ] $
+                \(from, to, frames, octaves) -> do
+                    let patch = following (sampled [0] [Recording from (Vector.replicate frames 0.5)])
+                        strike frame = Trigger frame 1 (69 + 12 * octaves) 127 1 0 1000
+                        over = toInteger from * 2 ^ max 0 octaves
+                        len = fromInteger ((toInteger frames * toInteger to * 2 ^ max 0 (negate octaves) + over - 1) `div` over)
                         run second = skippedEffects <$> rendered settings {sampleRate = to, effectVoiceCount = 1} silence
                             (Effects [patch] [strike 0, strike second] 1) [fromIntegral len + 1]
                     run (len - 1) >>= (`shouldBe` 1)
@@ -622,31 +634,47 @@ main = hspec $ do
                 -- Loud for a quarter of a second and then quiet, or the reverse.
                 falling rate = recording rate [(rate `div` 4, -0.8), (rate `div` 4, 0.1)]
                 rising rate = recording rate [(rate `div` 4, 0.1), (rate `div` 4, -0.8)]
-                -- The instrument, its key, the frame of the new note and its loudness then.
-                cases =
-                    [ (sampled [0, 0, 0] [long], 69, 200, 0.6)
-                    , (sampled [0, 0, 0] [long, short, short], 69, 200, 0.2)
-                    , (levelled 0.5 (sampled [0] [long]), 69, 200, 0.1)
-                    , (sampled [0] [constant 0], 69, 200, 0)
-                    , (sampled [0] [falling 8000], 69, 1000, 0.8), (sampled [0] [falling 8000], 69, 3000, 0.1)
+                -- Content at half its own rate, which vanishes when played any faster.
+                buzzing rate = Recording rate (Vector.generate rate (\n -> if even n then 0.8 else -0.8))
+                filtered patch = patch {ladderFilter = Just (LadderFilter 50 0 (Envelope 0 0 1 0) 0 0)}
+                -- The instrument, its key, the frame of the new note and its
+                -- loudness then. A note is young until frame 205.
+                steadyCases =
+                    [ (sampled [0, 0, 0] [long], 69, 0.6), (sampled [0, 0, 0] [long, short, short], 69, 0.2)
+                    , (levelled 0.5 (sampled [0] [long]), 69, 0.1), (sampled [0] [constant 0], 69, 0), (sampled [-1] [constant (-0.4)], 69, 0.4), (sampled [1] [constant (-0.4)], 69, 0.4)
+                    -- Pan, and the louder side of what is spread out.
+                    , (sampled [-1, 1, 1] [long], 69, 0.4), (sampled [-1, -1, 1] [long], 69, 0.4)
+                    , ((sampled [-1] [long]) {instrumentPan = 1}, 69, 0), ((sampled [1] [long]) {instrumentPan = -0.5}, 69, 0.1)
+                    , (oscillating [(8, 0.5, -1), (8, 0.3, 1)], 69, 0.5), (oscillating [(8, 0.3, -1), (8, 0.5, 1)], 69, 0.5)
+                    , ((oscillating [(8, 0.5, 1)]) {instrumentPan = -1}, 69, 0)
+                    -- An oscillator above half the sample rate is silent.
+                    , (oscillating [(8, 0.1, 0), (1, 0.6, 0)], 81, 0.1)
+                    , (hiss {instrumentPan = -1}, 69, 0.3), (hiss {instrumentPan = 1}, 69, 0.3)
+                    , ((sampled [0] [constant 0.4]) {instrumentLevel = 0.5}, 69, 0.2)
+                    , ((sampled [0] [constant 0.4]) {amplitudeEnvelope = Envelope 0 0 0.25 0}, 69, 0.1)
+                    , ((oscillating [(8, 0.3, 0)]) {instrumentSamples = instrumentSamples (sampled [0] [constant 0.0001, short])}, 69, 0.3) ]
+                laterCases =
+                    [ (sampled [0] [falling 8000], 69, 1000, 0.8), (sampled [0] [falling 8000], 69, 3000, 0.1)
                     , (sampled [0] [rising 8000], 69, 1000, 0.1), (sampled [0] [rising 8000], 69, 3000, 0.8)
                     , (sampled [0] [falling 16000], 69, 1000, 0.8), (sampled [0] [falling 16000], 69, 3000, 0.1)
                     , (following (sampled [0] [falling 8000]), 81, 500, 0.8), (following (sampled [0] [falling 8000]), 81, 1500, 0.1)
                     , (following (sampled [0] [falling 8000]), 57, 2000, 0.8), (following (sampled [0] [falling 8000]), 57, 6000, 0.1)
-                    -- Pan, and the louder side of what is spread out.
-                    , (sampled [-1, 1, 1] [long], 69, 200, 0.4), (sampled [-1, -1, 1] [long], 69, 200, 0.4)
-                    , ((sampled [-1] [long]) {instrumentPan = 1}, 69, 200, 0), ((sampled [1] [long]) {instrumentPan = -0.5}, 69, 200, 0.1)
-                    , (oscillating [(8, 0.5, -1), (8, 0.3, 1)], 69, 200, 0.5)
-                    , (oscillating [(8, 0.3, -1), (8, 0.5, 1)], 69, 200, 0.5), ((oscillating [(8, 0.5, 1)]) {instrumentPan = -1}, 69, 200, 0)
-                    -- An oscillator above half the sample rate is silent.
-                    , (oscillating [(8, 0.1, 0), (1, 0.6, 0)], 81, 200, 0.1), (oscillating [(8, 0.1, 0), (1, 0.6, 0)], 69, 200, 0.7)
-                    , (sine {oscillators = [], noises = [Noise White 0.3, Noise Pink 0.2]}, 69, 200, 0.5)
-                    , (hiss {instrumentPan = -1}, 69, 200, 0.3), (hiss {instrumentPan = 1}, 69, 200, 0.3)
-                    , ((sampled [0] [constant 0.4]) {instrumentLevel = 0.5}, 69, 200, 0.2)
-                    , ((sampled [0] [constant 0.4]) {amplitudeEnvelope = Envelope 0 0 0.25 0}, 69, 200, 0.1)
-                    , ((oscillating [(8, 0.3, 0)]) {instrumentSamples = instrumentSamples (sampled [0] [long, short])}, 69, 200, 0.5) ]
+                    -- What resampling or the filter has removed is not heard.
+                    , (sampled [0] [buzzing 8000], 69, 1000, 0.8), (sampled [0] [buzzing 16000], 69, 1000, 0)
+                    , (sampled [0] [buzzing 12000], 69, 1000, 0), (sampled [0] [buzzing 10000], 69, 1000, 0)
+                    , (following (sampled [0] [buzzing 8000]), 74, 1000, 0)
+                    , (filtered (oscillating [(4, 1, 0)]), 81, 1000, 0), (filtered (sampled [0] [long]), 69, 1000, 0.2)
+                    -- A tone of 25 Hz is as loud at its zero crossing.
+                    , (oscillating [(140.8, 0.8, 0)], 69, 640, 0.8)
+                    -- A drop is noticed within 30 ms.
+                    , (sampled [0] [falling 8000], 69, 2250, 0.1) ]
+                driven x pan = (sampled [0] [constant (realToFrac x)]) {instrumentDrive = 1, instrumentPan = pan}
+                cases = [ (patch, key, frame, (* level)) | (patch, key, level) <- steadyCases, frame <- [200, 400] ]
+                    ++ [ (patch, key, frame, (* level)) | (patch, key, frame, level) <- laterCases ]
+                    -- Drive raises a quiet note by more than a loud one.
+                    ++ [ (driven x pan, 69, frame, \velocity -> tanh (10 * x * velocity)) | (x, pan) <- [(0.02, -1), (0.1, 1)], frame <- [200, 400] ]
             forM_ [(c, velocity) | c <- cases, velocity <- [127, 64]] $ \((patch, key, frame, level), velocity) -> do
-                let loudness = level * fromIntegral velocity / 127
+                let loudness = level (fromIntegral velocity / 127)
                 -- A tone a little quieter or louder than the note competes with it.
                 forM_ ([(0.8 * loudness, False) | loudness > 0] ++ [(max 0.001 (1.25 * loudness), True)]) $ \(gain, takesNote) -> do
                     let note = releasing patch
@@ -709,9 +737,11 @@ main = hspec $ do
                                              , Event 1022 2 (NoteOn 69 127), off 1500 50, on 2000 69 127 ] }
                 effects = Effects [bare, patch] [Trigger 5 1 69 127 1 0.3 30, Trigger 1021 2 72 100 1 (-0.3) 5, Trigger 1022 1 69 127 1 0 90] 0.5
                 total = 4085
-            whole <- perform settings music effects [total]
+                -- Few enough voices that notes are stolen.
+                config = settings {voiceCount = 2}
+            whole <- perform config music effects [total]
             forM_ ([total] : partitions total) $ \blocks ->
-                perform settings music effects blocks >>= (`sameResult` whole)
+                perform config music effects blocks >>= (`sameResult` whole)
 
         it "stays finite and bounded at the extremes of rate and transposition" $
             forM_ [(from, to, own, key) | from <- [1, 7, 4294967295], to <- [1, 11, 48000], (own, key) <- [(0, 127), (127, 0), (69, 69)]] $

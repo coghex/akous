@@ -10,6 +10,9 @@
 #define TABLE_SIZE 4096
 #define TABLE_LEVELS 11
 #define KEY_COUNT 128
+/* A note's level is the highest of its last 25 ms, half a cycle of the lowest
+ * audible tone, and of up to one span of 5 ms more. */
+#define SPANS 6
 
 typedef struct {
     double attack, decay, sustain, release;
@@ -103,6 +106,8 @@ typedef struct {
     Lane *lanes;
     size_t lane_count;
     double ladder_left[4], ladder_right[4];
+    /* Peaks of its latest spans on each side, before the envelope. */
+    double heard[SPANS][2];
     /* Used by effects only. */
     double left, right, hold;
 } Voice;
@@ -115,6 +120,7 @@ typedef struct {
 struct AkousCore {
     unsigned rate;
     uint64_t seed, frame;
+    uint64_t span;
     size_t instrument_count, music_instrument_count, group_count;
     size_t event_count, next_event, trigger_count, next_trigger;
     Instrument *instruments;
@@ -180,6 +186,7 @@ AkousCore *akous_create(unsigned rate, uint64_t seed,
     if (!core)
         return NULL;
     core->rate = rate;
+    core->span = rate / 200 + 1;
     core->seed = seed;
     core->music.count = voice_count;
     core->effects.count = effect_voice_count;
@@ -336,11 +343,6 @@ void akous_lane(AkousCore *core, size_t instrument, size_t sample, size_t index,
     balance(owner->level, pan, &owner->lanes[index][0], &owner->lanes[index][1]);
 }
 
-static double transposition(const Sample *sample, unsigned key)
-{
-    return exp2(((double)key - sample->key) / 12.0);
-}
-
 int akous_take(AkousCore *core, size_t instrument, size_t sample, size_t index,
                unsigned rate, const float *audio, size_t length)
 {
@@ -349,7 +351,7 @@ int akous_take(AkousCore *core, size_t instrument, size_t sample, size_t index,
         core->kernel = akous_kernel_create();
     return core->kernel
         && akous_take_prepare(&owner->takes[index], core->kernel, core->rate, rate, audio,
-                              length, owner->follow ? transposition(owner, KEY_COUNT - 1) : 1.0);
+                              length, owner->follow ? KEY_COUNT - 1 - (int)owner->key : 0);
 }
 
 void akous_envelope(AkousCore *core, size_t instrument, int filter,
@@ -539,7 +541,7 @@ static int has_source(const Instrument *patch, unsigned key)
 
 static int lane_sounds(const AkousCore *core, const Voice *voice, const Lane *lane)
 {
-    return (double)(core->frame - voice->start) < lane->playback.end;
+    return core->frame - voice->start < lane->playback.end;
 }
 
 /* Oscillators and noise never end by themselves, but every lane may have. */
@@ -554,35 +556,63 @@ static int exhausted(const AkousCore *core, const Voice *voice)
     return 1;
 }
 
-/* Estimate loudness from the envelope, velocity and levels, on the louder side
- * and without phase dependence. An oscillator too high to be heard counts for
- * nothing, and a lane for as much as was recorded around the place it has
- * reached. Filters and drive are left out. */
-static double loudness(const AkousCore *core, const Voice *voice)
+/* The highest level the sources could reach together, before the filter. */
+static void source_level(const AkousCore *core, const Voice *voice, double *left, double *right)
 {
     const Instrument *patch = &core->instruments[voice->instrument];
-    double left = 0.0, right = 0.0;
+    *left = *right = 0.0;
     for (size_t i = 0; i < patch->oscillator_count; ++i) {
         const Oscillator *oscillator = &patch->oscillators[i];
         if (oscillator->pitches[voice->key].increment < 0.5) {
-            left += oscillator->left;
-            right += oscillator->right;
+            *left += oscillator->left;
+            *right += oscillator->right;
         }
     }
     for (size_t i = 0; i < patch->noise_count; ++i) {
-        left += patch->noises[i].level;
-        right += patch->noises[i].level;
+        *left += patch->noises[i].level;
+        *right += patch->noises[i].level;
     }
     for (size_t i = 0; i < voice->lane_count; ++i) {
         const Lane *lane = &voice->lanes[i];
         if (lane_sounds(core, voice, lane)) {
-            double peak = akous_playback_peak(&lane->playback,
-                                              (double)(core->frame - voice->start));
-            left += lane->left * peak;
-            right += lane->right * peak;
+            *left += lane->left * lane->playback.peak;
+            *right += lane->right * lane->playback.peak;
         }
     }
-    return amplitude(core, voice) * fmax(left * patch->left, right * patch->right);
+}
+
+/* How loud a note is by itself as it leaves its instrument, on the louder side.
+ * This comes from what it has just played, so it includes resampling and the
+ * filter, and lags a sudden drop by up to 30 ms. A note too young to have shown
+ * its level counts for all that its sources could reach.
+ * Other notes sharing the drive, the group and the music bus are left out:
+ * they change what a note adds from moment to moment. */
+static double loudness(const AkousCore *core, const Voice *voice)
+{
+    const Instrument *patch = &core->instruments[voice->instrument];
+    double left = 0.0, right = 0.0;
+    if (core->frame - voice->start < (SPANS - 1) * core->span)
+        source_level(core, voice, &left, &right);
+    else {
+        for (size_t i = 0; i < SPANS; ++i) {
+            left = fmax(left, voice->heard[i][0]);
+            right = fmax(right, voice->heard[i][1]);
+        }
+    }
+    double level = amplitude(core, voice);
+    return fmax(akous_drive(left * level, patch->drive) * patch->left,
+                akous_drive(right * level, patch->drive) * patch->right);
+}
+
+/* Keep the highest levels of the latest spans of the note. */
+static void listen(const AkousCore *core, Voice *voice, double left, double right)
+{
+    uint64_t age = core->frame - voice->start;
+    double *peaks = voice->heard[age / core->span % SPANS];
+    if (age % core->span == 0)
+        peaks[0] = peaks[1] = 0.0;
+    peaks[0] = fmax(peaks[0], fabs(left));
+    peaks[1] = fmax(peaks[1], fabs(right));
 }
 
 /* Music always gets a voice, taken from another note if need be. */
@@ -630,11 +660,11 @@ static void start_lanes(Voice *voice, Sample *sample)
 {
     if (!sample_plays(sample, voice->key))
         return;
-    double factor = transposition(sample, voice->key);
+    int semitones = (int)voice->key - (int)sample->key;
     size_t *turn = &sample->turns[voice->key];
     for (size_t i = 0; i < sample->lane_count; ++i) {
         const Take *take = &sample->takes[(*turn + i) % sample->take_count];
-        voice->lanes[voice->lane_count++] = (Lane){akous_play(take, factor),
+        voice->lanes[voice->lane_count++] = (Lane){akous_play(take, semitones),
                                                    sample->lanes[i][0], sample->lanes[i][1]};
     }
     *turn = (*turn + 1) % sample->take_count;
@@ -658,6 +688,7 @@ static void start_voice(AkousCore *core, Voice *voice, uint64_t note_id,
     voice->lane_count = 0;
     for (size_t i = 0; i < patch->sample_count; ++i)
         start_lanes(voice, &patch->samples[i]);
+    memset(voice->heard, 0, sizeof(voice->heard));
     memset(voice->ladder_left, 0, sizeof(voice->ladder_left));
     memset(voice->ladder_right, 0, sizeof(voice->ladder_right));
 }
@@ -798,7 +829,7 @@ static void voice_sample(AkousCore *core, Voice *voice, double *out_left, double
         if (!lane_sounds(core, voice, lane))
             continue;
         double sample = akous_playback_read(&lane->playback, core->kernel,
-                                            (double)(core->frame - voice->start));
+                                            core->frame - voice->start);
         left += sample * lane->left;
         right += sample * lane->right;
     }
@@ -816,6 +847,7 @@ static void voice_sample(AkousCore *core, Voice *voice, double *out_left, double
         left = ladder(left, voice->ladder_left, g, patch->resonance);
         right = ladder(right, voice->ladder_right, g, patch->resonance);
     }
+    listen(core, voice, left, right);
     double level = amplitude(core, voice);
     *out_left = left * level;
     *out_right = right * level;
