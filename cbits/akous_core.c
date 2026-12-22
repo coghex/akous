@@ -1,4 +1,5 @@
 #include "akous_core.h"
+#include "akous_mix.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -40,8 +41,24 @@ typedef struct {
     Envelope amplitude, filter_envelope;
     double drive, level, left, right, source_gain;
     double cutoff, resonance, envelope_octaves, velocity_octaves, filter_gain;
+    size_t group;
     double sum_left, sum_right;
 } Instrument;
+
+typedef struct {
+    double drive;
+    int compressed, reverberant;
+    Compressor compressor;
+    Reverb reverb;
+    double sum_left, sum_right;
+} Group;
+
+typedef struct {
+    int compressed, softened;
+    Compressor compressor;
+    Softener softener;
+    double saturation, level, ceiling;
+} MusicBus;
 
 typedef struct {
     uint64_t frame, note_id;
@@ -49,6 +66,13 @@ typedef struct {
     int note_on;
     unsigned key, velocity;
 } Event;
+
+typedef struct {
+    uint64_t frame;
+    size_t instrument;
+    unsigned key, velocity;
+    double left, right, hold;
+} Trigger;
 
 typedef struct {
     uint64_t note_id, start, release_start, random;
@@ -59,17 +83,30 @@ typedef struct {
     double *phases;
     PinkState *pink;
     double ladder_left[4], ladder_right[4];
+    /* Used by effects only. */
+    double left, right, hold;
 } Voice;
+
+typedef struct {
+    Voice *voices;
+    size_t count;
+} Pool;
 
 struct AkousCore {
     unsigned rate;
     uint64_t seed, frame;
-    size_t voice_count, instrument_count, event_count, next_event;
+    size_t instrument_count, music_instrument_count, group_count;
+    size_t event_count, next_event, trigger_count, next_trigger;
     Instrument *instruments;
+    Group *groups;
     Event *events;
-    Voice *voices;
+    Trigger *triggers;
+    Pool music, effects;
+    MusicBus bus;
+    double effects_level;
+    uint64_t skipped;
+    int clamped;
     double *saw_tables, *square_tables;
-    size_t max_oscillators, max_noises;
 };
 
 static void balance(double level, double pan, double *left, double *right)
@@ -114,26 +151,49 @@ static double *make_tables(int square)
     return tables;
 }
 
-AkousCore *akous_create(unsigned rate, size_t voice_count, uint64_t seed,
-                        size_t instrument_count, size_t event_count)
+AkousCore *akous_create(unsigned rate, uint64_t seed,
+                        size_t voice_count, size_t effect_voice_count,
+                        size_t music_instrument_count, size_t effect_instrument_count,
+                        size_t group_count, size_t event_count, size_t trigger_count)
 {
     AkousCore *core = calloc(1, sizeof(*core));
     if (!core)
         return NULL;
     core->rate = rate;
     core->seed = seed;
-    core->voice_count = voice_count;
-    core->instrument_count = instrument_count;
+    core->music.count = voice_count;
+    core->effects.count = effect_voice_count;
+    core->music_instrument_count = music_instrument_count;
+    core->instrument_count = music_instrument_count + effect_instrument_count;
+    core->group_count = group_count;
     core->event_count = event_count;
-    core->voices = calloc(voice_count, sizeof(Voice));
-    core->instruments = calloc(instrument_count, sizeof(Instrument));
+    core->trigger_count = trigger_count;
+    core->music.voices = calloc(voice_count, sizeof(Voice));
+    core->effects.voices = calloc(effect_voice_count, sizeof(Voice));
+    core->instruments = calloc(core->instrument_count, sizeof(Instrument));
+    core->groups = calloc(group_count, sizeof(Group));
     core->events = calloc(event_count, sizeof(Event));
-    if (!core->voices || (instrument_count && !core->instruments)
-        || (event_count && !core->events)) {
+    core->triggers = calloc(trigger_count, sizeof(Trigger));
+    if (!core->music.voices || !core->effects.voices
+        || (core->instrument_count && !core->instruments)
+        || (group_count && !core->groups)
+        || (event_count && !core->events)
+        || (trigger_count && !core->triggers)) {
         akous_destroy(core);
         return NULL;
     }
     return core;
+}
+
+static void free_pool(Pool *pool)
+{
+    if (pool->voices) {
+        for (size_t i = 0; i < pool->count; ++i) {
+            free(pool->voices[i].phases);
+            free(pool->voices[i].pink);
+        }
+    }
+    free(pool->voices);
 }
 
 void akous_destroy(AkousCore *core)
@@ -146,15 +206,16 @@ void akous_destroy(AkousCore *core)
             free(core->instruments[i].noises);
         }
     }
-    if (core->voices) {
-        for (size_t i = 0; i < core->voice_count; ++i) {
-            free(core->voices[i].phases);
-            free(core->voices[i].pink);
-        }
+    if (core->groups) {
+        for (size_t i = 0; i < core->group_count; ++i)
+            akous_reverb_release(&core->groups[i].reverb);
     }
-    free(core->voices);
+    free_pool(&core->music);
+    free_pool(&core->effects);
     free(core->instruments);
+    free(core->groups);
     free(core->events);
+    free(core->triggers);
     free(core->saw_tables);
     free(core->square_tables);
     free(core);
@@ -171,10 +232,6 @@ int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
     instrument->drive = drive;
     instrument->level = level;
     balance(level, pan, &instrument->left, &instrument->right);
-    if (oscillators > core->max_oscillators)
-        core->max_oscillators = oscillators;
-    if (noises > core->max_noises)
-        core->max_noises = noises;
     return (!oscillators || instrument->oscillators) && (!noises || instrument->noises);
 }
 
@@ -256,17 +313,95 @@ void akous_event(AkousCore *core, size_t index, uint64_t frame, size_t instrumen
     core->events[index] = (Event){frame, note_id, instrument, note_on, key, velocity};
 }
 
-int akous_prepare(AkousCore *core)
+void akous_trigger(AkousCore *core, size_t index, uint64_t frame, size_t instrument,
+                   unsigned key, unsigned velocity, double level, double pan, double hold)
 {
-    for (size_t i = 0; i < core->voice_count; ++i) {
-        Voice *voice = &core->voices[i];
-        voice->phases = calloc(core->max_oscillators, sizeof(double));
-        voice->pink = calloc(core->max_noises, sizeof(PinkState));
-        if ((core->max_oscillators && !voice->phases)
-            || (core->max_noises && !voice->pink))
+    Trigger *trigger = &core->triggers[index];
+    trigger->frame = frame;
+    trigger->instrument = core->music_instrument_count + instrument;
+    trigger->key = key;
+    trigger->velocity = velocity;
+    trigger->hold = hold;
+    balance(level, pan, &trigger->left, &trigger->right);
+}
+
+void akous_join_group(AkousCore *core, size_t instrument, size_t group)
+{
+    core->instruments[instrument].group = group;
+}
+
+void akous_group_drive(AkousCore *core, size_t group, double amount)
+{
+    core->groups[group].drive = amount;
+}
+
+void akous_group_compressor(AkousCore *core, size_t group, double threshold_db,
+                            double ratio, double attack, double release)
+{
+    core->groups[group].compressed = 1;
+    akous_compressor_prepare(&core->groups[group].compressor, core->rate,
+                             threshold_db, ratio, attack, release);
+}
+
+int akous_group_reverb(AkousCore *core, size_t group, double amount, double decay_seconds)
+{
+    core->groups[group].reverberant = 1;
+    return akous_reverb_prepare(&core->groups[group].reverb, core->rate, amount, decay_seconds);
+}
+
+void akous_music_compressor(AkousCore *core, double threshold_db, double ratio,
+                            double attack, double release)
+{
+    core->bus.compressed = 1;
+    akous_compressor_prepare(&core->bus.compressor, core->rate,
+                             threshold_db, ratio, attack, release);
+}
+
+void akous_music_softener(AkousCore *core, double cutoff)
+{
+    core->bus.softened = 1;
+    akous_softener_prepare(&core->bus.softener, core->rate, cutoff);
+}
+
+void akous_levels(AkousCore *core, double saturation, double music_level,
+                  double music_ceiling, double effects_level)
+{
+    /* Round down to a sample value, so that converting the output to float
+     * cannot carry it above the ceiling. */
+    float ceiling = (float)music_ceiling;
+    if (ceiling > music_ceiling)
+        ceiling = nextafterf(ceiling, 0.0f);
+    core->bus.saturation = saturation;
+    core->bus.level = music_level;
+    core->bus.ceiling = ceiling;
+    core->effects_level = effects_level;
+}
+
+static int prepare_pool(Pool *pool, const Instrument *instruments, size_t count)
+{
+    size_t oscillators = 0, noises = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (instruments[i].oscillator_count > oscillators)
+            oscillators = instruments[i].oscillator_count;
+        if (instruments[i].noise_count > noises)
+            noises = instruments[i].noise_count;
+    }
+    for (size_t i = 0; i < pool->count; ++i) {
+        Voice *voice = &pool->voices[i];
+        voice->phases = calloc(oscillators, sizeof(double));
+        voice->pink = calloc(noises, sizeof(PinkState));
+        if ((oscillators && !voice->phases) || (noises && !voice->pink))
             return 0;
     }
     return 1;
+}
+
+int akous_prepare(AkousCore *core)
+{
+    size_t music = core->music_instrument_count;
+    return prepare_pool(&core->music, core->instruments, music)
+        && prepare_pool(&core->effects, core->instruments + music,
+                        core->instrument_count - music);
 }
 
 static double held_level(Envelope envelope, double age)
@@ -296,13 +431,14 @@ static double amplitude(const AkousCore *core, const Voice *voice)
                           voice, core->frame, voice->release_level) * voice->velocity;
 }
 
+/* Music always gets a voice, taken from another note if need be. */
 static Voice *choose_voice(AkousCore *core)
 {
-    Voice *oldest = &core->voices[0];
+    Voice *oldest = &core->music.voices[0];
     Voice *quietest = NULL;
     double quiet_level = 0.0;
-    for (size_t i = 0; i < core->voice_count; ++i) {
-        Voice *voice = &core->voices[i];
+    for (size_t i = 0; i < core->music.count; ++i) {
+        Voice *voice = &core->music.voices[i];
         if (!voice->note_id)
             return voice;
         if (voice->note_id < oldest->note_id)
@@ -337,17 +473,17 @@ static double white_noise(Voice *voice)
     return (double)(z >> 11) * 0x1p-52 - 1.0;
 }
 
-static void start_note(AkousCore *core, const Event *event)
+static void start_voice(AkousCore *core, Voice *voice, uint64_t note_id,
+                        size_t instrument, unsigned key, unsigned velocity)
 {
-    Voice *voice = choose_voice(core);
-    voice->note_id = event->note_id;
+    voice->note_id = note_id;
     voice->start = core->frame;
     voice->releasing = 0;
-    voice->instrument = event->instrument;
-    voice->key = event->key;
-    voice->velocity = event->velocity / 127.0;
-    voice->random = mix64(core->seed ^ (event->note_id * UINT64_C(0xd1b54a32d192ed03)));
-    Instrument *patch = &core->instruments[voice->instrument];
+    voice->instrument = instrument;
+    voice->key = key;
+    voice->velocity = velocity / 127.0;
+    voice->random = mix64(core->seed ^ (note_id * UINT64_C(0xd1b54a32d192ed03)));
+    Instrument *patch = &core->instruments[instrument];
     if (patch->oscillator_count)
         memset(voice->phases, 0, patch->oscillator_count * sizeof(double));
     if (patch->noise_count)
@@ -356,23 +492,60 @@ static void start_note(AkousCore *core, const Event *event)
     memset(voice->ladder_right, 0, sizeof(voice->ladder_right));
 }
 
+static void release_voice(AkousCore *core, Voice *voice)
+{
+    Instrument *patch = &core->instruments[voice->instrument];
+    double age = (double)(core->frame - voice->start);
+    voice->release_level = held_level(patch->amplitude, age);
+    voice->filter_release_level = held_level(patch->filter_envelope, age);
+    voice->release_start = core->frame;
+    voice->releasing = 1;
+    if (patch->amplitude.release == 0.0)
+        voice->note_id = 0;
+}
+
 static void end_note(AkousCore *core, uint64_t note_id)
 {
     if (note_id == 0)
         return;
-    for (size_t i = 0; i < core->voice_count; ++i) {
-        Voice *voice = &core->voices[i];
-        if (voice->note_id != note_id || voice->releasing)
+    for (size_t i = 0; i < core->music.count; ++i) {
+        Voice *voice = &core->music.voices[i];
+        if (voice->note_id == note_id && !voice->releasing) {
+            release_voice(core, voice);
+            return;
+        }
+    }
+}
+
+/* An effect's ID comes from its place in the list, in a range music never
+ * uses, so its noise does not depend on the score or on skipped effects. */
+static void start_effect(AkousCore *core, size_t index)
+{
+    const Trigger *trigger = &core->triggers[index];
+    for (size_t i = 0; i < core->effects.count; ++i) {
+        Voice *voice = &core->effects.voices[i];
+        if (voice->note_id)
             continue;
-        Instrument *patch = &core->instruments[voice->instrument];
-        double age = (double)(core->frame - voice->start);
-        voice->release_level = held_level(patch->amplitude, age);
-        voice->filter_release_level = held_level(patch->filter_envelope, age);
-        voice->release_start = core->frame;
-        voice->releasing = 1;
-        if (patch->amplitude.release == 0.0)
-            voice->note_id = 0;
+        start_voice(core, voice, (UINT64_C(1) << 63) | (index + 1),
+                    trigger->instrument, trigger->key, trigger->velocity);
+        voice->left = trigger->left;
+        voice->right = trigger->right;
+        voice->hold = trigger->hold;
+        if (voice->hold <= 0.0)
+            release_voice(core, voice);
         return;
+    }
+    ++core->skipped;
+}
+
+static void free_finished(AkousCore *core, Pool *pool)
+{
+    for (size_t i = 0; i < pool->count; ++i) {
+        Voice *voice = &pool->voices[i];
+        if (voice->note_id && voice->releasing
+            && (double)(core->frame - voice->release_start)
+               >= core->instruments[voice->instrument].amplitude.release)
+            voice->note_id = 0;
     }
 }
 
@@ -427,7 +600,7 @@ static double ladder(double input, double *state, double g, double resonance)
     return value;
 }
 
-static void mix_voice(AkousCore *core, Voice *voice)
+static void voice_sample(AkousCore *core, Voice *voice, double *out_left, double *out_right)
 {
     Instrument *patch = &core->instruments[voice->instrument];
     double left = 0.0, right = 0.0;
@@ -460,50 +633,141 @@ static void mix_voice(AkousCore *core, Voice *voice)
         right = ladder(right, voice->ladder_right, g, patch->resonance);
     }
     double level = amplitude(core, voice);
-    patch->sum_left += left * level;
-    patch->sum_right += right * level;
+    *out_left = left * level;
+    *out_right = right * level;
 }
 
-static double drive(double input, double amount)
+/* Drive, level and pan, for the sum of a music instrument's notes or for a
+ * single effect. */
+static void finish_instrument(const Instrument *patch, double *left, double *right)
 {
-    return input + amount * (tanh(input * (1.0 + 9.0 * amount)) - input);
+    if (patch->drive > 0.0) {
+        *left = akous_drive(*left, patch->drive);
+        *right = akous_drive(*right, patch->drive);
+    }
+    *left *= patch->left;
+    *right *= patch->right;
+}
+
+static void mix_music(AkousCore *core, double *out_left, double *out_right)
+{
+    double left = 0.0, right = 0.0;
+    for (size_t i = 0; i < core->music.count; ++i) {
+        Voice *voice = &core->music.voices[i];
+        if (!voice->note_id)
+            continue;
+        Instrument *patch = &core->instruments[voice->instrument];
+        double l, r;
+        voice_sample(core, voice, &l, &r);
+        patch->sum_left += l;
+        patch->sum_right += r;
+    }
+    for (size_t i = 0; i < core->music_instrument_count; ++i) {
+        Instrument *patch = &core->instruments[i];
+        finish_instrument(patch, &patch->sum_left, &patch->sum_right);
+        if (patch->group) {
+            core->groups[patch->group - 1].sum_left += patch->sum_left;
+            core->groups[patch->group - 1].sum_right += patch->sum_right;
+        } else {
+            left += patch->sum_left;
+            right += patch->sum_right;
+        }
+        patch->sum_left = 0.0;
+        patch->sum_right = 0.0;
+    }
+    for (size_t i = 0; i < core->group_count; ++i) {
+        Group *group = &core->groups[i];
+        if (group->drive > 0.0) {
+            group->sum_left = akous_drive(group->sum_left, group->drive);
+            group->sum_right = akous_drive(group->sum_right, group->drive);
+        }
+        if (group->compressed)
+            akous_compress(&group->compressor, &group->sum_left, &group->sum_right);
+        if (group->reverberant)
+            akous_reverberate(&group->reverb, &group->sum_left, &group->sum_right);
+        left += group->sum_left;
+        right += group->sum_right;
+        group->sum_left = 0.0;
+        group->sum_right = 0.0;
+    }
+    MusicBus *bus = &core->bus;
+    if (bus->compressed)
+        akous_compress(&bus->compressor, &left, &right);
+    if (bus->saturation > 0.0) {
+        left = akous_drive(left, bus->saturation);
+        right = akous_drive(right, bus->saturation);
+    }
+    if (bus->softened)
+        akous_soften(&bus->softener, &left, &right);
+    *out_left = fmax(-bus->ceiling, fmin(left * bus->level, bus->ceiling));
+    *out_right = fmax(-bus->ceiling, fmin(right * bus->level, bus->ceiling));
+}
+
+static void mix_effects(AkousCore *core, double *out_left, double *out_right)
+{
+    double left = 0.0, right = 0.0;
+    for (size_t i = 0; i < core->effects.count; ++i) {
+        Voice *voice = &core->effects.voices[i];
+        if (!voice->note_id)
+            continue;
+        double l, r;
+        voice_sample(core, voice, &l, &r);
+        finish_instrument(&core->instruments[voice->instrument], &l, &r);
+        left += l * voice->left;
+        right += r * voice->right;
+    }
+    *out_left = left * core->effects_level;
+    *out_right = right * core->effects_level;
+}
+
+static float clamp_output(AkousCore *core, double sample)
+{
+    if (sample >= -1.0 && sample <= 1.0)
+        return (float)sample;
+    core->clamped = 1;
+    return sample > 0.0 ? 1.0f : -1.0f;
 }
 
 void akous_render(AkousCore *core, size_t frames, float *output)
 {
     for (size_t f = 0; f < frames; ++f, ++core->frame) {
-        for (size_t i = 0; i < core->voice_count; ++i) {
-            Voice *voice = &core->voices[i];
-            if (voice->note_id && voice->releasing
-                && (double)(core->frame - voice->release_start)
-                   >= core->instruments[voice->instrument].amplitude.release)
-                voice->note_id = 0;
-        }
+        free_finished(core, &core->music);
         while (core->next_event < core->event_count
                && core->events[core->next_event].frame == core->frame) {
             const Event *event = &core->events[core->next_event++];
             if (event->note_on)
-                start_note(core, event);
+                start_voice(core, choose_voice(core), event->note_id,
+                            event->instrument, event->key, event->velocity);
             else
                 end_note(core, event->note_id);
         }
-        for (size_t i = 0; i < core->voice_count; ++i) {
-            if (core->voices[i].note_id)
-                mix_voice(core, &core->voices[i]);
+        /* Release before freeing, so a voice whose time is up can be reused
+         * by a trigger at this same frame. */
+        for (size_t i = 0; i < core->effects.count; ++i) {
+            Voice *voice = &core->effects.voices[i];
+            if (voice->note_id && !voice->releasing
+                && (double)(core->frame - voice->start) >= voice->hold)
+                release_voice(core, voice);
         }
-        double left = 0.0, right = 0.0;
-        for (size_t i = 0; i < core->instrument_count; ++i) {
-            Instrument *patch = &core->instruments[i];
-            if (patch->drive > 0.0) {
-                patch->sum_left = drive(patch->sum_left, patch->drive);
-                patch->sum_right = drive(patch->sum_right, patch->drive);
-            }
-            left += patch->sum_left * patch->left;
-            right += patch->sum_right * patch->right;
-            patch->sum_left = 0.0;
-            patch->sum_right = 0.0;
-        }
-        output[2 * f] = (float)left;
-        output[2 * f + 1] = (float)right;
+        free_finished(core, &core->effects);
+        while (core->next_trigger < core->trigger_count
+               && core->triggers[core->next_trigger].frame == core->frame)
+            start_effect(core, core->next_trigger++);
+
+        double music_left, music_right, effects_left, effects_right;
+        mix_music(core, &music_left, &music_right);
+        mix_effects(core, &effects_left, &effects_right);
+        output[2 * f] = clamp_output(core, music_left + effects_left);
+        output[2 * f + 1] = clamp_output(core, music_right + effects_right);
     }
+}
+
+int akous_clamped(const AkousCore *core)
+{
+    return core->clamped;
+}
+
+uint64_t akous_skipped(const AkousCore *core)
+{
+    return core->skipped;
 }
