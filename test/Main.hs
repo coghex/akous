@@ -7,7 +7,7 @@ import Data.Bits (shiftL, (.|.))
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
 import Data.Either (isLeft)
-import Data.List (isInfixOf, nub, sort, tails)
+import Data.List (isInfixOf, nub, sort, sortOn, tails)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import FirstListen
@@ -638,7 +638,7 @@ main = hspec $ do
                 buzzing rate = Recording rate (Vector.generate rate (\n -> if even n then 0.8 else -0.8))
                 filtered patch = patch {ladderFilter = Just (LadderFilter 50 0 (Envelope 0 0 1 0) 0 0)}
                 -- The instrument, its key, the frame of the new note and its
-                -- loudness then. A note is young until frame 205.
+                -- loudness then. A note is young until frame 200.
                 steadyCases =
                     [ (sampled [0, 0, 0] [long], 69, 0.6), (sampled [0, 0, 0] [long, short, short], 69, 0.2)
                     , (levelled 0.5 (sampled [0] [long]), 69, 0.1), (sampled [0] [constant 0], 69, 0), (sampled [-1] [constant (-0.4)], 69, 0.4), (sampled [1] [constant (-0.4)], 69, 0.4)
@@ -666,13 +666,15 @@ main = hspec $ do
                     , (filtered (oscillating [(4, 1, 0)]), 81, 1000, 0), (filtered (sampled [0] [long]), 69, 1000, 0.2)
                     -- A tone of 25 Hz is as loud at its zero crossing.
                     , (oscillating [(140.8, 0.8, 0)], 69, 640, 0.8)
-                    -- A drop is noticed within 30 ms.
-                    , (sampled [0] [falling 8000], 69, 2250, 0.1) ]
+                    -- A rise is noticed at once, and a drop within 30 ms.
+                    , (sampled [0] [rising 8000], 69, 2001, 0.8), (sampled [0] [falling 8000], 69, 2240, 0.1)
+                    -- A note only just struck counts for what it will reach.
+                    , (oscillating [(8, 0.5, 0)], 69, 2, 0.5), (sampled [0] [long], 69, 2, 0.2) ]
                 driven x pan = (sampled [0] [constant (realToFrac x)]) {instrumentDrive = 1, instrumentPan = pan}
-                cases = [ (patch, key, frame, (* level)) | (patch, key, level) <- steadyCases, frame <- [200, 400] ]
+                cases = [ (patch, key, frame, (* level)) | (patch, key, level) <- steadyCases, frame <- [199, 400] ]
                     ++ [ (patch, key, frame, (* level)) | (patch, key, frame, level) <- laterCases ]
                     -- Drive raises a quiet note by more than a loud one.
-                    ++ [ (driven x pan, 69, frame, \velocity -> tanh (10 * x * velocity)) | (x, pan) <- [(0.02, -1), (0.1, 1)], frame <- [200, 400] ]
+                    ++ [ (driven x pan, 69, frame, \velocity -> tanh (10 * x * velocity)) | (x, pan) <- [(0.02, -1), (0.1, 1)], frame <- [199, 400] ]
             forM_ [(c, velocity) | c <- cases, velocity <- [127, 64]] $ \((patch, key, frame, level), velocity) -> do
                 let loudness = level (fromIntegral velocity / 127)
                 -- A tone a little quieter or louder than the note competes with it.
@@ -685,6 +687,58 @@ main = hspec $ do
                             samples settings {sampleRate = 8000, voiceCount = voices} (patches ++ [releasing sine]) events [fromIntegral frame + 200]
                     actual <- run 2 [note, tone gain]
                     run 3 quieted >>= near actual
+
+        it "judges a releasing note by its envelope as it is now, not as it was" $
+            forM_ [(0.15, True), (0.25, False)] $ \(gain, takesTone) -> do
+                -- Three quarters of the way down a release of 10 ms, 0.8 has become 0.2.
+                let note = (sampled [-1] [Recording 8000 (Vector.replicate 4000 0.8)]) {amplitudeEnvelope = Envelope 0 0 1 10}
+                    tone = sine { oscillators = [Oscillator Sine 8 0 gain 1], amplitudeEnvelope = Envelope 0 0 1 100000 }
+                    events = [ on 0 69 127, Event 0 2 (NoteOn 69 127), off 1000 69, Event 1000 2 (NoteOff 69)
+                             , Event 1060 3 (NoteOn 60 127) ]
+                output <- samples settings {sampleRate = 8000, voiceCount = 2} [note, tone, sine {instrumentLevel = 0}] events [1100]
+                let (lefts, rights) = unzip (drop 1060 (pairs output))
+                (peak lefts > 0, peak rights > 0) `shouldBe` (takesTone, not takesTone)
+
+        it "steals the older of two notes that are equally loud" $
+            forM_ [(swapped, later) | swapped <- [False, True], later <- [False, True]] $ \(swapped, later) -> do
+                -- A first note, soon over, can give the older of the two the later voice.
+                let config = settings {sampleRate = 8000, voiceCount = 2}
+                    side pan = (sampled [pan] [Recording 8000 (Vector.replicate 4000 0.5)]) {amplitudeEnvelope = Envelope 0 0 1 1000}
+                    (older, younger) = if swapped then (3, 2) else (2, 3)
+                    first = if later then id else drop 1
+                    events = first [ on 0 69 127, Event 0 older (NoteOn 69 127), off 1 69, Event 2 younger (NoteOn 69 127)
+                                   , Event 10 older (NoteOff 69), Event 10 younger (NoteOff 69), Event 600 1 (NoteOn 60 127) ]
+                output <- samples config [sine {instrumentLevel = 0}, side (-1), side 1] events [700]
+                let (lefts, rights) = unzip (drop 600 (pairs output))
+                (peak lefts > 0, peak rights > 0) `shouldBe` (swapped, not swapped)
+
+        it "steals the same notes at every block size and wherever the music starts" $ do
+            let releasing patch = patch {amplitudeEnvelope = Envelope 0 0 1 400}
+                fading pan = releasing (sampled [pan] [Recording 8000 (Vector.generate 4000 (\i -> 0.9 * exp (-(fromIntegral i / 500))))])
+                low = releasing sine {oscillators = [Oscillator Sine 140.8 0 0.3 0.5]}
+                patches = [fading (-1), low, fading 1]
+                config = settings {sampleRate = 8000, voiceCount = 3}
+                score = concat [ [Event t c (NoteOn 69 127), Event (t + 90) c (NoteOff 69)]
+                               | (n, c) <- zip [0 ..] (take 24 (cycle [1, 2, 3, 2, 1, 1, 3])), let t = 131 * n ]
+                shifted by = [event {eventFrame = eventFrame event + by} | event <- score']
+                score' = sortOn eventFrame score
+            whole <- samples config patches (shifted 0) [3500]
+            unlimited <- samples config {voiceCount = 30} patches (shifted 0) [3500]
+            whole `shouldNotBe` unlimited
+            forM_ (partitions 3500) $ \blocks -> samples config patches (shifted 0) blocks >>= (`same` whole)
+            forM_ [1, 17, 40, 333] $ \by -> do
+                later <- samples config patches (shifted by) [3500 + fromIntegral by]
+                drop (2 * fromIntegral by) later `same` whole
+            -- A drop at the end of a span of its own is noticed five spans later.
+            let half = Vector.replicate 2000
+                falling = releasing (sampled [-1] [Recording 8000 (half 0.8 <> half 0.1)])
+                tone = releasing sine {oscillators = [Oscillator Sine 8 0 0.3 1]}
+            forM_ [(by, wait) | by <- [0, 1, 17, 39], wait <- [2200, 2201]] $ \(by, wait) -> do
+                output <- samples config {voiceCount = 2} [falling, tone, sine {instrumentLevel = 0}]
+                    [ on by 69 127, Event by 2 (NoteOn 69 127), off (by + 1) 69, Event (by + 1) 2 (NoteOff 69)
+                    , Event (by + wait) 3 (NoteOn 60 127) ] [fromIntegral (by + wait) + 50]
+                let (lefts, rights) = unzip (drop (fromIntegral (by + wait)) (pairs output))
+                (peak lefts > 0, peak rights > 0) `shouldBe` (wait == 2200, wait == 2201)
 
         it "steals the oldest held sampled note when none is releasing" $ do
             let config = settings {voiceCount = 2}

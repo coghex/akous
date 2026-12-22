@@ -186,7 +186,7 @@ AkousCore *akous_create(unsigned rate, uint64_t seed,
     if (!core)
         return NULL;
     core->rate = rate;
-    core->span = rate / 200 + 1;
+    core->span = rate / 200 + (rate % 200 != 0);
     core->seed = seed;
     core->music.count = voice_count;
     core->effects.count = effect_voice_count;
