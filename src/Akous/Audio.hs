@@ -3,18 +3,21 @@ module Akous.Audio
     ( Audio (..)
     , audioSamples
     , audioPeak
+    , foldPieces
     , writeWav
     ) where
 
-import Control.Monad (foldM, forM_, when)
+import Control.Concurrent (yield)
+import Control.Exception (evaluate)
+import Control.Monad (forM_, when)
 import qualified Data.ByteString.Builder as Builder
 import Data.Bits (shiftR)
 import Data.Int (Int32)
+import qualified Data.Vector.Storable as Vector
 import Data.Word (Word32)
 import Foreign.C.Types (CFloat (..))
-import Foreign.ForeignPtr (ForeignPtr, withForeignPtr)
+import Foreign.ForeignPtr (ForeignPtr, castForeignPtr, withForeignPtr)
 import Foreign.Marshal.Array (advancePtr, peekArray)
-import Foreign.Storable (peekElemOff)
 import System.IO (IOMode (WriteMode), withBinaryFile)
 
 -- | Interleaved stereo samples, with storage owned by Haskell.
@@ -33,11 +36,19 @@ readSamples audio start count = withForeignPtr (audioBuffer audio) $ \buffer ->
 
 -- | The highest absolute sample value, relative to full scale.
 audioPeak :: Audio -> IO Float
-audioPeak audio = withForeignPtr (audioBuffer audio) $ \buffer ->
-    let louder peak i = do
-            CFloat value <- peekElemOff buffer i
-            pure $! max peak (abs value)
-    in foldM louder 0 [0 .. 2 * audioFrames audio - 1]
+audioPeak audio = foldPieces (Vector.foldl' (\peak value -> max peak (abs value))) 0
+    (Vector.unsafeFromForeignPtr0 (castForeignPtr (audioBuffer audio)) (2 * audioFrames audio))
+
+-- | Fold over audio in short pieces, letting other threads run between them. A
+-- loop that allocates nothing would hold them up until it ended.
+foldPieces :: (a -> Vector.Vector Float -> a) -> a -> Vector.Vector Float -> IO a
+foldPieces step result audio
+    | Vector.null audio = pure result
+    | otherwise = do
+        let (piece, rest) = Vector.splitAt 65536 audio
+        next <- evaluate (step result piece)
+        yield
+        foldPieces step next rest
 
 -- | Write a 24-bit stereo WAV file, replacing any file already there. Throws an
 -- 'IOError' if the file cannot be written or the audio is too long for one.
@@ -50,6 +61,7 @@ writeWav path audio = do
         forM_ [0, chunk .. count - 1] $ \start -> do
             values <- readSamples audio start (min chunk (count - start))
             Builder.hPutBuilder file (foldMap sample24 values)
+            yield
   where
     count = 2 * audioFrames audio
     chunk = 8192

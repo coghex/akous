@@ -100,6 +100,34 @@ near actual expected = do
     length actual `shouldBe` length expected
     maximum (0 : zipWith (\a b -> abs (a - b)) actual expected) `shouldSatisfy` (< 1e-6)
 
+-- Whether another thread gets to run well before some work ends. Work that never
+-- lets one in holds it up for all its time at every attempt, while a busy
+-- machine only spoils some of them.
+sharesTime :: IO () -> Expectation
+sharesTime work = attempts (10 :: Int)
+  where
+    attempts left' = do
+        share <- heldUp work
+        if share < 0.5 || left' == 1 then share `shouldSatisfy` (< 0.5) else attempts (left' - 1)
+
+-- The longest time another thread was held up, as a share of the whole.
+heldUp :: IO () -> IO Double
+heldUp work = do
+    latest <- getMonotonicTime >>= newIORef
+    longest <- newIORef 0
+    let note = do
+            now <- getMonotonicTime
+            previous <- readIORef latest
+            writeIORef latest now
+            modifyIORef' longest (max (now - previous))
+    bracket (forkIO (forever (threadDelay 200 >> note))) killThread $ \_ -> do
+        start <- getMonotonicTime
+        writeIORef latest start
+        work
+        note
+        finish <- getMonotonicTime
+        (/ (finish - start)) <$> readIORef longest
+
 measurePitch :: [Float] -> Double
 measurePitch wave =
     let crossings = [ fromIntegral i - realToFrac a / (realToFrac b - realToFrac a)
@@ -926,6 +954,12 @@ main = hspec $ do
                     rendering <- rendered settings silence (Effects [patch] [Trigger 1 1 69 127 1 0 10] 1) [10]
                     audioPeak (renderedAudio rendering) >>= (`shouldBe` expected)
 
+        it "come with the peak level of all of a long render" $
+            forM_ [0, 32767, 32768, 65535, 70000] $ \frame -> do
+                let patch = sampled [1] [Recording 48000 (Vector.fromList [-0.75])]
+                rendering <- rendered settings silence (Effects [patch] [Trigger frame 1 69 127 1 0 10] 1) [70001]
+                audioPeak (renderedAudio rendering) >>= (`shouldBe` 0.75)
+
     describe "the first-listen command" $ do
         it "writes identical files each time, and says what it wrote" $ inTemporaryDirectory $ \directory -> do
             let start name = createProcess (proc "first-listen" [directory </> name])
@@ -1597,21 +1631,21 @@ main = hspec $ do
         it "lets other threads run while it prepares a long score" $ do
             let score = concat [[on (5000 * n) 60 100, off (5000 * n + 1000) 60] | n <- [0 .. 19999]]
                 patch = sine {oscillators = [Oscillator Saw 8 0 1 0], amplitudeEnvelope = Envelope 0 0 1 100}
-            latest <- getMonotonicTime >>= newIORef
-            longest <- newIORef 0
-            let note = do
-                    now <- getMonotonicTime
-                    previous <- readIORef latest
-                    writeIORef latest now
-                    modifyIORef' longest (max (now - previous))
-            bracket (forkIO (forever (threadDelay 200 >> note))) killThread $ \_ -> do
-                start <- getMonotonicTime
-                writeIORef latest start
-                _ <- perform settings (plain [patch] score) noEffects [1]
-                note
-                finish <- getMonotonicTime
-                heldUp <- readIORef longest
-                heldUp `shouldSatisfy` (< (finish - start) / 2)
+            sharesTime $ () <$ perform settings (plain [patch] score) noEffects [1]
+
+        it "lets other threads run while it checks a long recording" $ do
+            let long = Vector.replicate 14400000 0.5 Vector.// [(14399999, 2)]
+            peak' <- pure $! Vector.maximum long
+            peak' `shouldBe` 2
+            -- Refused at the very end, so that nothing but the check runs.
+            sharesTime $ render settings (plain [sampled [0] [Recording 48000 long]] []) noEffects [1] >>= refused "recordingAudio"
+
+        it "checks every value of a long recording" $
+            forM_ [0, 65535, 65536, 131071, 131072, 150000] $ \place -> do
+                let audio = Vector.replicate 150001 0.5
+                    run values = render settings (plain [sine, sampled [0] [flat 1 0, Recording 48000 values]] []) noEffects [1]
+                run audio >>= either (expectationFailure . show) (const (pure ()))
+                run (audio Vector.// [(place, -1.5)]) >>= refused "recordingAudio"
 
         it "reports a core too large to allocate, after refusing invalid fields" $
             forM_ [settings {voiceCount = maxBound}, settings {effectVoiceCount = maxBound}] $ \huge -> do

@@ -37,7 +37,7 @@ module Akous
     , render
     ) where
 
-import Akous.Audio (Audio (..), audioPeak, audioSamples, writeWav)
+import Akous.Audio (Audio (..), audioPeak, audioSamples, foldPieces, writeWav)
 import Control.Exception (Exception, bracket, catch, throwIO)
 import Control.Monad (foldM, forM_, unless, when)
 import qualified Data.Map.Strict as Map
@@ -302,9 +302,15 @@ render settings music effects blocks =
     case validate settings music effects blocks of
         Left err -> pure (Left err)
         Right frames ->
-            catch (Right <$> renderAudio frames) (pure . Left)
+            catch (mapM_ checkAudio recordings >> Right <$> renderAudio frames) (pure . Left)
   where
     instruments = map channelInstrument (musicChannels music) ++ effectInstruments effects
+    recordings = [recordingAudio take' | instrument <- instruments
+                                       , sample <- instrumentSamples instrument, take' <- sampleTakes sample]
+    -- Long enough to need foldPieces, so not part of validate.
+    checkAudio audio = do
+        valid <- foldPieces (\ok piece -> ok && Vector.all (\x -> x >= -1 && x <= 1) piece) True audio
+        unless valid (throwIO (RenderError "recordingAudio"))
     renderAudio frames =
         bracket create cDestroy $ \core -> do
             forM_ (zip [0..] instruments) $ uncurry (prepareInstrument core settings)
@@ -529,7 +535,6 @@ validateInstrument rate instrument = do
         forM_ (sampleTakes sample) $ \take' -> do
             validateRate "recordingRate" (recordingRate take')
             check "recordingAudio (empty)" (not (Vector.null (recordingAudio take')))
-            check "recordingAudio" (Vector.all (\x -> x >= -1 && x <= 1) (recordingAudio take'))
     validateEnvelope "amplitudeEnvelope" (amplitudeEnvelope instrument)
     forM_ (ladderFilter instrument) $ \filt -> do
         range "cutoffHz" 20 20000 (cutoffHz filt)
