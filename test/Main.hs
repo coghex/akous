@@ -26,7 +26,9 @@ samples config instruments events blocks = do
         Left err -> expectationFailure (show err) >> pure []
         Right audio -> do
             audioFrames audio `shouldBe` sum blocks
-            audioSamples audio
+            wave <- audioSamples audio
+            length wave `shouldBe` (2 * audioFrames audio)
+            pure wave
 
 left :: [Float] -> [Float]
 left (l : _ : rest) = l : left rest
@@ -128,6 +130,29 @@ main = hspec $ do
             maximum (map abs (take 500 modulated)) `shouldSatisfy`
                 (> 2 * maximum (map abs (take 500 velocityWave)))
 
+        it "settles at maximum ladder resonance for a sustained note at cutoff" $ do
+            let patch = sine {ladderFilter = Just (LadderFilter 440 1 (Envelope 0 0 1 0) 0 0)}
+                peak = maximum . map abs
+            wave <- left <$> samples settings [patch] [on 0 69 127] [96000]
+            wave `shouldSatisfy` all (\x -> not (isNaN x || isInfinite x))
+            let first = peak (take 24000 (drop 24000 wave))
+                lastWindow = peak (drop 72000 wave)
+            first `shouldSatisfy` (\x -> x > 1 && x < 6)
+            abs (lastWindow - first) `shouldSatisfy` (< 0.01)
+            peak wave `shouldSatisfy` (< 6)
+
+        it "gives consecutive noise notes distinct sequences even with seeds zero and one" $
+            forM_ [0, 1] $ \seed -> do
+                let config = settings {voiceCount = 1, noiseSeed = seed}
+                    patch = sine {oscillators = [], noises = [Noise White 1]}
+                wave <- left <$> samples config [patch] [on 0 69 127, on 256 69 127, on 512 69 127] [768]
+                let a = take 256 wave
+                    b = take 256 (drop 256 wave)
+                    c = drop 512 wave
+                forM_ [(a, b), (a, c), (b, c), (b, a), (c, a), (c, b)] $ \(earlier, later) ->
+                    forM_ [0..2] $ \shift ->
+                        (take (256 - shift) later == drop shift earlier) `shouldBe` False
+
     describe "event order and voice limits" $ do
         it "releases a chord member without ending the others or affecting another channel" $ do
             let events = [on 0 69 127, on 0 72 127, Event 0 2 (NoteOn 69 127), off 100 69]
@@ -164,6 +189,22 @@ main = hspec $ do
             actual <- samples config [patch] [held, loud, quiet, off 50 72, off 60 76, new] [400]
             expected <- samples config [patch] [held, loud, off 50 72, new] [400]
             near (drop 220 actual) (drop 220 expected)
+
+        it "accounts for oscillator and noise source gains when stealing between instruments" $ do
+            let config = settings {voiceCount = 2}
+                gainPatch level = sine {oscillators = [Oscillator Sine 8 0 level 0]}
+                noisePatch level = sine {oscillators = [], noises = [Noise White level]}
+                released patch = patch {amplitudeEnvelope = Envelope 0 0 1 1000}
+                events = [on 0 69 100, Event 0 2 (NoteOn 72 127),
+                          off 20 69, Event 20 2 (NoteOff 72), on 40 76 127]
+            forM_ [(gainPatch 1, gainPatch 0.01), (noisePatch 1, noisePatch 0.01)] $
+                \(loud, quiet) -> do
+                    let loudPatch = released loud
+                        quietPatch = released quiet
+                    actual <- samples config [loudPatch, quietPatch] events [400]
+                    expected <- samples config {voiceCount = 3}
+                        [loudPatch, quietPatch {instrumentLevel = 0}] events [400]
+                    near (drop 80 actual) (drop 80 expected)
 
         it "steals the oldest held voice even when another is quieter" $ do
             let config = settings {voiceCount = 2}

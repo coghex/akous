@@ -91,14 +91,14 @@ data Event = Event
     } deriving (Eq, Show)
 
 -- | Interleaved stereo samples, with storage owned by Haskell.
-data Audio = Audio
-    { audioFrames :: Int
-    , audioBuffer :: ForeignPtr CFloat
-    }
+data Audio = Audio !Int !(ForeignPtr CFloat)
+
+audioFrames :: Audio -> Int
+audioFrames (Audio frames _) = frames
 
 audioSamples :: Audio -> IO [Float]
-audioSamples audio = withForeignPtr (audioBuffer audio) $ \buffer ->
-    map (\(CFloat value) -> value) <$> peekArray (2 * audioFrames audio) buffer
+audioSamples (Audio frames buffer) = withForeignPtr buffer $ \samples ->
+    map (\(CFloat value) -> value) <$> peekArray (2 * frames) samples
 
 -- | Invalid fields or failure to allocate the prepared core.
 newtype RenderError = RenderError String deriving (Eq, Show)

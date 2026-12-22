@@ -38,7 +38,7 @@ typedef struct {
     Oscillator *oscillators;
     Noise *noises;
     Envelope amplitude, filter_envelope;
-    double drive, level, left, right;
+    double drive, level, left, right, source_gain;
     double cutoff, resonance, envelope_octaves, velocity_octaves, filter_gain;
     double sum_left, sum_right;
 } Instrument;
@@ -182,7 +182,9 @@ int akous_oscillator(AkousCore *core, size_t instrument, size_t index,
                      int waveform, double footage, double detune,
                      double level, double pan)
 {
-    Oscillator *oscillator = &core->instruments[instrument].oscillators[index];
+    Instrument *patch = &core->instruments[instrument];
+    Oscillator *oscillator = &patch->oscillators[index];
+    patch->source_gain += level;
     oscillator->waveform = waveform;
     balance(level, pan, &oscillator->left, &oscillator->right);
     const double *tables = NULL;
@@ -213,7 +215,9 @@ int akous_oscillator(AkousCore *core, size_t instrument, size_t index,
 void akous_noise(AkousCore *core, size_t instrument, size_t index,
                  int pink, double level)
 {
-    core->instruments[instrument].noises[index] = (Noise){pink, level};
+    Instrument *patch = &core->instruments[instrument];
+    patch->noises[index] = (Noise){pink, level};
+    patch->source_gain += level;
 }
 
 void akous_envelope(AkousCore *core, size_t instrument, int filter,
@@ -238,7 +242,9 @@ void akous_filter(AkousCore *core, size_t instrument, double cutoff,
 {
     Instrument *patch = &core->instruments[instrument];
     patch->cutoff = cutoff;
-    patch->resonance = resonance * 4.0;
+    /* The linear ladder self-oscillates at feedback 4. Leave damping even
+     * at the highest valid resonance so a held note reaches steady state. */
+    patch->resonance = resonance * 3.8;
     patch->envelope_octaves = envelope_octaves;
     patch->velocity_octaves = velocity_octaves;
     patch->filter_gain = filter_gain(cutoff, core->rate);
@@ -302,9 +308,10 @@ static Voice *choose_voice(AkousCore *core)
         if (voice->note_id < oldest->note_id)
             oldest = voice;
         if (voice->releasing) {
-            /* Estimate loudness from the current envelope, velocity and patch
-             * level, independent of the waveform's instantaneous phase. */
-            double level = amplitude(core, voice) * core->instruments[voice->instrument].level;
+            /* Estimate loudness from the current envelope, velocity and
+             * prepared source and patch gains, without phase dependence. */
+            const Instrument *patch = &core->instruments[voice->instrument];
+            double level = amplitude(core, voice) * patch->level * patch->source_gain;
             if (!quietest || level < quiet_level
                 || (level == quiet_level && voice->note_id < quietest->note_id)) {
                 quietest = voice;
@@ -315,13 +322,18 @@ static Voice *choose_voice(AkousCore *core)
     return quietest ? quietest : oldest;
 }
 
-/* SplitMix64: each voice gets its own deterministic noise sequence. */
-static double white_noise(Voice *voice)
+/* SplitMix64 finalizer, also used to decorrelate the per-note initial states. */
+static uint64_t mix64(uint64_t z)
 {
-    uint64_t z = (voice->random += UINT64_C(0x9e3779b97f4a7c15));
     z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
     z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
-    z ^= z >> 31;
+    return z ^ (z >> 31);
+}
+
+static double white_noise(Voice *voice)
+{
+    voice->random += UINT64_C(0x9e3779b97f4a7c15);
+    uint64_t z = mix64(voice->random);
     return (double)(z >> 11) * 0x1p-52 - 1.0;
 }
 
@@ -334,7 +346,7 @@ static void start_note(AkousCore *core, const Event *event)
     voice->instrument = event->instrument;
     voice->key = event->key;
     voice->velocity = event->velocity / 127.0;
-    voice->random = core->seed ^ (event->note_id * UINT64_C(0x9e3779b97f4a7c15));
+    voice->random = mix64(core->seed ^ (event->note_id * UINT64_C(0xd1b54a32d192ed03)));
     Instrument *patch = &core->instruments[voice->instrument];
     if (patch->oscillator_count)
         memset(voice->phases, 0, patch->oscillator_count * sizeof(double));
