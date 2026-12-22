@@ -1,0 +1,301 @@
+# The first player: C core and instrument files
+
+Status: proposed, 22 December 2026. Nothing here is built. The field names are
+a starting point and will change as real patches are written.
+
+This covers how Akous turns a score, some instruments and a burst of effects
+into sound. It serves the first milestone in the [vision](../vision.md): one
+MIDI track played well from the command line, with effects over it.
+
+## 1. Who does what
+
+| Haskell | C core |
+| --- | --- |
+| Reads track, instrument and effect files | Runs oscillators, samples, filters and envelopes |
+| Parses MIDI and turns it into timed events | Performs those events at the exact sample |
+| Decodes and checks samples before playback | Mixes groups, music and effects |
+| Sends commands and reads status | Fills the sound card's buffer |
+
+One C function produces the next block of audio. The sound card calls it when
+playing, and Akous calls it in a loop when rendering a WAV. Both paths
+therefore sound the same, and tests need no audio device.
+
+Rules for that function:
+
+- It never allocates, locks, reads files or calls Haskell.
+- Everything it reads is prepared in advance and does not change while in use.
+- Commands arrive through a fixed-size queue. When it is full, the sender is
+  told at once.
+- Finished tracks and samples go back through a second queue, and Haskell frees
+  them.
+- The result does not depend on the block size.
+
+[miniaudio](https://miniaud.io) opens the device and decodes files. Akous does
+its own mixing, because groups, shared distortion and exact event timing are
+the heart of the project.
+
+### Scores and seeking
+
+Haskell converts a MIDI file into a list of events, each with a frame number,
+channel, and note or controller change. The core knows nothing about MIDI
+files, which keeps V-5 open: something else could supply those events later.
+
+To seek, Haskell works out which notes are held and where every controller
+stands at the new position, and starts the core from there.
+
+## 2. The signal path
+
+```text
+notes → voices → instrument → group → music bus ─┐
+                                                  ├→ output
+effects → voices ───────────────→ effects bus ───┘
+```
+
+- **Voice:** one sounding note, with its own oscillators or samples, filter and
+  envelope.
+- **Instrument:** its notes added together, then drive, level and pan.
+  Distortion comes after the notes are summed, so chords growl as chords.
+- **Group:** several instruments sharing drive, compression and reverb. This is
+  where a wall of sound is made.
+- **Music bus:** compression, saturation and a softened top end. This makes the
+  music dense and distant.
+- **Effects bus:** level only. It has none of the music's processing.
+
+There is no compressor or limiter across the final output, because it would
+blunt the effects. The music bus instead has a fixed ceiling that leaves room
+above it for effects. A plain safety clamp guards the output, and a render
+reports if it was ever reached.
+
+Voices come from two fixed pools. When music runs out, it takes the quietest
+note already fading, then the oldest. When effects run out, the new one is
+skipped.
+
+## 3. Instrument files
+
+Instruments are TOML. The signal path is fixed: sources, filter, envelope,
+drive. There is no patch-cable graph. Idou had one and it took over the project.
+
+### Drone
+
+```toml
+[[oscillator]]
+waveform = "saw"
+footage = 16
+detune_cents = -4.0
+level = 0.5
+pan = -0.6
+
+[[oscillator]]
+waveform = "saw"
+footage = 16
+detune_cents = 5.0
+level = 0.5
+pan = 0.6
+
+[[noise]]
+color = "pink"
+level = 0.08
+
+[filter]
+kind = "ladder"
+cutoff_hz = 240
+resonance = 0.35
+
+[envelope]
+attack_ms = 4000
+decay_ms = 0
+sustain = 1.0
+release_ms = 9000
+
+[controls]
+cc74 = "filter.cutoff"
+```
+
+`[controls]` lets the score move a setting, so a filter can open over three
+minutes. Changes are smoothed.
+
+### Sequence bass
+
+```toml
+mode = "mono"
+
+[[oscillator]]
+waveform = "square"
+footage = 16
+level = 0.8
+
+[filter]
+kind = "ladder"
+cutoff_hz = 180
+resonance = 0.5
+envelope_octaves = 3.0
+velocity_octaves = 1.0
+envelope = { attack_ms = 1, decay_ms = 160, sustain = 0.0, release_ms = 60 }
+
+[envelope]
+attack_ms = 1
+decay_ms = 220
+sustain = 0.4
+release_ms = 60
+```
+
+### Pad and choir
+
+A pad uses the fields above with slow envelopes and wide detuned oscillators.
+A choir adds `[[formant]]` entries, the fixed resonances that give Alternatim's
+choir its vowels:
+
+```toml
+[[formant]]
+hz = 420
+q = 4.2
+gain = 2.1
+```
+
+### Distorted chord
+
+Each key plays a whole chord built on that note. A synthesized version stands in
+until the guitar is recorded, and the score does not change when it is:
+
+```toml
+[[oscillator]]
+waveform = "saw"
+footage = 16
+semitones = 0
+level = 0.6
+
+[[oscillator]]
+waveform = "saw"
+footage = 16
+semitones = 7
+level = 0.5
+
+[drive]
+amount = 0.8
+tone_hz = 3200
+```
+
+The recorded version replaces the sources:
+
+```toml
+[[sample]]
+key = "A0"
+follow_pitch = false
+takes = [
+    "samples/chord-a0-1.flac",
+    "samples/chord-a0-2.flac",
+    "samples/chord-a0-3.flac",
+    "samples/chord-a0-4.flac",
+    "samples/chord-a0-5.flac",
+    "samples/chord-a0-6.flac",
+]
+lanes = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]
+```
+
+`lanes` is the wall. It plays several separate performances at once, each at
+its own pan position. Repeated notes rotate which take goes to which lane. With
+one lane, takes simply alternate, which keeps fast picking from sounding like a
+machine gun.
+
+A sample can also have a `velocity` range, a range of `keys` it covers, and a
+loop:
+
+```toml
+loop = { start_ms = 4200, end_ms = 13800, crossfade_ms = 900 }
+```
+
+### Drum kit
+
+A kit maps keys to ordinary instruments, so any drum can also be an effect:
+
+```toml
+[keys]
+C1  = { instrument = "kick.toml" }
+D1  = { instrument = "snare.toml", pan = 0.1 }
+"F#1" = { instrument = "hat-closed.toml", choke = "hat" }
+"A#1" = { instrument = "hat-open.toml", choke = "hat" }
+```
+
+Sounds sharing a `choke` name cut each other off.
+
+## 4. Tracks and effects
+
+A track joins a score to its instruments and groups:
+
+```toml
+score = "first-wall.mid"
+
+[channels]
+1 = { instrument = "drone.toml", group = "wall" }
+2 = { instrument = "chord.toml", group = "wall" }
+3 = { instrument = "bass.toml" }
+10 = { instrument = "kit.toml", group = "wall" }
+
+[groups.wall]
+drive = 0.3
+compress = { threshold_db = -24, ratio = 4, attack_ms = 5, release_ms = 250 }
+reverb = { amount = 0.35, decay_seconds = 4.5 }
+```
+
+An effect plays an instrument once, with small variations:
+
+```toml
+instruments = ["strike-1.toml", "strike-2.toml"]
+key = "C3"
+pitch_variation_cents = 60
+level_variation_db = 2
+limit = 3
+```
+
+Variation uses a seeded sequence, so a render can be repeated exactly.
+
+## 5. What a game sees
+
+```haskell
+withAkous   ∷ Settings → (Akous → IO a) → IO a
+loadTrack   ∷ Akous → FilePath → IO (Either LoadError Track)
+loadEffect  ∷ Akous → FilePath → IO (Either LoadError Effect)
+
+play        ∷ Akous → Track → IO Accepted
+pause       ∷ Akous → IO Accepted
+resume      ∷ Akous → IO Accepted
+stop        ∷ Akous → IO Accepted
+seek        ∷ Akous → Seconds → IO Accepted
+trigger     ∷ Akous → Effect → Placement → IO Accepted
+status      ∷ Akous → IO Status
+```
+
+`Placement` holds level and pan for now and is where spatial audio will go.
+Without a sound card, `withAkous` still runs, every call works silently, and
+`status` says why. Load errors name the file and the field.
+
+## 6. Recordings
+
+- Record at 48 kHz and 24-bit, dry. Store as FLAC in this repository.
+- Store one mono file per performance. When two microphones are used, blend
+  them first and keep the originals outside the repository.
+- Samples are held in memory. A 15-second chord with six mono takes needs about
+  17 MB, so the number of long chords is worth watching.
+
+## 7. Order of work
+
+1. **First listen.** The core, polyphonic oscillators and samples, groups, and
+   both buses. Render one WAV: the wall, with a sharp pick strike over it. This
+   tests the central idea of V-8 before anything else is built on it.
+2. **Files and scores.** Instrument, kit and track files, and MIDI.
+3. **The player.** Live output and the command-line tool with play, pause, stop
+   and seek.
+4. **Effects.** Effect files, variations and limits, triggered over live music.
+
+A two-minute portfolio piece grows alongside: drone, sequence, slow drums, then
+the wall.
+
+Automated checks render to memory. They cover timing, pitch, held and released
+notes, identical output at different block sizes, voice limits, and effects
+passing through untouched by the music's processing. The owner judges the sound.
+
+## 8. To settle by listening
+
+- How hard the music bus compresses, and how much top end it loses.
+- How far the music's ceiling sits below full level.
+- Whether six lanes are needed, or fewer give the same weight.
