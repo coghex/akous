@@ -1,16 +1,19 @@
 module Main (main) where
 
 import Akous
+import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (bracket)
-import Control.Monad (forM, forM_)
+import Control.Monad (forM, forM_, forever)
 import Data.Bits (shiftL, (.|.))
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
 import Data.Either (isLeft)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, nub, sort, sortOn, tails)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import FirstListen
+import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32)
 import System.Directory (createDirectory, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
 import System.Exit (ExitCode (..))
@@ -972,6 +975,10 @@ main = hspec $ do
             let path = directory </> "missing" </> "out.wav"
             forM_ [ (["--ratio", "0.5", path], "--ratio"), (["--ratio=NaN", path], "--ratio"), (["--threshold", "1", path], "--threshold")
                   , (["--top", "loud", path], "--top"), (["--ceiling", "1.1", path], "--ceiling"), (["--lanes", "7", path], "--lanes")
+                  , (["--threshold=-Infinity", path], "--threshold"), (["--top=1e999999999", path], "--top"), (["--ceiling=0.5x", path], "--ceiling")
+                  -- As an Int each of these would be 1 or 6.
+                  , (["--lanes=18446744073709551617", path], "--lanes"), (["--lanes=18446744073709551622", path], "--lanes")
+                  , (["--lanes=-18446744073709551615", path], "--lanes"), (["--lanes=1e0", path], "--lanes"), (["--lanes=3x", path], "--lanes")
                   , (["--lanes", "0", path], "--lanes"), (["--lanes", "2.5", path], "--lanes"), (["--volume", "1", path], "--volume")
                   , ([], "output file"), ([path, path], "output file") ] $ \(arguments, expected) -> do
                 result <- firstListen arguments
@@ -1571,7 +1578,8 @@ main = hspec $ do
                 mapM_ (refuses field . input) [low - tiny, high + tiny]
             forM_ keys $ \(field, input) -> do
                 mapM_ (accepts . input) [0, 127]
-                mapM_ (refuses field . input) [-1, 128]
+                -- The last three would be valid again in 32 bits.
+                mapM_ (refuses field . input) [-1, 128, minBound, 2 ^ (32 :: Int) + 60, 60 - 2 ^ (32 :: Int)]
             let recording rate values = patch id (sampled [0] [flat 1 0, Recording rate (Vector.fromList values)])
             mapM_ accepts [recording 1 [1], recording 4294967295 [-1], recording 48000 [0, 1, -1]]
             forM_ [recording 0 [0], recording (-1) [0], recording 4294967296 [0]] (refuses "recordingRate")
@@ -1585,6 +1593,25 @@ main = hspec $ do
             refuses "ratio" (ratioOf (1 - tiny))
             accepts (slowTop 3999)
             refuses "musicTopHz" (slowTop 4000)
+
+        it "lets other threads run while it prepares a long score" $ do
+            let score = concat [[on (5000 * n) 60 100, off (5000 * n + 1000) 60] | n <- [0 .. 19999]]
+                patch = sine {oscillators = [Oscillator Saw 8 0 1 0], amplitudeEnvelope = Envelope 0 0 1 100}
+            latest <- getMonotonicTime >>= newIORef
+            longest <- newIORef 0
+            let note = do
+                    now <- getMonotonicTime
+                    previous <- readIORef latest
+                    writeIORef latest now
+                    modifyIORef' longest (max (now - previous))
+            bracket (forkIO (forever (threadDelay 200 >> note))) killThread $ \_ -> do
+                start <- getMonotonicTime
+                writeIORef latest start
+                _ <- perform settings (plain [patch] score) noEffects [1]
+                note
+                finish <- getMonotonicTime
+                heldUp <- readIORef longest
+                heldUp `shouldSatisfy` (< (finish - start) / 2)
 
         it "reports a core too large to allocate, after refusing invalid fields" $
             forM_ [settings {voiceCount = maxBound}, settings {effectVoiceCount = maxBound}] $ \huge -> do

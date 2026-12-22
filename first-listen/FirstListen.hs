@@ -147,7 +147,8 @@ flags =
         "where the music's top end starts to fall away"
     , number "ceiling" "LEVEL" optionCeiling (\x o -> o {optionCeiling = x}) (0, 1)
         "highest level of the music, where 1 is full scale"
-    , number "lanes" "N" optionLanes (\x o -> o {optionLanes = x}) (1, 6)
+    -- Read as an Integer, because an Int would wrap round into the range.
+    , number "lanes" "N" (toInteger . optionLanes) (\x o -> o {optionLanes = fromInteger x}) (1, 6)
         "guitar performances heard at once, a whole number"
     , Option [] ["help"] (NoArg Help) "show this help"
     ]

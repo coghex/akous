@@ -46,5 +46,6 @@ test-suite akous-test
     hs-source-dirs: test, first-listen
     main-is: Main.hs
     other-modules: FirstListen, StandIn
+    ghc-options: -threaded
     build-tool-depends: akous:first-listen
     build-depends: base >=4.22 && <4.23, akous, bytestring, directory, filepath, hspec, process, vector

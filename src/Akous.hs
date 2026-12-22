@@ -252,17 +252,19 @@ instance Exception RenderError
 
 data Core
 
-foreign import ccall unsafe "akous_create" cCreate
+-- An unsafe call holds up every other Haskell thread, so only calls that take a
+-- short, fixed time are unsafe.
+foreign import ccall safe "akous_create" cCreate
     :: CUInt -> Word64 -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize
     -> IO (Ptr Core)
-foreign import ccall unsafe "akous_destroy" cDestroy :: Ptr Core -> IO ()
-foreign import ccall unsafe "akous_instrument" cInstrument
+foreign import ccall safe "akous_destroy" cDestroy :: Ptr Core -> IO ()
+foreign import ccall safe "akous_instrument" cInstrument
     :: Ptr Core -> CSize -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
-foreign import ccall unsafe "akous_oscillator" cOscillator
+foreign import ccall safe "akous_oscillator" cOscillator
     :: Ptr Core -> CSize -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO CInt
 foreign import ccall unsafe "akous_noise" cNoise
     :: Ptr Core -> CSize -> CSize -> CInt -> CDouble -> IO ()
-foreign import ccall unsafe "akous_sample" cSample
+foreign import ccall safe "akous_sample" cSample
     :: Ptr Core -> CSize -> CSize -> CUInt -> CInt -> CDouble -> CSize -> CSize -> IO CInt
 foreign import ccall unsafe "akous_lane" cLane
     :: Ptr Core -> CSize -> CSize -> CSize -> CDouble -> IO ()
@@ -280,7 +282,7 @@ foreign import ccall unsafe "akous_join_group" cJoinGroup :: Ptr Core -> CSize -
 foreign import ccall unsafe "akous_group_drive" cGroupDrive :: Ptr Core -> CSize -> CDouble -> IO ()
 foreign import ccall unsafe "akous_group_compressor" cGroupCompressor
     :: Ptr Core -> CSize -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
-foreign import ccall unsafe "akous_group_reverb" cGroupReverb
+foreign import ccall safe "akous_group_reverb" cGroupReverb
     :: Ptr Core -> CSize -> CDouble -> CDouble -> IO CInt
 foreign import ccall unsafe "akous_music_compressor" cMusicCompressor
     :: Ptr Core -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
@@ -289,7 +291,7 @@ foreign import ccall unsafe "akous_levels" cLevels
     :: Ptr Core -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_clamped" cClamped :: Ptr Core -> IO CInt
 foreign import ccall unsafe "akous_skipped" cSkipped :: Ptr Core -> IO Word64
-foreign import ccall unsafe "akous_prepare" cPrepare :: Ptr Core -> IO CInt
+foreign import ccall safe "akous_prepare" cPrepare :: Ptr Core -> IO CInt
 foreign import ccall safe "akous_render" cRender :: Ptr Core -> CSize -> Ptr CFloat -> IO ()
 
 -- | Render the sum of the requested block lengths. Each length must be
