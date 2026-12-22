@@ -1,5 +1,6 @@
 #include "akous_core.h"
 #include "akous_mix.h"
+#include "akous_sample.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -35,9 +36,21 @@ typedef struct {
 } PinkState;
 
 typedef struct {
-    size_t oscillator_count, noise_count;
+    int follow;
+    unsigned key;
+    double level;
+    size_t lane_count, take_count;
+    double (*lanes)[2];
+    Take *takes;
+    /* The take that starts each key's next note. */
+    size_t turns[KEY_COUNT];
+} Sample;
+
+typedef struct {
+    size_t oscillator_count, noise_count, sample_count;
     Oscillator *oscillators;
     Noise *noises;
+    Sample *samples;
     Envelope amplitude, filter_envelope;
     double drive, level, left, right, source_gain;
     double cutoff, resonance, envelope_octaves, velocity_octaves, filter_gain;
@@ -75,6 +88,11 @@ typedef struct {
 } Trigger;
 
 typedef struct {
+    Playback playback;
+    double level, left, right;
+} Lane;
+
+typedef struct {
     uint64_t note_id, start, release_start, random;
     int releasing;
     unsigned key;
@@ -82,6 +100,8 @@ typedef struct {
     double velocity, release_level, filter_release_level;
     double *phases;
     PinkState *pink;
+    Lane *lanes;
+    size_t lane_count;
     double ladder_left[4], ladder_right[4];
     /* Used by effects only. */
     double left, right, hold;
@@ -106,7 +126,7 @@ struct AkousCore {
     double effects_level;
     uint64_t skipped;
     int clamped;
-    double *saw_tables, *square_tables;
+    double *saw_tables, *square_tables, *kernel;
 };
 
 static void balance(double level, double pan, double *left, double *right)
@@ -185,12 +205,29 @@ AkousCore *akous_create(unsigned rate, uint64_t seed,
     return core;
 }
 
+static void free_samples(Instrument *instrument)
+{
+    if (instrument->samples) {
+        for (size_t i = 0; i < instrument->sample_count; ++i) {
+            Sample *sample = &instrument->samples[i];
+            if (sample->takes) {
+                for (size_t t = 0; t < sample->take_count; ++t)
+                    akous_take_release(&sample->takes[t]);
+            }
+            free(sample->takes);
+            free(sample->lanes);
+        }
+    }
+    free(instrument->samples);
+}
+
 static void free_pool(Pool *pool)
 {
     if (pool->voices) {
         for (size_t i = 0; i < pool->count; ++i) {
             free(pool->voices[i].phases);
             free(pool->voices[i].pink);
+            free(pool->voices[i].lanes);
         }
     }
     free(pool->voices);
@@ -204,6 +241,7 @@ void akous_destroy(AkousCore *core)
         for (size_t i = 0; i < core->instrument_count; ++i) {
             free(core->instruments[i].oscillators);
             free(core->instruments[i].noises);
+            free_samples(&core->instruments[i]);
         }
     }
     if (core->groups) {
@@ -218,21 +256,25 @@ void akous_destroy(AkousCore *core)
     free(core->triggers);
     free(core->saw_tables);
     free(core->square_tables);
+    free(core->kernel);
     free(core);
 }
 
 int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
-                     size_t noises, double drive, double level, double pan)
+                     size_t noises, size_t samples, double drive, double level, double pan)
 {
     Instrument *instrument = &core->instruments[index];
     instrument->oscillator_count = oscillators;
     instrument->noise_count = noises;
+    instrument->sample_count = samples;
     instrument->oscillators = calloc(oscillators, sizeof(Oscillator));
     instrument->noises = calloc(noises, sizeof(Noise));
+    instrument->samples = calloc(samples, sizeof(Sample));
     instrument->drive = drive;
     instrument->level = level;
     balance(level, pan, &instrument->left, &instrument->right);
-    return (!oscillators || instrument->oscillators) && (!noises || instrument->noises);
+    return (!oscillators || instrument->oscillators) && (!noises || instrument->noises)
+        && (!samples || instrument->samples);
 }
 
 int akous_oscillator(AkousCore *core, size_t instrument, size_t index,
@@ -275,6 +317,42 @@ void akous_noise(AkousCore *core, size_t instrument, size_t index,
     Instrument *patch = &core->instruments[instrument];
     patch->noises[index] = (Noise){pink, level};
     patch->source_gain += level;
+}
+
+int akous_sample(AkousCore *core, size_t instrument, size_t index, unsigned key,
+                 int follow, double level, size_t lanes, size_t takes)
+{
+    Sample *sample = &core->instruments[instrument].samples[index];
+    sample->key = key;
+    sample->follow = follow;
+    sample->level = level;
+    sample->lane_count = lanes;
+    sample->take_count = takes;
+    sample->lanes = calloc(lanes, sizeof(*sample->lanes));
+    sample->takes = calloc(takes, sizeof(Take));
+    return sample->lanes && sample->takes;
+}
+
+void akous_lane(AkousCore *core, size_t instrument, size_t sample, size_t index, double pan)
+{
+    Sample *owner = &core->instruments[instrument].samples[sample];
+    balance(owner->level, pan, &owner->lanes[index][0], &owner->lanes[index][1]);
+}
+
+static double transposition(const Sample *sample, unsigned key)
+{
+    return exp2(((double)key - sample->key) / 12.0);
+}
+
+int akous_take(AkousCore *core, size_t instrument, size_t sample, size_t index,
+               unsigned rate, const float *audio, size_t length)
+{
+    Sample *owner = &core->instruments[instrument].samples[sample];
+    if (!core->kernel)
+        core->kernel = akous_kernel_create();
+    return core->kernel
+        && akous_take_prepare(&owner->takes[index], core->kernel, core->rate, rate, audio,
+                              length, owner->follow ? transposition(owner, KEY_COUNT - 1) : 1.0);
 }
 
 void akous_envelope(AkousCore *core, size_t instrument, int filter,
@@ -381,19 +459,26 @@ void akous_levels(AkousCore *core, double saturation, double music_level,
  * With no instruments at all the array may be null, so only index it here. */
 static int prepare_pool(AkousCore *core, Pool *pool, size_t first, size_t end)
 {
-    size_t oscillators = 0, noises = 0;
+    size_t oscillators = 0, noises = 0, lanes = 0;
     for (size_t i = first; i < end; ++i) {
         const Instrument *patch = &core->instruments[i];
         if (patch->oscillator_count > oscillators)
             oscillators = patch->oscillator_count;
         if (patch->noise_count > noises)
             noises = patch->noise_count;
+        size_t total = 0;
+        for (size_t s = 0; s < patch->sample_count; ++s)
+            total += patch->samples[s].lane_count;
+        if (total > lanes)
+            lanes = total;
     }
     for (size_t i = 0; i < pool->count; ++i) {
         Voice *voice = &pool->voices[i];
         voice->phases = calloc(oscillators, sizeof(double));
         voice->pink = calloc(noises, sizeof(PinkState));
-        if ((oscillators && !voice->phases) || (noises && !voice->pink))
+        voice->lanes = calloc(lanes, sizeof(Lane));
+        if ((oscillators && !voice->phases) || (noises && !voice->pink)
+            || (lanes && !voice->lanes))
             return 0;
     }
     return 1;
@@ -433,6 +518,58 @@ static double amplitude(const AkousCore *core, const Voice *voice)
                           voice, core->frame, voice->release_level) * voice->velocity;
 }
 
+static int sample_plays(const Sample *sample, unsigned key)
+{
+    return sample->follow || sample->key == key;
+}
+
+static int synthesizes(const Instrument *patch)
+{
+    return patch->oscillator_count || patch->noise_count;
+}
+
+/* Whether a key has any source at all. A note without one takes no voice. */
+static int has_source(const Instrument *patch, unsigned key)
+{
+    if (synthesizes(patch))
+        return 1;
+    for (size_t i = 0; i < patch->sample_count; ++i) {
+        if (sample_plays(&patch->samples[i], key))
+            return 1;
+    }
+    return 0;
+}
+
+static int lane_sounds(const AkousCore *core, const Voice *voice, const Lane *lane)
+{
+    return (double)(core->frame - voice->start) < lane->playback.end;
+}
+
+/* Oscillators and noise never end by themselves, but every lane may have. */
+static int exhausted(const AkousCore *core, const Voice *voice)
+{
+    if (synthesizes(&core->instruments[voice->instrument]))
+        return 0;
+    for (size_t i = 0; i < voice->lane_count; ++i) {
+        if (lane_sounds(core, voice, &voice->lanes[i]))
+            return 0;
+    }
+    return 1;
+}
+
+/* Estimate loudness from the current envelope, velocity, patch level and the
+ * levels of the sources still sounding, without phase dependence. */
+static double loudness(const AkousCore *core, const Voice *voice)
+{
+    const Instrument *patch = &core->instruments[voice->instrument];
+    double gain = patch->source_gain;
+    for (size_t i = 0; i < voice->lane_count; ++i) {
+        if (lane_sounds(core, voice, &voice->lanes[i]))
+            gain += voice->lanes[i].level;
+    }
+    return amplitude(core, voice) * patch->level * gain;
+}
+
 /* Music always gets a voice, taken from another note if need be. */
 static Voice *choose_voice(AkousCore *core)
 {
@@ -446,10 +583,7 @@ static Voice *choose_voice(AkousCore *core)
         if (voice->note_id < oldest->note_id)
             oldest = voice;
         if (voice->releasing) {
-            /* Estimate loudness from the current envelope, velocity and
-             * prepared source and patch gains, without phase dependence. */
-            const Instrument *patch = &core->instruments[voice->instrument];
-            double level = amplitude(core, voice) * patch->level * patch->source_gain;
+            double level = loudness(core, voice);
             if (!quietest || level < quiet_level
                 || (level == quiet_level && voice->note_id < quietest->note_id)) {
                 quietest = voice;
@@ -475,6 +609,22 @@ static double white_noise(Voice *voice)
     return (double)(z >> 11) * 0x1p-52 - 1.0;
 }
 
+/* Each lane plays the take after its neighbour's, and each note on a key starts
+ * one take further on. */
+static void start_lanes(Voice *voice, Sample *sample)
+{
+    if (!sample_plays(sample, voice->key))
+        return;
+    double factor = transposition(sample, voice->key);
+    size_t *turn = &sample->turns[voice->key];
+    for (size_t i = 0; i < sample->lane_count; ++i) {
+        const Take *take = &sample->takes[(*turn + i) % sample->take_count];
+        voice->lanes[voice->lane_count++] = (Lane){akous_play(take, factor), sample->level,
+                                                   sample->lanes[i][0], sample->lanes[i][1]};
+    }
+    *turn = (*turn + 1) % sample->take_count;
+}
+
 static void start_voice(AkousCore *core, Voice *voice, uint64_t note_id,
                         size_t instrument, unsigned key, unsigned velocity)
 {
@@ -490,6 +640,9 @@ static void start_voice(AkousCore *core, Voice *voice, uint64_t note_id,
         memset(voice->phases, 0, patch->oscillator_count * sizeof(double));
     if (patch->noise_count)
         memset(voice->pink, 0, patch->noise_count * sizeof(PinkState));
+    voice->lane_count = 0;
+    for (size_t i = 0; i < patch->sample_count; ++i)
+        start_lanes(voice, &patch->samples[i]);
     memset(voice->ladder_left, 0, sizeof(voice->ladder_left));
     memset(voice->ladder_right, 0, sizeof(voice->ladder_right));
 }
@@ -524,6 +677,8 @@ static void end_note(AkousCore *core, uint64_t note_id)
 static void start_effect(AkousCore *core, size_t index)
 {
     const Trigger *trigger = &core->triggers[index];
+    if (!has_source(&core->instruments[trigger->instrument], trigger->key))
+        return;
     for (size_t i = 0; i < core->effects.count; ++i) {
         Voice *voice = &core->effects.voices[i];
         if (voice->note_id)
@@ -544,9 +699,12 @@ static void free_finished(AkousCore *core, Pool *pool)
 {
     for (size_t i = 0; i < pool->count; ++i) {
         Voice *voice = &pool->voices[i];
-        if (voice->note_id && voice->releasing
-            && (double)(core->frame - voice->release_start)
-               >= core->instruments[voice->instrument].amplitude.release)
+        if (!voice->note_id)
+            continue;
+        if (exhausted(core, voice)
+            || (voice->releasing
+                && (double)(core->frame - voice->release_start)
+                   >= core->instruments[voice->instrument].amplitude.release))
             voice->note_id = 0;
     }
 }
@@ -619,6 +777,15 @@ static void voice_sample(AkousCore *core, Voice *voice, double *out_left, double
         sample *= patch->noises[i].level;
         left += sample;
         right += sample;
+    }
+    for (size_t i = 0; i < voice->lane_count; ++i) {
+        const Lane *lane = &voice->lanes[i];
+        if (!lane_sounds(core, voice, lane))
+            continue;
+        double sample = akous_playback_read(&lane->playback, core->kernel,
+                                            (double)(core->frame - voice->start));
+        left += sample * lane->left;
+        right += sample * lane->right;
     }
     if (patch->cutoff > 0.0) {
         double g = patch->filter_gain;
@@ -737,11 +904,11 @@ void akous_render(AkousCore *core, size_t frames, float *output)
         while (core->next_event < core->event_count
                && core->events[core->next_event].frame == core->frame) {
             const Event *event = &core->events[core->next_event++];
-            if (event->note_on)
+            if (!event->note_on)
+                end_note(core, event->note_id);
+            else if (has_source(&core->instruments[event->instrument], event->key))
                 start_voice(core, choose_voice(core), event->note_id,
                             event->instrument, event->key, event->velocity);
-            else
-                end_note(core, event->note_id);
         }
         /* Release before freeing, so a voice whose time is up can be reused
          * by a trigger at this same frame. */

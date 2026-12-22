@@ -10,7 +10,7 @@ category: Sound
 build-type: Simple
 tested-with: GHC ==9.14.1
 extra-doc-files: README.md
-extra-source-files: cbits/akous_core.h, cbits/akous_mix.h
+extra-source-files: cbits/akous_core.h, cbits/akous_mix.h, cbits/akous_sample.h
 
 source-repository head
     type: git
@@ -25,16 +25,26 @@ library
     import: language
     hs-source-dirs: src
     exposed-modules: Akous
-    build-depends: base >=4.22 && <4.23, containers
-    c-sources: cbits/akous_core.c, cbits/akous_mix.c
+    other-modules: Akous.Audio
+    build-depends: base >=4.22 && <4.23, bytestring, containers, vector
+    c-sources: cbits/akous_core.c, cbits/akous_mix.c, cbits/akous_sample.c
     include-dirs: cbits
     includes: akous_core.h
     cc-options: -std=c11 -Wall -Wextra -Wpedantic
     extra-libraries: m
 
+executable first-listen
+    import: language
+    hs-source-dirs: first-listen
+    main-is: Main.hs
+    other-modules: FirstListen, StandIn
+    build-depends: base >=4.22 && <4.23, akous, vector
+
 test-suite akous-test
     import: language
     type: exitcode-stdio-1.0
-    hs-source-dirs: test
+    hs-source-dirs: test, first-listen
     main-is: Main.hs
-    build-depends: base >=4.22 && <4.23, akous, hspec
+    other-modules: FirstListen, StandIn
+    build-tool-depends: akous:first-listen
+    build-depends: base >=4.22 && <4.23, akous, bytestring, directory, filepath, hspec, process, vector

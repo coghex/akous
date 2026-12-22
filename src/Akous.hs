@@ -1,5 +1,5 @@
--- | Prepare synthesized instruments and render timed notes and effects to
--- stereo memory.
+-- | Prepare synthesized and sampled instruments, render timed notes and effects
+-- to stereo memory, and write the result to a WAV file.
 --
 -- Music and effects meet only at the output. Music instruments pass through
 -- their group, if they have one, and then the music bus. Effects have their own
@@ -11,6 +11,8 @@ module Akous
     , Waveform (..)
     , Noise (..)
     , NoiseColor (..)
+    , Sample (..)
+    , Recording (..)
     , Envelope (..)
     , LadderFilter (..)
     , Event (..)
@@ -26,21 +28,27 @@ module Akous
     , Trigger (..)
     , Rendering (..)
     , Audio
+    , audioRate
     , audioFrames
     , audioSamples
+    , audioPeak
+    , writeWav
     , RenderError (..)
     , render
     ) where
 
+import Akous.Audio (Audio (..), audioPeak, audioSamples, writeWav)
 import Control.Exception (Exception, bracket, catch, throwIO)
 import Control.Monad (foldM, forM_, unless, when)
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
+import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import Foreign.C.Types (CDouble (..), CFloat (..), CInt (..), CSize (..), CUInt (..))
-import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrArray, withForeignPtr)
-import Foreign.Marshal.Array (advancePtr, peekArray)
-import Foreign.Ptr (Ptr, nullPtr)
+import Foreign.ForeignPtr (mallocForeignPtrArray, withForeignPtr)
+import Foreign.Marshal.Array (advancePtr)
+import Foreign.Marshal.Utils (fromBool)
+import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (sizeOf)
 
 -- | Music and effects have separate pools of voices. When the music's is full
@@ -70,6 +78,33 @@ data Noise = Noise
     , noiseLevel :: Double
     } deriving (Eq, Show)
 
+-- | Recorded audio that belongs to a key, from 0 to 127. That key plays it as
+-- recorded. Other keys play it transposed if it follows pitch, and otherwise
+-- not at all.
+--
+-- A note plays every lane at once, each a different take while there are enough
+-- takes. Each time a key is played its lanes move on by one take, so with one
+-- lane repeated notes go through the takes in order.
+--
+-- A take plays once and does not loop. A note with no oscillators or noise ends
+-- when its longest lane does, even if it is still held.
+data Sample = Sample
+    { sampleKey :: Int
+    , sampleFollowsPitch :: Bool
+    , sampleLevel :: Double
+    -- ^ From zero to one, for each lane.
+    , sampleLanes :: [Double]
+    -- ^ The pan position of each lane, from -1 to 1. At least one.
+    , sampleTakes :: [Recording]
+    -- ^ Separate performances of the same sound. At least one.
+    } deriving (Eq, Show)
+
+-- | Mono audio at any sample rate, with values from -1 to 1. It cannot be empty.
+data Recording = Recording
+    { recordingRate :: Int
+    , recordingAudio :: Vector.Vector Float
+    } deriving (Eq, Show)
+
 -- | Times are in milliseconds. Sustain is a linear level from zero to one.
 data Envelope = Envelope
     { attackMs :: Double
@@ -87,10 +122,12 @@ data LadderFilter = LadderFilter
     } deriving (Eq, Show)
 
 -- | Levels and drive range from zero to one; pan ranges from -1 to 1.
--- Zero drive bypasses saturation. The filter is optional.
+-- Zero drive bypasses saturation. The filter is optional. A note sounds every
+-- source together, and one that has no source for its key takes no voice.
 data Instrument = Instrument
     { oscillators :: [Oscillator]
     , noises :: [Noise]
+    , instrumentSamples :: [Sample]
     , ladderFilter :: Maybe LadderFilter
     , amplitudeEnvelope :: Envelope
     , instrumentDrive :: Double
@@ -209,16 +246,6 @@ data Rendering = Rendering
     , skippedEffects :: Word64
     }
 
--- | Interleaved stereo samples, with storage owned by Haskell.
-data Audio = Audio !Int !(ForeignPtr CFloat)
-
-audioFrames :: Audio -> Int
-audioFrames (Audio frames _) = frames
-
-audioSamples :: Audio -> IO [Float]
-audioSamples (Audio frames buffer) = withForeignPtr buffer $ \samples ->
-    map (\(CFloat value) -> value) <$> peekArray (2 * frames) samples
-
 -- | Invalid fields or failure to allocate the prepared core.
 newtype RenderError = RenderError String deriving (Eq, Show)
 instance Exception RenderError
@@ -230,11 +257,17 @@ foreign import ccall unsafe "akous_create" cCreate
     -> IO (Ptr Core)
 foreign import ccall unsafe "akous_destroy" cDestroy :: Ptr Core -> IO ()
 foreign import ccall unsafe "akous_instrument" cInstrument
-    :: Ptr Core -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
+    :: Ptr Core -> CSize -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
 foreign import ccall unsafe "akous_oscillator" cOscillator
     :: Ptr Core -> CSize -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO CInt
 foreign import ccall unsafe "akous_noise" cNoise
     :: Ptr Core -> CSize -> CSize -> CInt -> CDouble -> IO ()
+foreign import ccall unsafe "akous_sample" cSample
+    :: Ptr Core -> CSize -> CSize -> CUInt -> CInt -> CDouble -> CSize -> CSize -> IO CInt
+foreign import ccall unsafe "akous_lane" cLane
+    :: Ptr Core -> CSize -> CSize -> CSize -> CDouble -> IO ()
+foreign import ccall safe "akous_take" cTake
+    :: Ptr Core -> CSize -> CSize -> CSize -> CUInt -> Ptr CFloat -> CSize -> IO CInt
 foreign import ccall unsafe "akous_envelope" cEnvelope
     :: Ptr Core -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_filter" cFilter
@@ -280,7 +313,7 @@ render settings music effects blocks =
             _ <- withForeignPtr buffer $ \samples ->
                 foldM (renderBlock core) samples blocks
             clamped <- cClamped core
-            Rendering (Audio frames buffer) (clamped /= 0) <$> cSkipped core
+            Rendering (Audio (sampleRate settings) frames buffer) (clamped /= 0) <$> cSkipped core
     create = do
         core <- cCreate (fromIntegral (sampleRate settings))
                         (noiseSeed settings)
@@ -310,6 +343,7 @@ prepareInstrument core settings index instrument = do
     requireAllocation $
         cInstrument core index (fromIntegral (length (oscillators instrument)))
             (fromIntegral (length (noises instrument)))
+            (fromIntegral (length (instrumentSamples instrument)))
             (realToFrac (instrumentDrive instrument))
             (realToFrac (instrumentLevel instrument))
             (realToFrac (instrumentPan instrument))
@@ -320,6 +354,7 @@ prepareInstrument core settings index instrument = do
                 (realToFrac (oscillatorLevel osc)) (realToFrac (oscillatorPan osc))
     forM_ (zip [0..] (noises instrument)) $ \(i, noise) ->
         cNoise core index i (fromIntegral (fromEnum (noiseColor noise))) (realToFrac (noiseLevel noise))
+    forM_ (zip [0..] (instrumentSamples instrument)) $ uncurry (prepareSample core index)
     prepareEnvelope 0 (amplitudeEnvelope instrument)
     forM_ (ladderFilter instrument) $ \filt -> do
         prepareEnvelope 1 (filterEnvelope filt)
@@ -330,6 +365,20 @@ prepareInstrument core settings index instrument = do
         cEnvelope core index kind (frames (attackMs env)) (frames (decayMs env))
             (realToFrac (sustain env)) (frames (releaseMs env))
     frames = realToFrac . framesIn (sampleRate settings)
+
+prepareSample :: Ptr Core -> CSize -> CSize -> Sample -> IO ()
+prepareSample core instrument index sample = do
+    requireAllocation $
+        cSample core instrument index (fromIntegral (sampleKey sample))
+            (fromBool (sampleFollowsPitch sample)) (realToFrac (sampleLevel sample))
+            (fromIntegral (length (sampleLanes sample)))
+            (fromIntegral (length (sampleTakes sample)))
+    forM_ (zip [0..] (sampleLanes sample)) $ \(i, pan) ->
+        cLane core instrument index i (realToFrac pan)
+    forM_ (zip [0..] (sampleTakes sample)) $ \(i, Recording rate audio) ->
+        requireAllocation $ Vector.unsafeWith audio $ \values ->
+            cTake core instrument index i (fromIntegral rate) (castPtr values)
+                (fromIntegral (Vector.length audio))
 
 -- | Convert milliseconds to frames.
 framesIn :: Int -> Double -> Double
@@ -394,7 +443,7 @@ prepareEvents core events = go Map.empty (zip [0..] events)
 
 validate :: RenderSettings -> Music -> Effects -> [Int] -> Either RenderError Int
 validate settings music effects blocks = do
-    check "sampleRate" (rate > 0 && toInteger rate <= toInteger (maxBound :: CUInt))
+    validateRate "sampleRate" rate
     check "voiceCount" (voiceCount settings > 0)
     check "effectVoiceCount" (effectVoiceCount settings > 0)
     forM_ (musicChannels music) $ \channel -> do
@@ -469,6 +518,16 @@ validateInstrument rate instrument = do
         range "oscillatorLevel" 0 1 (oscillatorLevel osc)
         range "oscillatorPan" (-1) 1 (oscillatorPan osc)
     forM_ (noises instrument) (range "noiseLevel" 0 1 . noiseLevel)
+    forM_ (instrumentSamples instrument) $ \sample -> do
+        check "sampleKey" (sampleKey sample >= 0 && sampleKey sample <= 127)
+        range "sampleLevel" 0 1 (sampleLevel sample)
+        check "sampleLanes (none)" (not (null (sampleLanes sample)))
+        forM_ (sampleLanes sample) (range "sampleLanes" (-1) 1)
+        check "sampleTakes (none)" (not (null (sampleTakes sample)))
+        forM_ (sampleTakes sample) $ \take' -> do
+            validateRate "recordingRate" (recordingRate take')
+            check "recordingAudio (empty)" (not (Vector.null (recordingAudio take')))
+            check "recordingAudio" (Vector.all (\x -> x >= -1 && x <= 1) (recordingAudio take'))
     validateEnvelope "amplitudeEnvelope" (amplitudeEnvelope instrument)
     forM_ (ladderFilter instrument) $ \filt -> do
         range "cutoffHz" 20 20000 (cutoffHz filt)
@@ -487,6 +546,10 @@ validateInstrument rate instrument = do
         range (field ++ ".sustain") 0 1 (sustain env)
         time (field ++ ".releaseMs") (releaseMs env)
     time = validateTime rate
+
+validateRate :: String -> Int -> Either RenderError ()
+validateRate field rate =
+    check field (rate > 0 && toInteger rate <= toInteger (maxBound :: CUInt))
 
 validateTime :: Int -> String -> Double -> Either RenderError ()
 validateTime rate field ms = check field (finite ms && ms >= 0 && finite (framesIn rate ms))

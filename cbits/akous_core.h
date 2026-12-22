@@ -19,12 +19,20 @@ void akous_destroy(AkousCore *core);
 
 /* Instruments are indexed with those of the music first, then the effects'. */
 int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
-                     size_t noises, double drive, double level, double pan);
+                     size_t noises, size_t samples, double drive, double level, double pan);
 int akous_oscillator(AkousCore *core, size_t instrument, size_t index,
                      int waveform, double footage, double detune,
                      double level, double pan);
 void akous_noise(AkousCore *core, size_t instrument, size_t index,
                  int pink, double level);
+/* A sample that does not follow pitch is played only by its own key. Set its
+ * lanes, numbered from zero like its takes, and then the takes. The audio is
+ * mono, not empty, and copied. */
+int akous_sample(AkousCore *core, size_t instrument, size_t index, unsigned key,
+                 int follow, double level, size_t lanes, size_t takes);
+void akous_lane(AkousCore *core, size_t instrument, size_t sample, size_t index, double pan);
+int akous_take(AkousCore *core, size_t instrument, size_t sample, size_t index,
+               unsigned rate, const float *audio, size_t length);
 /* Envelope, compressor and hold times are in frames. */
 void akous_envelope(AkousCore *core, size_t instrument, int filter,
                     double attack, double decay, double sustain, double release);
