@@ -53,8 +53,10 @@ effects → voices ───────────────→ effects bus 
 
 - **Voice:** one sounding note, with its own oscillators or samples, filter and
   envelope.
-- **Instrument:** its notes added together, then drive, level and pan.
-  Distortion comes after the notes are summed, so chords growl as chords.
+- **Instrument:** its notes added together, then optional drive, level and pan.
+  Drive is for synthesized instruments. It comes after the notes are summed, as
+  it would in an amplifier. Recorded guitar already carries the sound of its own
+  amplifier and gets none.
 - **Group:** several instruments sharing drive, compression and reverb. This is
   where a wall of sound is made.
 - **Music bus:** compression, saturation and a softened top end. This makes the
@@ -152,45 +154,47 @@ q = 4.2
 gain = 2.1
 ```
 
-### Distorted chord
+### Guitar chords
 
-Each key plays a whole chord built on that note. A synthesized version stands in
-until the guitar is recorded, and the score does not change when it is:
+Each recording is a complete chord, played through the amplifier and captured
+by its microphones. Akous never builds a guitar chord out of single notes,
+because the notes have to distort together.
 
-```toml
-[[oscillator]]
-waveform = "saw"
-footage = 16
-semitones = 0
-level = 0.6
-
-[[oscillator]]
-waveform = "saw"
-footage = 16
-semitones = 7
-level = 0.5
-
-[drive]
-amount = 0.8
-tone_hz = 3200
-```
-
-The recorded version replaces the sources:
+One key plays one recorded chord of any shape. By convention the note name is
+the chord's root and the octave selects the shape, so a score stays readable:
 
 ```toml
+# A, with the fifth below the root
 [[sample]]
-key = "A0"
+key = "A1"
 follow_pitch = false
-takes = [
-    "samples/chord-a0-1.flac",
-    "samples/chord-a0-2.flac",
-    "samples/chord-a0-3.flac",
-    "samples/chord-a0-4.flac",
-    "samples/chord-a0-5.flac",
-    "samples/chord-a0-6.flac",
-]
 lanes = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]
+takes = [
+    "samples/a-low-fifth-1.flac",
+    "samples/a-low-fifth-2.flac",
+    "samples/a-low-fifth-3.flac",
+    "samples/a-low-fifth-4.flac",
+    "samples/a-low-fifth-5.flac",
+    "samples/a-low-fifth-6.flac",
+]
+
+# A minor
+[[sample]]
+key = "A2"
+follow_pitch = false
+lanes = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]
+takes = [
+    "samples/a-minor-1.flac",
+    "samples/a-minor-2.flac",
+    "samples/a-minor-3.flac",
+    "samples/a-minor-4.flac",
+    "samples/a-minor-5.flac",
+    "samples/a-minor-6.flac",
+]
 ```
+
+Until the recordings exist, a synthesized stand-in plays the same keys with
+oscillators tuned to the chord and `[drive]` standing in for the amplifier.
 
 `lanes` is the wall. It plays several separate performances at once, each at
 its own pan position. Repeated notes rotate which take goes to which lane. With
