@@ -72,6 +72,12 @@ Voices come from two fixed pools. When music runs out, it takes the quietest
 note already fading, then the oldest. When effects run out, the new one is
 skipped.
 
+Each fading note is judged by itself, by the highest level it has played in
+about the last 25 ms, after its filter and drive and at its current envelope.
+In a note's first 25 ms this is an estimate, because the note has not shown its
+level yet. The estimate accounts for the filter, but may still misjudge some
+notes.
+
 ## 3. Instrument files
 
 Instruments are TOML. The signal path is fixed: sources, filter, envelope,
