@@ -331,7 +331,7 @@ scoreTests = do
 
     describe "the time of a score" $ do
         it "is exact for hours through many tempo changes, in either format, held notes and all" $ do
-            let changes = [ (3 + n * 977 + n * n `mod` 700, 150000 + (n * 7919) `mod` 1500000) | n <- [0 .. 3999] ]
+            let changes = [ (3 + n * 977 + n * n `mod` 700, 150000 + (n * 7919) `mod` 3000000) | n <- [0 .. 3999] ]
                 notes = [ (n * 1301, 0x90, n `mod` 128) | n <- [0 .. 3000] ] ++ [ (n * 1301 + 5000, 0x80, n `mod` 128) | n <- [0 .. 3000] ]
                 end = 4100000
                 body = [(tick, tempo value) | (tick, value) <- changes]
@@ -345,7 +345,7 @@ scoreTests = do
                     | ((from, value), until') <- zip ((0, 500000) : changes) (map fst changes ++ [end]), from < tick ]) % (480 * 1000000)
                 sorted = sortOn (\(tick, _, _) -> tick) notes
                 times = map seconds (end : [tick | (tick, _, _) <- sorted])
-            seconds end `shouldSatisfy` (> 2 * 3600)
+            seconds end `shouldSatisfy` (> 3 * 3600)
             map fst changes `shouldBe` sortOn id (map fst changes)
             files <- mapM load
                 [ header 0 1 480 ++ together (body ++ played)
