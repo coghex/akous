@@ -4,4 +4,4 @@ with-compiler: ghc-9.14.1
 index-state: 2026-09-18T00:00:00Z
 
 package akous
-    ghc-options: -Werror
+    ghc-options: -Werror -optc-Werror

@@ -10,6 +10,7 @@ category: Sound
 build-type: Simple
 tested-with: GHC ==9.14.1
 extra-doc-files: README.md
+extra-source-files: cbits/akous_core.h
 
 source-repository head
     type: git
@@ -24,7 +25,12 @@ library
     import: language
     hs-source-dirs: src
     exposed-modules: Akous
-    build-depends: base >=4.22 && <4.23
+    build-depends: base >=4.22 && <4.23, containers
+    c-sources: cbits/akous_core.c
+    include-dirs: cbits
+    includes: akous_core.h
+    cc-options: -std=c11 -Wall -Wextra -Wpedantic
+    extra-libraries: m
 
 test-suite akous-test
     import: language
