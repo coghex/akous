@@ -1,4 +1,9 @@
--- | Prepare synthesized instruments and render timed notes to stereo memory.
+-- | Prepare synthesized instruments and render timed notes and effects to
+-- stereo memory.
+--
+-- Music and effects meet only at the output. Music instruments pass through
+-- their group, if they have one, and then the music bus. Effects have their own
+-- voices and a level, and none of the music's processing.
 module Akous
     ( RenderSettings (..)
     , Instrument (..)
@@ -10,6 +15,16 @@ module Akous
     , LadderFilter (..)
     , Event (..)
     , Note (..)
+    , Music (..)
+    , Channel (..)
+    , Group (..)
+    , Compressor (..)
+    , Reverb (..)
+    , MusicBus (..)
+    , defaultMusicBus
+    , Effects (..)
+    , Trigger (..)
+    , Rendering (..)
     , Audio
     , audioFrames
     , audioSamples
@@ -28,9 +43,13 @@ import Foreign.Marshal.Array (advancePtr, peekArray)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (sizeOf)
 
+-- | Music and effects have separate pools of voices. When the music's is full
+-- a new note takes the voice of another. When the effects' is full a new effect
+-- is skipped.
 data RenderSettings = RenderSettings
     { sampleRate :: Int
     , voiceCount :: Int
+    , effectVoiceCount :: Int
     , noiseSeed :: Word64
     } deriving (Eq, Show)
 
@@ -90,6 +109,106 @@ data Event = Event
     , eventNote :: Note
     } deriving (Eq, Show)
 
+-- | A score, the instruments that perform it and the way they are mixed.
+data Music = Music
+    { musicChannels :: [Channel]
+    , musicGroups :: [Group]
+    , musicEvents :: [Event]
+    , musicBus :: MusicBus
+    } deriving (Eq, Show)
+
+-- | Groups are numbered from one in the order of 'musicGroups'. An instrument
+-- in no group goes straight to the music bus.
+data Channel = Channel
+    { channelInstrument :: Instrument
+    , channelGroup :: Maybe Int
+    } deriving (Eq, Show)
+
+-- | Processing applied in this order to the sum of a group's instruments.
+-- 'Nothing' leaves the signal unchanged. Drive ranges from zero to one.
+data Group = Group
+    { groupDrive :: Maybe Double
+    , groupCompressor :: Maybe Compressor
+    , groupReverb :: Maybe Reverb
+    } deriving (Eq, Show)
+
+-- | A level above the threshold rises by only one decibel for each 'ratio'
+-- decibels of input. Levels are peaks relative to full scale. The threshold
+-- ranges from -100 to 0, and the ratio is at least one. Both channels are turned
+-- down together. No gain is added to make up for the reduction.
+data Compressor = Compressor
+    { thresholdDb :: Double
+    , ratio :: Double
+    , compressorAttackMs :: Double
+    , compressorReleaseMs :: Double
+    } deriving (Eq, Show)
+
+-- | An amount of zero is dry and one is only reverb. The tail falls by 60 dB in
+-- the decay time, from 0.1 to 60 seconds.
+data Reverb = Reverb
+    { reverbAmount :: Double
+    , reverbDecaySeconds :: Double
+    } deriving (Eq, Show)
+
+-- | Processing of all the music, applied in this order. For the first three,
+-- 'Nothing' leaves the signal unchanged.
+data MusicBus = MusicBus
+    { musicCompressor :: Maybe Compressor
+    , musicSaturation :: Maybe Double
+    -- ^ From zero to one, as for drive.
+    , musicTopHz :: Maybe Double
+    -- ^ Where the softened top end begins, from 20 to 20000 and below half the
+    -- sample rate. Sound above it falls away by 12 dB an octave, so a lower
+    -- frequency removes more.
+    , musicLevel :: Double
+    -- ^ From zero to four. Above one makes up for the level lost to compression.
+    , musicCeiling :: Double
+    -- ^ The highest sample value the music can reach, from zero to one. It
+    -- always applies, and what is left above it is room for effects.
+    } deriving (Eq, Show)
+
+-- | Starting values, to be settled by listening: compression of 4 to 1 above
+-- -18 dB, with an attack of 10 ms and a release of 250 ms, saturation of 0.3, a
+-- top end softened from 6000 Hz, a level of 1 and a ceiling of 0.5 (-6 dB).
+defaultMusicBus :: MusicBus
+defaultMusicBus = MusicBus
+    { musicCompressor = Just (Compressor (-18) 4 10 250)
+    , musicSaturation = Just 0.3
+    , musicTopHz = Just 6000
+    , musicLevel = 1
+    , musicCeiling = 0.5
+    }
+
+-- | The effects level ranges from zero to four. One leaves them unchanged.
+data Effects = Effects
+    { effectInstruments :: [Instrument]
+    , effectTriggers :: [Trigger]
+    , effectsLevel :: Double
+    } deriving (Eq, Show)
+
+-- | Play an instrument once, starting at exactly the given frame and released
+-- when the hold time ends. Instruments are numbered from one in the order of
+-- 'effectInstruments'. Each effect is driven by itself, and then its own level
+-- (from zero to one) and pan apply after those of its instrument. Triggers are in
+-- order of frame, and those sharing a frame claim free voices in list order.
+data Trigger = Trigger
+    { triggerFrame :: Word64
+    , triggerInstrument :: Int
+    , triggerKey :: Int
+    , triggerVelocity :: Int
+    , triggerLevel :: Double
+    , triggerPan :: Double
+    , triggerHoldMs :: Double
+    } deriving (Eq, Show)
+
+-- | The output, whether any of it had to be clamped to full scale, and how many
+-- effects were skipped because every effect voice was busy.
+data Rendering = Rendering
+    { renderedAudio :: Audio
+    , outputClamped :: Bool
+    , skippedEffects :: Word64
+    }
+
 -- | Interleaved stereo samples, with storage owned by Haskell.
 data Audio = Audio !Int !(ForeignPtr CFloat)
 
@@ -107,7 +226,8 @@ instance Exception RenderError
 data Core
 
 foreign import ccall unsafe "akous_create" cCreate
-    :: CUInt -> CSize -> Word64 -> CSize -> CSize -> IO (Ptr Core)
+    :: CUInt -> Word64 -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize
+    -> IO (Ptr Core)
 foreign import ccall unsafe "akous_destroy" cDestroy :: Ptr Core -> IO ()
 foreign import ccall unsafe "akous_instrument" cInstrument
     :: Ptr Core -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
@@ -121,36 +241,60 @@ foreign import ccall unsafe "akous_filter" cFilter
     :: Ptr Core -> CSize -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_event" cEvent
     :: Ptr Core -> CSize -> Word64 -> CSize -> Word64 -> CInt -> CUInt -> CUInt -> IO ()
+foreign import ccall unsafe "akous_trigger" cTrigger
+    :: Ptr Core -> CSize -> Word64 -> CSize -> CUInt -> CUInt -> CDouble -> CDouble -> CDouble -> IO ()
+foreign import ccall unsafe "akous_join_group" cJoinGroup :: Ptr Core -> CSize -> CSize -> IO ()
+foreign import ccall unsafe "akous_group_drive" cGroupDrive :: Ptr Core -> CSize -> CDouble -> IO ()
+foreign import ccall unsafe "akous_group_compressor" cGroupCompressor
+    :: Ptr Core -> CSize -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
+foreign import ccall unsafe "akous_group_reverb" cGroupReverb
+    :: Ptr Core -> CSize -> CDouble -> CDouble -> IO CInt
+foreign import ccall unsafe "akous_music_compressor" cMusicCompressor
+    :: Ptr Core -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
+foreign import ccall unsafe "akous_music_softener" cMusicSoftener :: Ptr Core -> CDouble -> IO ()
+foreign import ccall unsafe "akous_levels" cLevels
+    :: Ptr Core -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
+foreign import ccall unsafe "akous_clamped" cClamped :: Ptr Core -> IO CInt
+foreign import ccall unsafe "akous_skipped" cSkipped :: Ptr Core -> IO Word64
 foreign import ccall unsafe "akous_prepare" cPrepare :: Ptr Core -> IO CInt
 foreign import ccall safe "akous_render" cRender :: Ptr Core -> CSize -> Ptr CFloat -> IO ()
 
 -- | Render the sum of the requested block lengths. Each length must be
 -- positive; an empty list renders zero frames. All input is validated before
 -- preparing the C core. A single core is retained across the blocks.
-render :: RenderSettings -> [Instrument] -> [Event] -> [Int] -> IO (Either RenderError Audio)
-render settings instruments events blocks =
-    case validate settings instruments events blocks of
+render :: RenderSettings -> Music -> Effects -> [Int] -> IO (Either RenderError Rendering)
+render settings music effects blocks =
+    case validate settings music effects blocks of
         Left err -> pure (Left err)
         Right frames ->
             catch (Right <$> renderAudio frames) (pure . Left)
   where
+    instruments = map channelInstrument (musicChannels music) ++ effectInstruments effects
     renderAudio frames =
         bracket create cDestroy $ \core -> do
             forM_ (zip [0..] instruments) $ uncurry (prepareInstrument core settings)
-            prepareEvents core events
+            prepareEvents core (musicEvents music)
+            prepareMix core settings music effects
             requireAllocation (cPrepare core)
             buffer <- mallocForeignPtrArray (2 * frames)
             _ <- withForeignPtr buffer $ \samples ->
                 foldM (renderBlock core) samples blocks
-            pure (Audio frames buffer)
+            clamped <- cClamped core
+            Rendering (Audio frames buffer) (clamped /= 0) <$> cSkipped core
     create = do
         core <- cCreate (fromIntegral (sampleRate settings))
-                        (fromIntegral (voiceCount settings))
                         (noiseSeed settings)
-                        (fromIntegral (length instruments))
-                        (fromIntegral (length events))
+                        (fromIntegral (voiceCount settings))
+                        (fromIntegral (effectVoiceCount settings))
+                        (count (musicChannels music))
+                        (count (effectInstruments effects))
+                        (count (musicGroups music))
+                        (count (musicEvents music))
+                        (count (effectTriggers effects))
         when (core == nullPtr) allocationError
         pure core
+    count :: [a] -> CSize
+    count = fromIntegral . length
     renderBlock core samples frames = do
         cRender core (fromIntegral frames) samples
         pure (samples `advancePtr` (2 * frames))
@@ -185,7 +329,39 @@ prepareInstrument core settings index instrument = do
     prepareEnvelope kind env =
         cEnvelope core index kind (frames (attackMs env)) (frames (decayMs env))
             (realToFrac (sustain env)) (frames (releaseMs env))
-    frames ms = realToFrac (ms * (fromIntegral (sampleRate settings) / 1000))
+    frames = realToFrac . framesIn (sampleRate settings)
+
+-- | Convert milliseconds to frames.
+framesIn :: Int -> Double -> Double
+framesIn rate ms = ms * (fromIntegral rate / 1000)
+
+prepareMix :: Ptr Core -> RenderSettings -> Music -> Effects -> IO ()
+prepareMix core settings music effects = do
+    forM_ (zip [0..] (musicChannels music)) $ \(index, channel) ->
+        forM_ (channelGroup channel) (cJoinGroup core index . fromIntegral)
+    forM_ (zip [0..] (musicGroups music)) $ \(index, group) -> do
+        forM_ (groupDrive group) (cGroupDrive core index . realToFrac)
+        forM_ (groupCompressor group) (prepareCompressor (cGroupCompressor core index))
+        forM_ (groupReverb group) $ \reverb ->
+            requireAllocation $ cGroupReverb core index
+                (realToFrac (reverbAmount reverb)) (realToFrac (reverbDecaySeconds reverb))
+    forM_ (musicCompressor bus) (prepareCompressor (cMusicCompressor core))
+    forM_ (musicTopHz bus) (cMusicSoftener core . realToFrac)
+    cLevels core (maybe 0 realToFrac (musicSaturation bus)) (realToFrac (musicLevel bus))
+        (realToFrac (musicCeiling bus)) (realToFrac (effectsLevel effects))
+    forM_ (zip [0..] (effectTriggers effects)) $ \(index, trigger) ->
+        cTrigger core index (triggerFrame trigger)
+            (fromIntegral (triggerInstrument trigger - 1))
+            (fromIntegral (triggerKey trigger)) (fromIntegral (triggerVelocity trigger))
+            (realToFrac (triggerLevel trigger)) (realToFrac (triggerPan trigger))
+            (wholeFrames (triggerHoldMs trigger))
+  where
+    bus = musicBus music
+    frames = realToFrac . framesIn (sampleRate settings)
+    wholeFrames ms = fromInteger (round (framesIn (sampleRate settings) ms))
+    prepareCompressor send compressor =
+        send (realToFrac (thresholdDb compressor)) (realToFrac (ratio compressor))
+            (frames (compressorAttackMs compressor)) (frames (compressorReleaseMs compressor))
 
 -- Pair note-offs with note-on IDs before rendering, even if the target will
 -- already have been stolen. The render thread needs only scan its voice pool.
@@ -216,15 +392,40 @@ prepareEvents core events = go Map.empty (zip [0..] events)
         cEvent core index frame (fromIntegral (channel - 1)) noteId kind
             (fromIntegral key) (fromIntegral velocity)
 
-validate :: RenderSettings -> [Instrument] -> [Event] -> [Int] -> Either RenderError Int
-validate settings instruments events blocks = do
-    check "sampleRate" (sampleRate settings > 0 && toInteger (sampleRate settings) <= toInteger (maxBound :: CUInt))
+validate :: RenderSettings -> Music -> Effects -> [Int] -> Either RenderError Int
+validate settings music effects blocks = do
+    check "sampleRate" (rate > 0 && toInteger rate <= toInteger (maxBound :: CUInt))
     check "voiceCount" (voiceCount settings > 0)
-    forM_ instruments (validateInstrument (sampleRate settings))
-    _ <- foldM validateEvent 0 events
+    check "effectVoiceCount" (effectVoiceCount settings > 0)
+    forM_ (musicChannels music) $ \channel -> do
+        validateInstrument rate (channelInstrument channel)
+        forM_ (channelGroup channel) $ \group ->
+            check "channelGroup" (group >= 1 && group <= length (musicGroups music))
+    forM_ (musicGroups music) $ \group -> do
+        forM_ (groupDrive group) (range "groupDrive" 0 1)
+        forM_ (groupCompressor group) (validateCompressor rate "groupCompressor")
+        forM_ (groupReverb group) $ \reverb -> do
+            range "reverbAmount" 0 1 (reverbAmount reverb)
+            range "reverbDecaySeconds" 0.1 60 (reverbDecaySeconds reverb)
+    validateMusicBus rate (musicBus music)
+    _ <- foldM validateEvent 0 (musicEvents music)
+    forM_ (effectInstruments effects) (validateInstrument rate)
+    range "effectsLevel" 0 4 (effectsLevel effects)
+    _ <- foldM validateTrigger 0 (effectTriggers effects)
     foldM addBlock 0 blocks
   where
-    channels = length instruments
+    rate = sampleRate settings
+    channels = length (musicChannels music)
+    validateTrigger previous trigger = do
+        check "triggerFrame (out of order)" (triggerFrame trigger >= previous)
+        check "triggerInstrument" (triggerInstrument trigger >= 1
+            && triggerInstrument trigger <= length (effectInstruments effects))
+        check "triggerKey" (triggerKey trigger >= 0 && triggerKey trigger <= 127)
+        check "triggerVelocity" (triggerVelocity trigger >= 0 && triggerVelocity trigger <= 127)
+        range "triggerLevel" 0 1 (triggerLevel trigger)
+        range "triggerPan" (-1) 1 (triggerPan trigger)
+        validateTime rate "triggerHoldMs" (triggerHoldMs trigger)
+        pure (triggerFrame trigger)
     validateEvent previous event = do
         check "eventFrame (out of order)" (eventFrame event >= previous)
         check "eventChannel" (eventChannel event >= 1 && eventChannel event <= channels)
@@ -238,6 +439,23 @@ validate settings instruments events blocks = do
         check "block length" (frames > 0 && frames <= maxFrames - total)
         pure (total + frames)
     maxFrames = maxBound `div` (2 * sizeOf (undefined :: CFloat))
+
+validateMusicBus :: Int -> MusicBus -> Either RenderError ()
+validateMusicBus rate bus = do
+    forM_ (musicCompressor bus) (validateCompressor rate "musicCompressor")
+    forM_ (musicSaturation bus) (range "musicSaturation" 0 1)
+    forM_ (musicTopHz bus) $ \hz -> do
+        range "musicTopHz" 20 20000 hz
+        check "musicTopHz (Nyquist)" (hz < fromIntegral rate / 2)
+    range "musicLevel" 0 4 (musicLevel bus)
+    range "musicCeiling" 0 1 (musicCeiling bus)
+
+validateCompressor :: Int -> String -> Compressor -> Either RenderError ()
+validateCompressor rate field compressor = do
+    range (field ++ ".thresholdDb") (-100) 0 (thresholdDb compressor)
+    check (field ++ ".ratio") (finite (ratio compressor) && ratio compressor >= 1)
+    validateTime rate (field ++ ".compressorAttackMs") (compressorAttackMs compressor)
+    validateTime rate (field ++ ".compressorReleaseMs") (compressorReleaseMs compressor)
 
 validateInstrument :: Int -> Instrument -> Either RenderError ()
 validateInstrument rate instrument = do
@@ -268,7 +486,10 @@ validateInstrument rate instrument = do
         time (field ++ ".decayMs") (decayMs env)
         range (field ++ ".sustain") 0 1 (sustain env)
         time (field ++ ".releaseMs") (releaseMs env)
-    time field ms = check field (finite ms && ms >= 0 && finite (ms * (fromIntegral rate / 1000)))
+    time = validateTime rate
+
+validateTime :: Int -> String -> Double -> Either RenderError ()
+validateTime rate field ms = check field (finite ms && ms >= 0 && finite (framesIn rate ms))
 
 range :: String -> Double -> Double -> Double -> Either RenderError ()
 range field lo hi value = check field (finite value && value >= lo && value <= hi)
