@@ -15,7 +15,11 @@ double *akous_kernel_create(void);
 typedef struct {
     float *levels[TAKE_LEVELS];
     size_t lengths[TAKE_LEVELS], level_count;
-    double speed, duration;
+    /* The highest level in each twentieth of a second. */
+    float *peaks;
+    size_t peak_count, peak_length;
+    /* The duration in frames, and the whole frames that it takes up. */
+    double speed, duration, frames;
 } Take;
 
 /* Copies the audio. It will be played at up to the fastest transposition, a
@@ -28,12 +32,14 @@ void akous_take_release(Take *take);
 
 /* A take being played. It has run out at the age, in frames, given by end. */
 typedef struct {
-    const float *audio;
-    size_t length;
-    double increment, end;
+    const float *audio, *peaks;
+    size_t length, peak_count;
+    double increment, peak_increment, end;
 } Playback;
 
 Playback akous_play(const Take *take, double transposition);
 double akous_playback_read(const Playback *playback, const double *kernel, double age);
+/* The highest level recorded around an age before the end. */
+double akous_playback_peak(const Playback *playback, double age);
 
 #endif

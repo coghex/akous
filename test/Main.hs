@@ -571,6 +571,19 @@ main = hspec $ do
                 run (4 + len) >>= (`shouldBe` 1)
                 run (5 + len) >>= (`shouldBe` 0)
 
+        it "ends a take on the exact frame even where length times rate is beyond a double" $
+            -- A whole number of frames, then a two-thousandth of a frame more, then
+            -- a four-billionth more.
+            forM_ [ (4294967295, 4294967295, 2100001, 2100001), (4294967294, 4294967295, 2100001, 2100002)
+                  , (4294967291, 4290559666, 4200812, 4196502) ] $
+                \(from, to, frames, len) -> do
+                    let patch = sampled [0] [Recording from (Vector.replicate frames 0.5)]
+                        strike frame = Trigger frame 1 69 127 1 0 1000
+                        run second = skippedEffects <$> rendered settings {sampleRate = to, effectVoiceCount = 1} silence
+                            (Effects [patch] [strike 0, strike second] 1) [fromIntegral len + 1]
+                    run (len - 1) >>= (`shouldBe` 1)
+                    run len >>= (`shouldBe` 0)
+
         it "layers with oscillators or noise, which sustain after the take ends" $
             forM_ [sine, hiss, sine {noises = [Noise Pink 0.2]}] $ \synthesized -> do
                 let take' = grit 300
@@ -597,27 +610,39 @@ main = hspec $ do
             near actual expected
             peak expected `shouldSatisfy` (> 0.05)
 
-        it "steals the quietest releasing sampled note, counting only lanes still sounding" $ do
-            let config = settings {voiceCount = 2}
-                releasing patch = patch {amplitudeEnvelope = Envelope 0 0 1 1000}
+        it "steals the quietest releasing sampled note, by its level, recording and lanes still sounding" $ do
+            let config = settings
+                releasing patch = patch {amplitudeEnvelope = Envelope 0 0 1 100000}
                 tone level = releasing sine {oscillators = [Oscillator Sine 8 0 level 0]}
-                -- One lane of six soon ends, or six of them do, or none.
-                patches =
-                    [ (releasing (sampled [0, 0, 0] [flat 2000 0.1]), 2.5, False)
-                    , (releasing (sampled [0, 0, 0] [flat 2000 0.1]), 3.5, True)
-                    , (releasing (sampled [0, 0, 0] [flat 2000 0.1, flat 50 0.1, flat 50 0.1]), 0.7, False)
-                    , (releasing (sampled [0, 0, 0] [flat 2000 0.1, flat 50 0.1, flat 50 0.1]), 1.5, True)
-                    , ((releasing (sampled [0] [flat 2000 0.1])) {instrumentSamples = [Sample 69 False 0.2 [0] [flat 2000 0.1]]}, 0.5, True) ]
-            forM_ patches $ \(patch, gain, takesSample) -> do
-                -- The tone's gain is split between oscillators, as each is at most one.
-                let other = (tone 0) {oscillators = replicate 4 (Oscillator Sine 8 0 (gain / 4) 0)}
-                    events = [on 0 69 127, Event 0 2 (NoteOn 81 127), off 1 69, Event 1 2 (NoteOff 81), on 200 69 127]
-                    quieted = if takesSample then [patch {instrumentLevel = 0}, other] else [patch, other {instrumentLevel = 0}]
-                    new = releasing sine
-                    events' = [if event == on 200 69 127 then Event 200 3 (NoteOn 76 127) else event | event <- events]
-                actual <- samples config [patch, other, new] events' [400]
-                expected <- samples config {voiceCount = 3} (quieted ++ [new]) events' [400]
-                near (drop 400 actual) (drop 400 expected)
+                levelled level patch = patch {instrumentSamples = [s {sampleLevel = level} | s <- instrumentSamples patch]}
+                recording rate parts = Recording rate (Vector.concat [Vector.replicate n x | (n, x) <- parts])
+                long = flat 12000 0.2
+                short = flat 50 0.2
+                -- Loud for a quarter of a second and then quiet, or the reverse.
+                falling rate = recording rate [(rate `div` 4, -1), (rate `div` 4, 0.1)]
+                rising rate = recording rate [(rate `div` 4, 0.1), (rate `div` 4, -1)]
+                -- The instrument, its key, the frame of the new note and its loudness then.
+                cases =
+                    [ (sampled [0, 0, 0] [long], 69, 200, 0.6)
+                    , (sampled [0, 0, 0] [long, short, short], 69, 200, 0.2)
+                    , (levelled 0.5 (sampled [0] [long]), 69, 200, 0.1)
+                    , (sampled [0] [flat 12000 0], 69, 200, 0)
+                    , (sampled [0] [falling 48000], 69, 6000, 1), (sampled [0] [falling 48000], 69, 18000, 0.1)
+                    , (sampled [0] [rising 48000], 69, 6000, 0.1), (sampled [0] [rising 48000], 69, 18000, 1)
+                    , (sampled [0] [falling 96000], 69, 6000, 1), (sampled [0] [falling 96000], 69, 18000, 0.1)
+                    , (following (sampled [0] [falling 48000]), 81, 3000, 1), (following (sampled [0] [falling 48000]), 81, 9000, 0.1)
+                    , (following (sampled [0] [falling 48000]), 57, 12000, 1), (following (sampled [0] [falling 48000]), 57, 36000, 0.1) ]
+            forM_ cases $ \(patch, key, frame, loudness) ->
+                -- A tone a little quieter or louder than the sample competes with it.
+                forM_ ([(0.64 * loudness, False) | loudness > 0] ++ [(max 0.001 loudness, True)]) $ \(gain, takesSample) -> do
+                    let sample = (releasing patch) {instrumentLevel = 0.8}
+                        events = [ on 0 key 127, Event 0 2 (NoteOn 81 127), off 1 key, Event 1 2 (NoteOff 81)
+                                 , Event frame 3 (NoteOn 76 127) ]
+                        quieted = if takesSample then [sample {instrumentLevel = 0}, tone gain] else [sample, tone 0]
+                        run voices patches = drop (2 * fromIntegral frame) <$>
+                            samples config {voiceCount = voices} (patches ++ [releasing sine]) events [fromIntegral frame + 200]
+                    actual <- run 2 [sample, tone gain]
+                    run 3 quieted >>= near actual
 
         it "steals the oldest held sampled note when none is releasing" $ do
             let config = settings {voiceCount = 2}

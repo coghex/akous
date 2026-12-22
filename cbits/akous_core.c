@@ -558,14 +558,17 @@ static int exhausted(const AkousCore *core, const Voice *voice)
 }
 
 /* Estimate loudness from the current envelope, velocity, patch level and the
- * levels of the sources still sounding, without phase dependence. */
+ * levels of the sources still sounding, without phase dependence. A lane counts
+ * for as much as was recorded around the place it has reached. */
 static double loudness(const AkousCore *core, const Voice *voice)
 {
     const Instrument *patch = &core->instruments[voice->instrument];
     double gain = patch->source_gain;
     for (size_t i = 0; i < voice->lane_count; ++i) {
-        if (lane_sounds(core, voice, &voice->lanes[i]))
-            gain += voice->lanes[i].level;
+        const Lane *lane = &voice->lanes[i];
+        if (lane_sounds(core, voice, lane))
+            gain += lane->level * akous_playback_peak(&lane->playback,
+                                                      (double)(core->frame - voice->start));
     }
     return amplitude(core, voice) * patch->level * gain;
 }
