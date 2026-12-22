@@ -98,12 +98,16 @@ peak = realToFrac . maximum . (0 :) . map abs
 decibels :: Double -> Double
 decibels x = 20 * logBase 10 x
 
+-- A sine at a quarter of the sample rate, which repeats 0, 1, 0, -1.
+quarterTone :: Int -> Instrument
+quarterTone rate = sine {oscillators = [Oscillator Sine (8 * 440 * 4 / fromIntegral rate) 0 1 0]}
+
 -- Seconds for the energy still to come to fall by 60 dB.
-decayTime :: [Float] -> Double
-decayTime tail' =
+decayTime :: Int -> [Float] -> Double
+decayTime rate tail' =
     let remaining = scanr1 (+) [realToFrac x * realToFrac x | x <- tail'] :: [Double]
     in case remaining of
-        total : _ -> fromIntegral (length (takeWhile (> total * 1e-6) remaining)) / 48000
+        total : _ -> fromIntegral (length (takeWhile (> total * 1e-6) remaining)) / fromIntegral rate
         [] -> 0
 
 -- Direct discrete Fourier transform at an integer bin of a periodic excerpt.
@@ -126,6 +130,17 @@ varying total sizes
     | otherwise = case sizes of
         [] -> error "test block sizes exhausted"
         size : rest -> min size total : varying (total - min size total) rest
+
+-- Decibels of gain reduction at the odd frames after a loud tone ends, seen
+-- through a quiet one below the threshold.
+recovery :: Int -> Compressor -> Word64 -> IO [(Int, Double)]
+recovery rate compressor end = do
+    let quiet = (quarterTone rate) {instrumentLevel = 0.05}
+        music = (plain [quiet, quarterTone rate] [on 0 69 127, Event 0 2 (NoteOn 69 127), Event end 2 (NoteOff 69)])
+            {musicBus = plainBus {musicCompressor = Just compressor}}
+    output <- left . heard <$> perform settings {sampleRate = rate} music noEffects [4000]
+    pure [ (frame, negate (decibels (realToFrac (abs x) / 0.05)))
+         | (frame, x) <- zip [0 ..] output, odd frame, frame >= fromIntegral end ]
 
 partitions :: Int -> [[Int]]
 partitions total =
@@ -179,6 +194,23 @@ main = hspec $ do
             maximum (map abs (take 800 (drop 1200 wave))) `shouldSatisfy` (> 0.49)
             maximum (map abs (take 400 (drop 2400 wave))) `shouldSatisfy` (> 0.3)
             drop 2880 wave `shouldSatisfy` all (== 0)
+
+        it "follows envelope times that are not whole frames exactly" $ do
+            let config = settings {sampleRate = 44100}
+                patch = sine {amplitudeEnvelope = Envelope 0.1 0.3 0.5 0.2}
+                (attack, decay, release) = (4.41, 13.23, 8.82) :: (Double, Double, Double)
+                held age
+                    | age < attack = age / attack
+                    | age < attack + decay = 1 - 0.5 * (age - attack) / decay
+                    | otherwise = 0.5
+                level end frame
+                    | frame < end = held frame
+                    | otherwise = held end * max 0 (1 - (frame - end) / release)
+            -- Released during the attack, the decay and the sustain.
+            forM_ [3, 10, 40] $ \end -> do
+                output <- left <$> samples config [patch] [on 0 105 127, off end 105] [60]
+                near output [ realToFrac (level (fromIntegral end) (fromIntegral i) * sin (2 * pi * 3520 * fromIntegral i / 44100))
+                            | i <- [0 .. 59 :: Int] ]
 
         it "band-limits saw and square at 1760 Hz below 10 kHz" $
             forM_ [Saw, Square] $ \shape -> do
@@ -420,6 +452,30 @@ main = hspec $ do
                             gain = average (nearby frame output) / average (nearby frame dry)
                         abs (decibels gain - predicted) `shouldSatisfy` (< 0.4)
 
+        it "follows attack and release times that are not whole frames exactly" $ do
+            let config = settings {sampleRate = 44100}
+                compressor = Compressor (-20) 4 0.05 0.2
+                attacked i = 10 ** (-15 * (1 - exp (-(fromIntegral i / 2.205))) / 20) :: Double
+            forM_ (compressing compressor (plain [quarterTone 44100] [on 0 69 127])) $ \music -> do
+                output <- left . heard <$> perform config music noEffects [12]
+                near output [ if even i then 0 else realToFrac (if i `mod` 4 == 1 then attacked i else negate (attacked i))
+                            | i <- [0 .. 11 :: Int] ]
+            reductions <- recovery 44100 compressor 2000
+            let falling = [ later / earlier | ((_, earlier), (_, later)) <- zip reductions (drop 1 reductions)
+                          , earlier < 14, later > 0.5 ]
+            length falling `shouldSatisfy` (> 5)
+            falling `shouldSatisfy` all (\x -> abs (x - exp (-(2 / 8.82))) < 1e-4)
+
+        it "holds a peak for 25 ms, and at most a fifteenth of that more" $
+            forM_ [8000, 44100] $ \rate -> do
+                let window = 0.025 * fromIntegral rate :: Double
+                -- End the peak at every place within one step of the window.
+                forM_ [2000, 2002 .. 2080] $ \end -> do
+                    reductions <- recovery rate (Compressor (-20) 4 0 0.2) end
+                    let expired = [frame | (frame, reduction) <- reductions, reduction < 15]
+                        held = fromIntegral (minimum (maxBound : expired) - (fromIntegral end - 1))
+                    held `shouldSatisfy` (\x -> x >= window && x <= window * 16 / 15 + 16)
+
         it "leaves a tone below the threshold alone and recovers after a loud one" $ do
             let compressor = Compressor (-12) 8 1 20
                 compressed = plainBus {musicCompressor = Just compressor}
@@ -433,14 +489,14 @@ main = hspec $ do
 
     describe "reverb" $ do
         it "rings on in stereo and falls by 60 dB in the decay time" $
-            forM_ [0.1, 0.5, 1.5] $ \seconds -> do
+            forM_ [(48000, 0.1), (48000, 0.5), (48000, 1.5), (24000, 0.4)] $ \(rate, seconds) -> do
                 let hiss = sine {oscillators = [], noises = [Noise White 0.3]}
-                    total = 4800 + round (seconds * 1.6 * 48000)
-                    run group = perform settings (grouping group hiss [on 0 69 127, off 4800 69]) noEffects [total]
+                    total = 4800 + round (seconds * 1.6 * fromIntegral rate)
+                    run group = perform settings {sampleRate = rate} (grouping group hiss [on 0 69 127, off 4800 69]) noEffects [total]
                     checkTail output = do
                         let ringing = drop 9600 (heard output)
                         forM_ [left ringing, left (drop 1 ringing)] $ \side ->
-                            decayTime side / seconds `shouldSatisfy` (\x -> x > 0.85 && x < 1.15)
+                            decayTime rate side / seconds `shouldSatisfy` (\x -> x > 0.85 && x < 1.15)
                         peak (zipWith (-) (left ringing) (left (drop 1 ringing))) `shouldSatisfy` (> 0.01)
                 run (Group Nothing Nothing (Just (Reverb 0.5 seconds))) >>= checkTail
                 -- Compression comes first, so it cannot change how the tail decays.
@@ -471,11 +527,21 @@ main = hspec $ do
                     levels <- mapM (level (softened hz)) keys
                     let relative = map (subtract (decibels 0.5) . decibels) levels
                     zipWith (\a b -> abs (a - b)) relative expected `shouldSatisfy` all (< 0.1)
-            -- Softening the saturated wave removes the harmonics saturation adds.
+            slower <- left . heard <$> perform settings {sampleRate = 24000}
+                (tone 93) {musicBus = softened 1760} noEffects [9600]
+            abs (decibels (peak (drop 4800 slower) / 0.5) + 3.01) `shouldSatisfy` (< 0.1)
+            -- Saturation makes this tone nearly square before its top end is lost.
+            -- Softened first, it would be saturated back up to about 0.4.
             both <- left . heard <$> perform settings
                 (tone 93) {musicBus = (softened 500) {musicSaturation = Just 1}} noEffects [6000]
-            let excerpt = map realToFrac (drop 4800 both)
-            magnitude excerpt 132 / magnitude excerpt 44 `shouldSatisfy` (< 0.05)
+            peak (drop 4800 both) `shouldSatisfy` (< 0.15)
+
+        it "compresses before saturating" $ do
+            let bus = plainBus {musicCompressor = Just (Compressor (-18) 4 1 50), musicSaturation = Just 0.5}
+                compressed = 10 ** (-13.5 / 20) :: Double
+                predicted = compressed + 0.5 * (tanh (5.5 * compressed) - compressed)
+            output <- left . heard <$> perform settings (plain [sine] [on 0 69 127]) {musicBus = bus} noEffects [9600]
+            abs (peak (drop 4800 output) - predicted) `shouldSatisfy` (< 0.001)
 
         it "scales music below the ceiling by its level and leaves effects unchanged" $ do
             let music level = wall {musicBus = defaultMusicBus {musicLevel = level, musicCeiling = 1}}
@@ -550,6 +616,22 @@ main = hspec $ do
                 again <- run release [strike 100, strike (100 + fromIntegral frames)]
                 skipped again `shouldBe` 0
                 take 480 (drop (100 + frames) (left (heard again))) `same` take 480 (drop 100 output)
+
+        it "round their hold time to the nearest frame" $ do
+            let config = settings {sampleRate = 44100, effectVoiceCount = 1}
+                run triggers = skipped <$> perform config silence (Effects [sine] triggers 1) [200]
+            -- 44.1 frames and 30.87 frames.
+            forM_ [(1, 44), (0.7, 31)] $ \(hold, frames) -> do
+                let strike frame = Trigger frame 1 69 127 1 0 hold
+                run [strike 10, strike (9 + frames)] >>= (`shouldBe` 1)
+                run [strike 10, strike (10 + frames)] >>= (`shouldBe` 0)
+
+        it "with no hold or release time are silent and keep no voice" $ do
+            let config = settings {effectVoiceCount = 1}
+                run triggers = perform config silence (Effects [sine] triggers 1) [600]
+                next = Trigger 10 1 69 127 1 0 5
+            alone <- run [next]
+            run [Trigger 10 1 80 127 1 0 0, next] >>= (`sameResult` alone)
 
         it "each play their own key, velocity, level, pan and hold time" $ do
             let triggers = [Trigger 100 1 57 64 0.5 (-0.5) 5, Trigger 1000 1 81 100 0.8 0.25 8]
