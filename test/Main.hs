@@ -382,6 +382,41 @@ main = hspec $ do
             maximum (map abs (take 500 modulated)) `shouldSatisfy`
                 (> 2 * maximum (map abs (take 500 velocityWave)))
 
+        it "ends every stage of the filter's envelope on the exact frame, and follows times that are not whole frames" $ do
+            let source = Vector.generate 2000 (\n -> 0.3 + 0.2 * sin (1.3 * fromIntegral n)) :: Vector.Vector Float
+                -- The ladder without resonance: four equal low-pass stages.
+                ladder gains input = iterate (lowPass 0 gains) input !! 4
+                lowPass state (g : gs) (x : xs) = let v = (x - state) * g in (v + state) : lowPass (2 * v + state) gs xs
+                lowPass _ _ _ = [] :: [Double]
+                held (attack, decay, sustained, _) age
+                    | age < attack = age / attack
+                    | age < attack + decay = 1 + (sustained - 1) * (age - attack) / decay
+                    | otherwise = sustained
+                level stages@(_, _, _, release) end age
+                    | age < end = held stages age
+                    | age - end < release = held stages end * (1 - (age - end) / release)
+                    | otherwise = 0 :: Double
+                follows rate octaves envelope stages end count = do
+                    let patch = Instrument [] [] [Sample 69 False 1 [0] [Recording rate source]]
+                            (Just (LadderFilter 20 0 envelope octaves 0)) (Envelope 0 0 1 1e300) 0 1 0
+                        gain age = let cutoff = min (min 20000 (0.49 * fromIntegral rate)) (20 * 2 ** (octaves * level stages (fromIntegral end) age))
+                                       g = tan (pi * cutoff / fromIntegral rate)
+                                   in g / (1 + g)
+                        expected = ladder (map (gain . fromIntegral) [0 .. count - 1]) (map realToFrac (Vector.toList source))
+                    output <- left <$> samples settings {sampleRate = rate} [patch] [on 0 69 127, off end 69] [count]
+                    length output `shouldBe` length expected
+                    [(i, x, y) | (i, x, y) <- zip3 [0 :: Int ..] (map realToFrac output) expected, abs (x - y) > 1e-5 * abs y]
+                        `shouldBe` []
+            -- With this many octaves the filter is wide open until the envelope is exactly zero.
+            forM_ [(rate, time, frames) | (rate, time, frames) <- wholeFrameTimes, rate > 40] $ \(rate, time, frames) -> do
+                let (whole, count) = (fromIntegral frames, fromIntegral frames + 8)
+                follows rate 1e300 (Envelope time 0 0 0) (whole, 0, 0, 0) 1900 count
+                follows rate 1e300 (Envelope 0 time 0 0) (0, whole, 0, 0) 1900 count
+                follows rate 1e300 (Envelope 0 0 1 time) (0, 0, 1, whole) 3 count
+            -- Released during the attack, the decay and the sustain.
+            forM_ [3, 10, 40] $ \end ->
+                follows 44100 8 (Envelope 0.1 0.3 0.5 0.2) (4.41, 13.23, 0.5, 8.82) end 60
+
         it "settles at maximum ladder resonance for a sustained note at cutoff" $ do
             let patch = sine {ladderFilter = Just (LadderFilter 440 1 (Envelope 0 0 1 0) 0 0)}
             wave <- left <$> samples settings [patch] [on 0 69 127] [96000]
