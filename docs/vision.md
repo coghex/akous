@@ -55,9 +55,12 @@ not suit this palette.
 ### V-4. Music and effects share one mix
 
 An effect can be a sample or a synthesized sound, as an instrument can. Effects
-and music meet in one mixer and one output, and should sound as if they belong
-to the same world. Each still has its own level and its own limit on
-simultaneous voices, so a burst of effects cannot cut off the music.
+and music meet in one mixer and one output, drawing on the same palette.
+
+They are treated differently on the way there (V-8). Each has its own
+processing, level and limit on simultaneous voices. Compression and saturation
+of the music never touch the effects, and a burst of effects cannot cut off the
+music.
 
 ### V-5. A solid player first, with room to grow
 
@@ -107,8 +110,27 @@ no sound. How something sounds is the owner's judgment.
 
 ### V-8. Its own sound
 
-The first game is a science-fiction epic. The palette leans on traditional
-synthesizer sounds, strong percussion and guitar.
+Most game audio is pleasant, generic and soon muted. Akous is for something
+distinctive enough that many people will not like it.
+
+The first game is dark science fiction. Its music joins slow, dense black metal,
+drone and noise with early electronic music, and is mostly instrumental. The
+reference in the owner's mind is the fourth track of The Ruins of Beverast's
+*Rain Upon the Impure*, "Blood Vaults". Around it sit Burzum, Ulver, The Body,
+Sunn O))) and Godspeed You! Black Emperor on one side, and Depeche Mode,
+Kraftwerk, Paul Lansky and Aphex Twin on the other. They guide the sound.
+The compositions are original.
+
+**Music is dense and far away. Effects are sharp and close.** Contrast keeps
+them apart, so the music does not have to be thin or step aside:
+
+- Music is a compressed, saturated wall with softened attacks. It feels quieter
+  than it is and sits audibly in the background.
+- Effects are crisp and dynamic, each with a clear place in space.
+
+This asks a few things of the instruments and mixer: distortion, compression and
+reverb across a group of instruments, chords recorded as chords, several takes
+of a note, long sounds that loop smoothly, and changes that unfold over minutes.
 
 Samples are recorded by the owner in their own studio, from a guitar and
 amplifier, an analog synthesizer and an analog drum machine. The recordings
@@ -146,7 +168,7 @@ lesson is order: get the player right, then extend it.
 
 ## Open question
 
-**How should the world shape an effect?** The first milestone needs only level
-and pan. Spatial audio for effects comes after it and needs its own design
-discussion: distance, echo underground, muffling through rock, and how the game
+**How should the world shape an effect?** A clear place in space is central to
+V-8. The first milestone needs only level and pan. Spatial audio for effects
+follows it and needs its own design discussion: distance, echo underground, muffling through rock, and how the game
 describes any of these to Akous.
