@@ -1,5 +1,6 @@
--- | Prepare synthesized and sampled instruments, render timed notes and effects
--- to stereo memory, and write the result to a WAV file.
+-- | Read synthesized instruments from files, prepare synthesized and sampled
+-- instruments, render timed notes and effects to stereo memory, and write the
+-- result to a WAV file.
 --
 -- Music and effects meet only at the output. Music instruments pass through
 -- their group, if they have one, and then the music bus. Effects have their own
@@ -35,11 +36,16 @@ module Akous
     , writeWav
     , RenderError (..)
     , render
+    , loadInstrument
+    , LoadError (..)
     ) where
 
 import Akous.Audio (Audio (..), audioPeak, audioSamples, foldPieces, writeWav)
+import Akous.Instrument
+import Akous.InstrumentFile (LoadError (..), loadInstrument)
 import Control.Exception (Exception, bracket, catch, throwIO)
 import Control.Monad (foldM, forM_, unless, when)
+import Data.Bifunctor (first)
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
 import qualified Data.Vector.Storable as Vector
@@ -59,80 +65,6 @@ data RenderSettings = RenderSettings
     , voiceCount :: Int
     , effectVoiceCount :: Int
     , noiseSeed :: Word64
-    } deriving (Eq, Show)
-
-data Waveform = Sine | Saw | Square deriving (Eq, Show, Enum)
-
-data Oscillator = Oscillator
-    { waveform :: Waveform
-    , footage :: Double
-    , detuneCents :: Double
-    , oscillatorLevel :: Double
-    , oscillatorPan :: Double
-    } deriving (Eq, Show)
-
-data NoiseColor = White | Pink deriving (Eq, Show, Enum)
-
-data Noise = Noise
-    { noiseColor :: NoiseColor
-    , noiseLevel :: Double
-    } deriving (Eq, Show)
-
--- | Recorded audio that belongs to a key, from 0 to 127. That key plays it as
--- recorded. Other keys play it transposed if it follows pitch, and otherwise
--- not at all.
---
--- A note plays every lane at once, each a different take while there are enough
--- takes. Each time a key is played its lanes move on by one take, so with one
--- lane repeated notes go through the takes in order.
---
--- A take plays once and does not loop. A note with no oscillators or noise ends
--- when its longest lane does, even if it is still held.
-data Sample = Sample
-    { sampleKey :: Int
-    , sampleFollowsPitch :: Bool
-    , sampleLevel :: Double
-    -- ^ From zero to one, for each lane.
-    , sampleLanes :: [Double]
-    -- ^ The pan position of each lane, from -1 to 1. At least one.
-    , sampleTakes :: [Recording]
-    -- ^ Separate performances of the same sound. At least one.
-    } deriving (Eq, Show)
-
--- | Mono audio at any sample rate, with values from -1 to 1. It cannot be empty.
-data Recording = Recording
-    { recordingRate :: Int
-    , recordingAudio :: Vector.Vector Float
-    } deriving (Eq, Show)
-
--- | Times are in milliseconds. Sustain is a linear level from zero to one.
-data Envelope = Envelope
-    { attackMs :: Double
-    , decayMs :: Double
-    , sustain :: Double
-    , releaseMs :: Double
-    } deriving (Eq, Show)
-
-data LadderFilter = LadderFilter
-    { cutoffHz :: Double
-    , resonance :: Double
-    , filterEnvelope :: Envelope
-    , envelopeOctaves :: Double
-    , velocityOctaves :: Double
-    } deriving (Eq, Show)
-
--- | Levels and drive range from zero to one; pan ranges from -1 to 1.
--- Zero drive bypasses saturation. The filter is optional. A note sounds every
--- source together, and one that has no source for its key takes no voice.
-data Instrument = Instrument
-    { oscillators :: [Oscillator]
-    , noises :: [Noise]
-    , instrumentSamples :: [Sample]
-    , ladderFilter :: Maybe LadderFilter
-    , amplitudeEnvelope :: Envelope
-    , instrumentDrive :: Double
-    , instrumentLevel :: Double
-    , instrumentPan :: Double
     } deriving (Eq, Show)
 
 -- | Keys and note-on velocities range from 0 to 127.
@@ -388,17 +320,6 @@ prepareSample core instrument index sample = do
             cTake core instrument index i (fromIntegral rate) (castPtr values)
                 (fromIntegral (Vector.length audio))
 
--- | Convert milliseconds to frames. Few whole numbers of frames are an exact
--- 'Double' in milliseconds, so a result as near to a whole number as the
--- rounding of the time can bring it is taken as that number.
-framesIn :: Int -> Double -> Double
-framesIn rate ms
-    | abs (frames - fromInteger whole) * 2 ^ (51 :: Int) <= frames = fromInteger whole
-    | otherwise = fromRational frames
-  where
-    frames = toRational ms * fromIntegral rate / 1000
-    whole = round frames :: Integer
-
 prepareMix :: Ptr Core -> RenderSettings -> Music -> Effects -> IO ()
 prepareMix core settings music effects = do
     forM_ (zip [0..] (musicChannels music)) $ \(index, channel) ->
@@ -523,16 +444,8 @@ validateCompressor rate field compressor = do
 
 validateInstrument :: Int -> Instrument -> Either RenderError ()
 validateInstrument rate instrument = do
-    forM_ (oscillators instrument) $ \osc -> do
-        check "footage" (finite (footage osc) && footage osc > 0)
-        check "detuneCents" (finite (detuneCents osc))
-        forM_ [0, 127 :: Int] $ \key -> do
-            let pitch = 440 * 2 ** ((fromIntegral key - 69) / 12
-                        + detuneCents osc / 1200 + 3 - logBase 2 (footage osc))
-            check "footage/detuneCents (pitch)" (finite pitch && pitch > 0 && pitch / fromIntegral rate > 0)
-        range "oscillatorLevel" 0 1 (oscillatorLevel osc)
-        range "oscillatorPan" (-1) 1 (oscillatorPan osc)
-    forM_ (noises instrument) (range "noiseLevel" 0 1 . noiseLevel)
+    forM_ (oscillators instrument) (named "" . checkOscillator (Just rate))
+    forM_ (noises instrument) (named "" . checkNoise)
     forM_ (instrumentSamples instrument) $ \sample -> do
         check "sampleKey" (sampleKey sample >= 0 && sampleKey sample <= 127)
         range "sampleLevel" 0 1 (sampleLevel sample)
@@ -542,37 +455,23 @@ validateInstrument rate instrument = do
         forM_ (sampleTakes sample) $ \take' -> do
             validateRate "recordingRate" (recordingRate take')
             check "recordingAudio (empty)" (not (Vector.null (recordingAudio take')))
-    validateEnvelope "amplitudeEnvelope" (amplitudeEnvelope instrument)
+    named "amplitudeEnvelope." (checkEnvelope (Just rate) (amplitudeEnvelope instrument))
     forM_ (ladderFilter instrument) $ \filt -> do
-        range "cutoffHz" 20 20000 (cutoffHz filt)
-        check "cutoffHz (Nyquist)" (cutoffHz filt < fromIntegral rate / 2)
-        range "resonance" 0 1 (resonance filt)
-        check "envelopeOctaves" (finite (envelopeOctaves filt))
-        check "velocityOctaves" (finite (velocityOctaves filt))
-        validateEnvelope "filterEnvelope" (filterEnvelope filt)
-    range "instrumentDrive" 0 1 (instrumentDrive instrument)
-    range "instrumentLevel" 0 1 (instrumentLevel instrument)
-    range "instrumentPan" (-1) 1 (instrumentPan instrument)
+        named "" (checkFilter (Just rate) filt)
+        named "filterEnvelope." (checkEnvelope (Just rate) (filterEnvelope filt))
+    named "" (checkOutput instrument)
   where
-    validateEnvelope field env = do
-        time (field ++ ".attackMs") (attackMs env)
-        time (field ++ ".decayMs") (decayMs env)
-        range (field ++ ".sustain") 0 1 (sustain env)
-        time (field ++ ".releaseMs") (releaseMs env)
-    time = validateTime rate
+    named prefix = first (RenderError . (prefix ++) . faultField)
 
 validateRate :: String -> Int -> Either RenderError ()
 validateRate field rate =
     check field (rate > 0 && toInteger rate <= toInteger (maxBound :: CUInt))
 
 validateTime :: Int -> String -> Double -> Either RenderError ()
-validateTime rate field ms = check field (finite ms && ms >= 0 && finite (framesIn rate ms))
+validateTime rate field ms = check field (validTime (Just rate) ms)
 
 range :: String -> Double -> Double -> Double -> Either RenderError ()
-range field lo hi value = check field (finite value && value >= lo && value <= hi)
-
-finite :: Double -> Bool
-finite x = not (isNaN x || isInfinite x)
+range field lo hi value = check field (within lo hi value)
 
 check :: String -> Bool -> Either RenderError ()
 check field valid = unless valid (Left (RenderError field))

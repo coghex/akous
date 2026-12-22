@@ -15,12 +15,13 @@ import Data.Word (Word64)
 import FirstListen
 import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32)
-import System.Directory (createDirectory, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
+import qualified InstrumentFiles
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import System.IO (hClose, hGetContents', openTempFile)
+import System.IO (hGetContents')
 import System.IO.Error (isDoesNotExistError)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, readProcessWithExitCode, waitForProcess)
+import Temporary (inTemporaryDirectory)
 import Test.Hspec
 
 settings :: RenderSettings
@@ -264,17 +265,6 @@ pairs _ = []
 framesAt :: [Int] -> [Float] -> [(Float, Float)]
 framesAt places output = [pairs output !! place | place <- places]
 
-inTemporaryDirectory :: (FilePath -> IO a) -> IO a
-inTemporaryDirectory = bracket create removeDirectoryRecursive
-  where
-    create = do
-        parent <- getTemporaryDirectory
-        (path, handle) <- openTempFile parent "akous-test"
-        hClose handle
-        removeFile path
-        createDirectory path
-        pure path
-
 littleEndian :: Bytes.ByteString -> Int
 littleEndian = Bytes.foldr (\byte rest -> rest `shiftL` 8 .|. fromIntegral byte) 0
 
@@ -295,6 +285,8 @@ rendered config music effects blocks = render config music effects blocks >>= ei
 
 main :: IO ()
 main = hspec $ do
+    describe "instrument files" InstrumentFiles.spec
+
     describe "synthesized voices" $ do
         it "plays a sine at the expected pitch, footage and detune within one cent" $
             forM_ [(8, 0, 440), (16, 0, 220), (4, 25, 880 * 2 ** (25 / 1200))] $
