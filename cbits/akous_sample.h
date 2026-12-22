@@ -15,8 +15,6 @@ double *akous_kernel_create(void);
 #define TAKE_LEVELS 48
 typedef struct {
     float *levels[TAKE_LEVELS];
-    /* The highest value in each copy. */
-    float peaks[TAKE_LEVELS];
     size_t lengths[TAKE_LEVELS], level_count;
     double speed;
     /* The exact duration is whole + rest / recorded_rate output frames. */
@@ -35,7 +33,6 @@ void akous_take_release(Take *take);
 typedef struct {
     const float *audio;
     size_t length;
-    float peak;
     double increment;
     uint64_t end;
 } Playback;

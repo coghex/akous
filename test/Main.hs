@@ -640,8 +640,8 @@ main = hspec $ do
                 -- The instrument, its key, the frame of the new note and its
                 -- loudness then. A note is young until frame 200.
                 steadyCases =
-                    [ (sampled [0, 0, 0] [long], 69, 0.6), (sampled [0, 0, 0] [long, short, short], 69, 0.2)
-                    , (levelled 0.5 (sampled [0] [long]), 69, 0.1), (sampled [0] [constant 0], 69, 0), (sampled [-1] [constant (-0.4)], 69, 0.4), (sampled [1] [constant (-0.4)], 69, 0.4)
+                    [ (sampled [0, 0, 0] [long], 69, 0.6), (levelled 0.5 (sampled [0] [long]), 69, 0.1)
+                    , (sampled [0] [constant 0], 69, 0), (sampled [-1] [constant (-0.4)], 69, 0.4), (sampled [1] [constant (-0.4)], 69, 0.4)
                     -- Pan, and the louder side of what is spread out.
                     , (sampled [-1, 1, 1] [long], 69, 0.4), (sampled [-1, -1, 1] [long], 69, 0.4)
                     , ((sampled [-1] [long]) {instrumentPan = 1}, 69, 0), ((sampled [1] [long]) {instrumentPan = -0.5}, 69, 0.1)
@@ -654,7 +654,9 @@ main = hspec $ do
                     , ((sampled [0] [constant 0.4]) {amplitudeEnvelope = Envelope 0 0 0.25 0}, 69, 0.1)
                     , ((oscillating [(8, 0.3, 0)]) {instrumentSamples = instrumentSamples (sampled [0] [constant 0.0001, short])}, 69, 0.3) ]
                 laterCases =
-                    [ (sampled [0] [falling 8000], 69, 1000, 0.8), (sampled [0] [falling 8000], 69, 3000, 0.1)
+                    -- Two lanes of three end within the first 25 ms.
+                    [ (sampled [0, 0, 0] [long, short, short], 69, 199, 0.6), (sampled [0, 0, 0] [long, short, short], 69, 400, 0.2)
+                    , (sampled [0] [falling 8000], 69, 1000, 0.8), (sampled [0] [falling 8000], 69, 3000, 0.1)
                     , (sampled [0] [rising 8000], 69, 1000, 0.1), (sampled [0] [rising 8000], 69, 3000, 0.8)
                     , (sampled [0] [falling 16000], 69, 1000, 0.8), (sampled [0] [falling 16000], 69, 3000, 0.1)
                     , (following (sampled [0] [falling 8000]), 81, 500, 0.8), (following (sampled [0] [falling 8000]), 81, 1500, 0.1)
@@ -687,6 +689,84 @@ main = hspec $ do
                             samples settings {sampleRate = 8000, voiceCount = voices} (patches ++ [releasing sine]) events [fromIntegral frame + 200]
                     actual <- run 2 [note, tone gain]
                     run 3 quieted >>= near actual
+
+        it "judges a note in its first 25 ms by the highest level it plays in them" $ do
+            let releasing patch = patch {amplitudeEnvelope = Envelope 0 0 1 100000}
+                filtered cutoff opening patch = releasing patch
+                    {ladderFilter = Just (LadderFilter cutoff 0 (Envelope (if opening > 0 then 20 else 0) 0 1 5) opening 0)}
+                wave rate hz gain = Recording rate (Vector.generate rate
+                    (\n -> gain * realToFrac (sin (2 * pi * hz * fromIntegral n / fromIntegral rate :: Double))))
+                -- Short enough that the earlier note is over.
+                brief gain = Recording 8000 (Vector.take 500 (recordingAudio (wave 8000 700 gain)))
+                buzzing = Recording 12000 (Vector.generate 12000 (\n -> if even n then 0.8 else -0.8))
+                tone feet gain = sine {oscillators = [Oscillator Sine feet 0 gain 0]}
+                steps = Recording 8000 (Vector.generate 4000 (\n -> if n < 110 then 0.03 else 0.9))
+                -- An instrument, and how many earlier notes have moved its takes on.
+                cases =
+                    [ (releasing (tone 8 0.2), 0), (releasing (tone 8 0.05), 0), (releasing (tone 8 0.6), 0)
+                    -- Content far from the pitch of its key, and a filter far below it.
+                    , (filtered 100 0 (sampled [0] [wave 8000 2000 0.8]), 0), (filtered 440 0 (sampled [0] [wave 8000 3500 0.9]), 0)
+                    -- Low tones, one with as low a filter, reach their level late.
+                    , (releasing (tone 140.8 0.4), 0), (filtered 50 0 (tone 140.8 0.9), 0)
+                    -- A filter that opens until the note is released.
+                    , (filtered 60 5 (tone 8 0.9), 0), (filtered 60 5 (sampled [0] [wave 8000 1000 0.9]), 0)
+                    , (filtered 200 0 hiss, 0), (releasing (sampled [0] [buzzing]), 0)
+                    , ((filtered 300 0 (tone 8 0.7)) {instrumentDrive = 0.8}, 0)
+                    -- A release that ends before the loud part, and takes in turn.
+                    , ((sampled [0] [steps]) {amplitudeEnvelope = Envelope 0 0 1 8}, 0)
+                    , (releasing (sampled [0] [brief 0.02, brief 0.7]), 1), (releasing (sampled [0] [brief 0.7, brief 0.02]), 1) ]
+                config = settings {sampleRate = 8000, voiceCount = 2}
+                earlier channel turns = concat [[Event (10 * n) channel (NoteOn 69 127), Event (10 * n + 5) channel (NoteOff 69)] | n <- take turns [0 ..]]
+                start = 1000
+                strike channel release = [Event start channel (NoteOn 69 127), Event (start + release) channel (NoteOff 69)]
+                -- Its own first 25 ms, with nothing else playing.
+                fade release frame (patch, _) =
+                    1 - realToFrac (fromIntegral (frame - release) / (8 * releaseMs (amplitudeEnvelope patch)))
+                level release (patch, turns) = peak . drop (2 * fromIntegral start) <$>
+                    samples config [patch] (earlier 1 turns <> strike 1 release) [fromIntegral start + 200]
+            forM_ [(40, 41), (40, 60), (20, 60)] $ \(release, frame) -> do
+                levels <- mapM (level release) cases
+                let ranked = zip cases (zipWith (*) levels (map (fade release frame) cases))
+                    pairs' = [(a, b) | (a, x) <- ranked, (b, y) <- ranked, x * 1.25 < y]
+                length pairs' `shouldSatisfy` (> 60)
+                forM_ pairs' $ \(quieter, louder) -> forM_ [False, True] $ \swapped -> do
+                    let sides = if swapped then [louder, quieter] else [quieter, louder]
+                        silent (patch, turns) = (patch {instrumentLevel = 0}, turns)
+                        run voices patches = drop (2 * fromIntegral (start + frame)) <$> samples config {voiceCount = voices}
+                            (map fst patches <> [sine {instrumentLevel = 0}])
+                            (sortOn eventFrame (concat [earlier c n <> strike c release | (c, (_, n)) <- zip [1 ..] patches]
+                                <> [Event (start + frame) 3 (NoteOn 60 127)]))
+                            [fromIntegral (start + frame) + 100]
+                    actual <- run 2 sides
+                    run 3 (if swapped then [louder, silent quieter] else [silent quieter, louder]) >>= near actual
+
+        it "judges a young noise by the noise it plays itself" $ do
+            let side pan = hiss { instrumentPan = pan, amplitudeEnvelope = Envelope 0 0 1 100000
+                                , ladderFilter = Just (LadderFilter 60 0 (Envelope 0 0 1 0) 0 0) }
+                events = [ on 0 69 127, Event 0 2 (NoteOn 69 127), off 40 69, Event 40 2 (NoteOff 69), Event 60 3 (NoteOn 60 127) ]
+                run seed voices = pairs <$> samples settings {sampleRate = 8000, voiceCount = voices, noiseSeed = seed}
+                    [side (-1), side 1, sine {instrumentLevel = 0}] events [300]
+            outcomes <- forM [1 .. 40] $ \seed -> do
+                (lefts, rights) <- unzip . take 200 <$> run seed 3
+                (leftAfter, rightAfter) <- unzip . drop 60 <$> run seed 2
+                pure [ (peak lefts < peak rights, peak leftAfter == 0, peak rightAfter == 0)
+                     | max (peak lefts) (peak rights) > 1.1 * min (peak lefts) (peak rights) ]
+            let clear = concat outcomes
+            length clear `shouldSatisfy` (> 20)
+            forM_ clear $ \(leftQuieter, leftStolen, rightStolen) -> (leftStolen, rightStolen) `shouldBe` (leftQuieter, not leftQuieter)
+
+        it "steals a filtered note rather than a louder one when both are younger than 25 ms" $
+            forM_ [48, 240, 960] $ \frame -> do
+                let sampled' pan level hz = (sampled [pan] [Recording 48000 (Vector.generate 48000
+                        (\n -> level * realToFrac (sin (2 * pi * hz * fromIntegral n / 48000 :: Double))))])
+                            {amplitudeEnvelope = Envelope 0 0 1 1000}
+                    dull = (sampled' (-1) 0.8 2000) {ladderFilter = Just (LadderFilter 100 0 (Envelope 0 0 1 0) 0 0)}
+                    events = [ on 0 69 127, Event 0 2 (NoteOn 69 127), off 24 69, Event 24 2 (NoteOff 69)
+                             , Event frame 3 (NoteOn 60 127) ]
+                output <- samples settings {sampleRate = 48000, voiceCount = 2} [dull, sampled' 1 0.2 2000, sine {instrumentLevel = 0}]
+                    events [fromIntegral frame + 200]
+                let (lefts, rights) = unzip (drop (fromIntegral frame) (pairs output))
+                (peak lefts > 0, peak rights > 0) `shouldBe` (False, True)
 
         it "judges a releasing note by its envelope as it is now, not as it was" $
             forM_ [(0.15, True), (0.25, False)] $ \(gain, takesTone) -> do

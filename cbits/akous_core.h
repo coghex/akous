@@ -38,8 +38,8 @@ void akous_envelope(AkousCore *core, size_t instrument, int filter,
                     double attack, double decay, double sustain, double release);
 void akous_filter(AkousCore *core, size_t instrument, double cutoff,
                   double resonance, double envelope_octaves, double velocity_octaves);
-/* Events are in frame/list order. note_id is the note-on's unique positive ID,
- * below 2^63, or zero for an unmatched note-off. */
+/* Events are in frame/list order. note_id is one more than the index of the
+ * note-on, or zero for an unmatched note-off. */
 void akous_event(AkousCore *core, size_t index, uint64_t frame, size_t instrument,
                  uint64_t note_id, int note_on, unsigned key, unsigned velocity);
 /* Triggers are in frame/list order. The instrument is counted among the

@@ -12,7 +12,8 @@
 #define KEY_COUNT 128
 /* A note's level is the highest of its last 25 ms, half a cycle of the lowest
  * audible tone, and of up to one span of 5 ms more. */
-#define SPANS 6
+#define OPENING_SPANS 5
+#define SPANS (OPENING_SPANS + 1)
 
 typedef struct {
     double attack, decay, sustain, release;
@@ -81,6 +82,11 @@ typedef struct {
     size_t instrument;
     int note_on;
     unsigned key, velocity;
+    /* For a note-on: whether its note-off comes during its opening, how long it
+     * is held, and then its highest level there before the envelope. */
+    int fades;
+    uint64_t held;
+    double opening[2];
 } Event;
 
 typedef struct {
@@ -108,6 +114,7 @@ typedef struct {
     double ladder_left[4], ladder_right[4];
     /* Peaks of its latest spans on each side, before the envelope. */
     double heard[SPANS][2];
+    double opening[2];
     /* Used by effects only. */
     double left, right, hold;
 } Voice;
@@ -387,7 +394,8 @@ void akous_filter(AkousCore *core, size_t instrument, double cutoff,
 void akous_event(AkousCore *core, size_t index, uint64_t frame, size_t instrument,
                  uint64_t note_id, int note_on, unsigned key, unsigned velocity)
 {
-    core->events[index] = (Event){frame, note_id, instrument, note_on, key, velocity};
+    core->events[index] = (Event){.frame = frame, .note_id = note_id, .instrument = instrument,
+                                  .note_on = note_on, .key = key, .velocity = velocity};
 }
 
 void akous_trigger(AkousCore *core, size_t index, uint64_t frame, size_t instrument,
@@ -483,13 +491,6 @@ static int prepare_pool(AkousCore *core, Pool *pool, size_t first, size_t end)
     return 1;
 }
 
-int akous_prepare(AkousCore *core)
-{
-    return prepare_pool(core, &core->music, 0, core->music_instrument_count)
-        && prepare_pool(core, &core->effects, core->music_instrument_count,
-                        core->instrument_count);
-}
-
 static double held_level(Envelope envelope, double age)
 {
     if (age < envelope.attack)
@@ -556,49 +557,30 @@ static int exhausted(const AkousCore *core, const Voice *voice)
     return 1;
 }
 
-/* The highest level the sources could reach together, before the filter. */
-static void source_level(const AkousCore *core, const Voice *voice, double *left, double *right)
+/* The highest level a note has played lately, before its envelope. */
+static void latest_peak(const Voice *voice, double *left, double *right)
 {
-    const Instrument *patch = &core->instruments[voice->instrument];
     *left = *right = 0.0;
-    for (size_t i = 0; i < patch->oscillator_count; ++i) {
-        const Oscillator *oscillator = &patch->oscillators[i];
-        if (oscillator->pitches[voice->key].increment < 0.5) {
-            *left += oscillator->left;
-            *right += oscillator->right;
-        }
-    }
-    for (size_t i = 0; i < patch->noise_count; ++i) {
-        *left += patch->noises[i].level;
-        *right += patch->noises[i].level;
-    }
-    for (size_t i = 0; i < voice->lane_count; ++i) {
-        const Lane *lane = &voice->lanes[i];
-        if (lane_sounds(core, voice, lane)) {
-            *left += lane->left * lane->playback.peak;
-            *right += lane->right * lane->playback.peak;
-        }
+    for (size_t i = 0; i < SPANS; ++i) {
+        *left = fmax(*left, voice->heard[i][0]);
+        *right = fmax(*right, voice->heard[i][1]);
     }
 }
 
-/* How loud a note is by itself as it leaves its instrument, on the louder side.
- * This comes from what it has just played, so it includes resampling and the
- * filter, and lags a sudden drop by up to 30 ms. A note too young to have shown
- * its level counts for all that its sources could reach.
- * Other notes sharing the drive, the group and the music bus are left out:
- * they change what a note adds from moment to moment. */
+/* Each fading note is judged by itself, by the highest level it has played in
+ * about the last 25 ms, after its filter and drive and at its current envelope,
+ * on the louder side. A sudden drop therefore takes up to 30 ms to be noticed.
+ * In its first 25 ms a note has not shown its level yet, and is judged by the
+ * highest it will play in that time, found in advance. This is an estimate: it
+ * misjudges a note whose loudest part there is hidden by its envelope. Other
+ * notes sharing its drive, group and music bus are left out: they change what a
+ * note adds from moment to moment. */
 static double loudness(const AkousCore *core, const Voice *voice)
 {
     const Instrument *patch = &core->instruments[voice->instrument];
-    double left = 0.0, right = 0.0;
-    if (core->frame - voice->start < (SPANS - 1) * core->span)
-        source_level(core, voice, &left, &right);
-    else {
-        for (size_t i = 0; i < SPANS; ++i) {
-            left = fmax(left, voice->heard[i][0]);
-            right = fmax(right, voice->heard[i][1]);
-        }
-    }
+    double left = voice->opening[0], right = voice->opening[1];
+    if (core->frame - voice->start >= OPENING_SPANS * core->span)
+        latest_peak(voice, &left, &right);
     double level = amplitude(core, voice);
     return fmax(akous_drive(left * level, patch->drive) * patch->left,
                 akous_drive(right * level, patch->drive) * patch->right);
@@ -853,6 +835,59 @@ static void voice_sample(AkousCore *core, Voice *voice, double *out_left, double
     *out_right = right * level;
 }
 
+/* Play the opening of every note that fades within it, to find the level the
+ * note will be judged by. Every note takes its turn, so that each of these has
+ * the takes it will have when played. */
+static void prepare_openings(AkousCore *core)
+{
+    Voice *voice = &core->music.voices[0];
+    uint64_t length = OPENING_SPANS * core->span;
+    for (size_t i = 0; i < core->event_count; ++i) {
+        const Event *off = &core->events[i];
+        if (off->note_on || !off->note_id)
+            continue;
+        Event *on = &core->events[off->note_id - 1];
+        on->fades = off->frame - on->frame < length;
+        on->held = off->frame - on->frame;
+    }
+    for (size_t i = 0; i < core->event_count; ++i) {
+        Event *event = &core->events[i];
+        if (!event->note_on || !has_source(&core->instruments[event->instrument], event->key))
+            continue;
+        core->frame = 0;
+        start_voice(core, voice, event->note_id, event->instrument, event->key, event->velocity);
+        if (!event->fades)
+            continue;
+        for (; core->frame < length; ++core->frame) {
+            double left, right;
+            if (core->frame == event->held)
+                release_voice(core, voice);
+            free_finished(core, &core->music);
+            if (!voice->note_id)
+                break;
+            voice_sample(core, voice, &left, &right);
+        }
+        latest_peak(voice, &event->opening[0], &event->opening[1]);
+    }
+    core->frame = 0;
+    voice->note_id = 0;
+    for (size_t i = 0; i < core->music_instrument_count; ++i) {
+        Instrument *patch = &core->instruments[i];
+        for (size_t s = 0; s < patch->sample_count; ++s)
+            memset(patch->samples[s].turns, 0, sizeof(patch->samples[s].turns));
+    }
+}
+
+int akous_prepare(AkousCore *core)
+{
+    if (!prepare_pool(core, &core->music, 0, core->music_instrument_count)
+        || !prepare_pool(core, &core->effects, core->music_instrument_count,
+                         core->instrument_count))
+        return 0;
+    prepare_openings(core);
+    return 1;
+}
+
 /* Drive, level and pan, for the sum of a music instrument's notes or for a
  * single effect. */
 static void finish_instrument(const Instrument *patch, double *left, double *right)
@@ -953,9 +988,12 @@ void akous_render(AkousCore *core, size_t frames, float *output)
             const Event *event = &core->events[core->next_event++];
             if (!event->note_on)
                 end_note(core, event->note_id);
-            else if (has_source(&core->instruments[event->instrument], event->key))
-                start_voice(core, choose_voice(core), event->note_id,
+            else if (has_source(&core->instruments[event->instrument], event->key)) {
+                Voice *voice = choose_voice(core);
+                start_voice(core, voice, event->note_id,
                             event->instrument, event->key, event->velocity);
+                memcpy(voice->opening, event->opening, sizeof(voice->opening));
+            }
         }
         /* Release before freeing, so a voice whose time is up can be reused
          * by a trigger at this same frame. */

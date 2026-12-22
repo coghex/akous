@@ -96,16 +96,6 @@ static uint64_t end_of(const Take *take, int semitones)
     return (uint64_t)ceil(duration / transposition(semitones));
 }
 
-static void add_level(Take *take, float *audio, size_t length)
-{
-    float peak = 0.0f;
-    for (size_t i = 0; i < length; ++i)
-        peak = fmaxf(peak, fabsf(audio[i]));
-    take->levels[take->level_count] = audio;
-    take->lengths[take->level_count] = length;
-    take->peaks[take->level_count++] = peak;
-}
-
 int akous_take_prepare(Take *take, const double *kernel, unsigned rate,
                        unsigned recorded_rate, const float *audio, size_t length,
                        int highest)
@@ -116,7 +106,9 @@ int akous_take_prepare(Take *take, const double *kernel, unsigned rate,
     if (!copy)
         return 0;
     memcpy(copy, audio, length * sizeof(float));
-    add_level(take, copy, length);
+    take->levels[0] = copy;
+    take->lengths[0] = length;
+    take->level_count = 1;
     for (double speed = take->speed * transposition(highest); speed >= 2.0 && length > 1
          && take->level_count < TAKE_LEVELS; speed /= 2.0) {
         const float *previous = take->levels[take->level_count - 1];
@@ -126,7 +118,8 @@ int akous_take_prepare(Take *take, const double *kernel, unsigned rate,
             return 0;
         for (size_t i = 0; i < half; ++i)
             level[i] = (float)interpolate(kernel, previous, length, 2.0 * i, 2.0);
-        add_level(take, level, half);
+        take->levels[take->level_count] = level;
+        take->lengths[take->level_count++] = half;
         length = half;
     }
     return 1;
@@ -147,8 +140,8 @@ Playback akous_play(const Take *take, int semitones)
         increment /= 2.0;
         ++level;
     }
-    return (Playback){take->levels[level], take->lengths[level], take->peaks[level],
-                      increment, end_of(take, semitones)};
+    return (Playback){take->levels[level], take->lengths[level], increment,
+                      end_of(take, semitones)};
 }
 
 double akous_playback_read(const Playback *playback, const double *kernel, uint64_t age)
