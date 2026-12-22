@@ -41,6 +41,18 @@ Haskell converts a MIDI file into a list of events, each with a frame number,
 channel, and note or controller change. The core knows nothing about MIDI
 files, which keeps V-5 open: something else could supply those events later.
 
+What is read from a Standard MIDI File:
+
+| | |
+| --- | --- |
+| Read | Formats 0 and 1, timed in ticks per quarter note. Notes and controller changes on channels 1 to 16. Tempo changes, which apply to every track whichever one holds them. The end of each track, the last of which is the length of the score. |
+| Skipped | Program changes, pitch bend and aftertouch. System exclusive events. Every other meta event, such as names, lyrics, markers, and time and key signatures. Chunks of an unknown type. |
+| Refused | Format 2, SMPTE timing and malformed files. The error gives the byte and the track. |
+
+Each time is worked out exactly from the start of the score, and then rounded to
+the nearest frame. Events at the same tick follow the order of the tracks. No
+instrument responds to a controller until `[controls]` is built (section 3).
+
 To seek, Haskell works out which notes are held and where every controller
 stands at the new position, and starts the core from there.
 
