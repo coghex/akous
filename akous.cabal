@@ -25,3 +25,10 @@ library
     hs-source-dirs: src
     exposed-modules: Akous
     build-depends: base >=4.22 && <4.23
+
+test-suite akous-test
+    import: language
+    type: exitcode-stdio-1.0
+    hs-source-dirs: test
+    main-is: Main.hs
+    build-depends: base >=4.22 && <4.23, akous, hspec
