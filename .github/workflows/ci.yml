@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  platform:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.14.1'
+          cabal-version: '3.18.1.0'
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cabal/store
+          key: ${{ runner.os }}-ghc-9.14.1-cabal-3.18.1.0-${{ hashFiles('cabal.project', '*.cabal') }}
+          restore-keys: ${{ runner.os }}-ghc-9.14.1-cabal-3.18.1.0-
+      - run: cabal update
+      - run: cabal build all
+      - run: cabal test all
+
+  build-test:
+    needs: platform
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every platform to pass
+        env:
+          PLATFORM_RESULT: ${{ needs.platform.result }}
+        run: test "$PLATFORM_RESULT" = success
