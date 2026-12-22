@@ -142,6 +142,16 @@ recovery rate compressor end = do
     pure [ (frame, negate (decibels (realToFrac (abs x) / 0.05)))
          | (frame, x) <- zip [0 ..] output, odd frame, frame >= fromIntegral end ]
 
+-- White noise, and nothing else.
+hiss :: Instrument
+hiss = sine {oscillators = [], noises = [Noise White 0.3]}
+
+-- Neither sequence is the other, even moved by a frame or two.
+unrelated :: [Float] -> [Float] -> Expectation
+unrelated a b = forM_ [(a, b), (b, a)] $ \(earlier, later) ->
+    forM_ [0 .. 2] $ \shift ->
+        (take (length later - shift) later == drop shift earlier) `shouldBe` False
+
 partitions :: Int -> [[Int]]
 partitions total =
     [blocksOf 1 total, blocksOf 64 total, blocksOf 1021 total, varying total (cycle [7, 101, 1, 256])]
@@ -393,6 +403,9 @@ main = hspec $ do
                     {musicChannels = [Channel patch (Just 1)], musicGroups = [Group Nothing Nothing Nothing]}
             bare <- perform settings (plain [patch] events) noEffects [2000]
             perform settings grouped noEffects [2000] >>= (`sameResult` bare)
+            perform settings grouped { musicGroups = [Group (Just 0) Nothing Nothing]
+                                     , musicBus = plainBus {musicSaturation = Just 0} } noEffects [2000]
+                >>= (`sameResult` bare)
 
         it "drives before compressing" $ do
             let level = 0.1
@@ -407,7 +420,7 @@ main = hspec $ do
     describe "compression" $ do
         it "settles a steady tone at the level its ratio predicts" $
             forM_ [ (key, threshold, amount, attack, release)
-                  | key <- [21, 69, 100], (threshold, amount) <- [(-20, 4), (-40, 2), (-6, 20)]
+                  | key <- [21, 69, 100], (threshold, amount) <- [(-20, 4), (-40, 2), (-6, 20), (-30, 1)]
                   , (attack, release) <- [(0, 0), (5, 250), (50, 1)] ] $
                 \(key, threshold, amount, attack, release) -> do
                     let compressor = Compressor threshold amount attack release
@@ -476,6 +489,13 @@ main = hspec $ do
                         held = fromIntegral (minimum (maxBound : expired) - (fromIntegral end - 1))
                     held `shouldSatisfy` (\x -> x >= window && x <= window * 16 / 15 + 16)
 
+        it "keeps a steady gain through a tone as low as 20 Hz" $ do
+            let low = sine {oscillators = [Oscillator Sine (8 * 440 / 20) 0 1 0]}
+                bus = plainBus {musicCompressor = Just (Compressor (-20) 4 0 0)}
+            dry <- heard <$> perform settings (plain [low] [on 0 69 127]) noEffects [9600]
+            output <- heard <$> perform settings (plain [low] [on 0 69 127]) {musicBus = bus} noEffects [9600]
+            near (drop 4800 output) (map (* realToFrac (10 ** (-15 / 20) :: Double)) (drop 4800 dry))
+
         it "leaves a tone below the threshold alone and recovers after a loud one" $ do
             let compressor = Compressor (-12) 8 1 20
                 compressed = plainBus {musicCompressor = Just compressor}
@@ -489,9 +509,8 @@ main = hspec $ do
 
     describe "reverb" $ do
         it "rings on in stereo and falls by 60 dB in the decay time" $
-            forM_ [(48000, 0.1), (48000, 0.5), (48000, 1.5), (24000, 0.4)] $ \(rate, seconds) -> do
-                let hiss = sine {oscillators = [], noises = [Noise White 0.3]}
-                    total = 4800 + round (seconds * 1.6 * fromIntegral rate)
+            forM_ [(48000, 0.1), (48000, 0.5), (48000, 1.5), (24000, 0.4), (1000, 60)] $ \(rate, seconds) -> do
+                let total = 4800 + round (seconds * 1.6 * fromIntegral rate)
                     run group = perform settings {sampleRate = rate} (grouping group hiss [on 0 69 127, off 4800 69]) noEffects [total]
                     checkTail output = do
                         let ringing = drop 9600 (heard output)
@@ -508,6 +527,28 @@ main = hspec $ do
                     (grouping (Group Nothing Nothing (Just (Reverb 1 0.1))) sine []) noEffects [200]
                 heard result `shouldSatisfy` all (== 0)
 
+        it "weighs dry against reverb by its amount, and is only reverb at one" $ do
+            let events = [on 0 69 127, off 2400 69]
+                run amount = heard <$> perform settings
+                    (grouping (Group Nothing Nothing (Just (Reverb amount 1))) hiss events) noEffects [9600]
+            dry <- heard <$> perform settings (plain [hiss] events) noEffects [9600]
+            wet <- run 1
+            peak wet `shouldSatisfy` (\x -> x > 0.1 && x < 1)
+            -- Nothing is heard until the first reflection arrives.
+            take 400 dry `shouldSatisfy` any (/= 0)
+            take 400 wet `shouldSatisfy` all (== 0)
+            forM_ [0.25, 0.6] $ \amount -> do
+                mixed <- run amount
+                near mixed (zipWith (\d w -> d + realToFrac amount * (w - d)) dry wet)
+
+        it "is about as loud as a broad sound fed to it" $
+            forM_ [0.1, 0.8, 1.5] $ \seconds -> do
+                let power = sum . map (\x -> realToFrac x * realToFrac x) . drop 144000 :: [Float] -> Double
+                dry <- heard <$> perform settings (plain [hiss] [on 0 69 127]) noEffects [96000]
+                wet <- heard <$> perform settings
+                    (grouping (Group Nothing Nothing (Just (Reverb 1 seconds))) hiss [on 0 69 127]) noEffects [96000]
+                abs (10 * logBase 10 (power wet / power dry)) `shouldSatisfy` (< 1.5)
+
         it "is dry at amount zero" $ do
             dry <- perform settings (plain [sine] [on 0 69 100]) noEffects [4000]
             perform settings (grouping (Group Nothing Nothing (Just (Reverb 0 2))) sine [on 0 69 100])
@@ -522,7 +563,7 @@ main = hspec $ do
             forM_ [0.4, 1] $ \amount -> do
                 saturated <- level plainBus {musicSaturation = Just amount} 45
                 abs (saturated - (0.5 + amount * (tanh (0.5 + 4.5 * amount) - 0.5))) `shouldSatisfy` (< 0.001)
-            forM_ [(1760, [45, 93, 117], [0, -3.01, -25.31]), (440, [21, 69], [0, -3.01])] $
+            forM_ [(1760, [45, 93, 117], [0, -3.01, -25.31]), (440, [21, 69, 81, 93], [0, -3.01, -12.32, -24.18])] $
                 \(hz, keys, expected) -> do
                     levels <- mapM (level (softened hz)) keys
                     let relative = map (subtract (decibels 0.5) . decibels) levels
@@ -543,6 +584,19 @@ main = hspec $ do
             output <- left . heard <$> perform settings (plain [sine] [on 0 69 127]) {musicBus = bus} noEffects [9600]
             abs (peak (drop 4800 output) - predicted) `shouldSatisfy` (< 0.001)
 
+        it "takes in grouped and ungrouped instruments alike" $ do
+            let quiet = sine {instrumentLevel = 0.6}
+                run membership = heard <$> perform settings
+                    (plain [quiet, quiet] [on 0 57 127, Event 0 2 (NoteOn 76 127)])
+                        { musicChannels = map (Channel quiet) membership
+                        , musicGroups = [Group Nothing Nothing Nothing], musicBus = defaultMusicBus }
+                    noEffects [4800]
+            neither <- run [Nothing, Nothing]
+            forM_ [[Just 1, Nothing], [Just 1, Just 1]] $ \membership -> run membership >>= (`near` neither)
+
+        it "has the documented defaults" $
+            defaultMusicBus `shouldBe` MusicBus (Just (Compressor (-18) 4 10 250)) (Just 0.3) (Just 6000) 1 0.5
+
         it "scales music below the ceiling by its level and leaves effects unchanged" $ do
             let music level = wall {musicBus = defaultMusicBus {musicLevel = level, musicCeiling = 1}}
                 run level effects = heard <$> perform settings (music level) effects [9600]
@@ -553,6 +607,10 @@ main = hspec $ do
             halfBoth <- run 0.5 strikes
             quarterBoth <- run 0.25 strikes
             near (zipWith (-) halfBoth half) (zipWith (-) quarterBoth quarter)
+            let soft bus = heard <$> perform settings
+                    (plain [sine {instrumentLevel = 0.2}] [on 0 69 127]) {musicBus = bus} noEffects [2000]
+            unchanged <- soft plainBus
+            soft plainBus {musicLevel = 4} >>= (`same` map (* 4) unchanged)
 
         it "never exceeds the ceiling" $
             forM_ [ bus {musicLevel = 4, musicCeiling = ceiling'}
@@ -586,6 +644,32 @@ main = hspec $ do
             effects <- perform config silence burst [4800]
             near (zipWith (-) (heard both) (heard effects)) (heard music)
             map skipped [both, music, effects] `shouldBe` [8, 0, 8]
+
+        it "keep their voices when the music overflows its own" $ do
+            let config = settings {voiceCount = 1}
+                busy = plain [sine {instrumentLevel = 0.2}] [on (50 * n) (60 + fromIntegral n) 127 | n <- [0 .. 40]]
+            both <- perform config busy strikes [6000]
+            music <- perform config busy noEffects [6000]
+            effects <- perform config silence strikes [6000]
+            near (zipWith (-) (heard both) (heard music)) (heard effects)
+
+        it "each have their own noise, whatever the music does and whichever are skipped" $
+            forM_ [0, 1] $ \seed -> do
+                let run voices music triggers = left . heard <$> perform
+                        settings {noiseSeed = seed, effectVoiceCount = voices} music (Effects [hiss] triggers 1) [2300]
+                    burst frame = Trigger frame 1 69 127 1 0 (256 / 48)
+                    from frame = take 256 . drop frame
+                    long = (burst 0) {triggerHoldMs = 20}
+                consecutive <- run 1 silence [burst 0, burst 256, burst 512]
+                unrelated (from 0 consecutive) (from 256 consecutive)
+                unrelated (from 0 consecutive) (from 512 consecutive)
+                unrelated (from 256 consecutive) (from 512 consecutive)
+                note <- run 1 (plain [hiss] [on 0 69 127]) []
+                unrelated (from 0 consecutive) (from 0 note)
+                played <- run 2 silence [long, burst 100, burst 2000]
+                skipping <- run 1 silence [long, burst 100, burst 2000]
+                from 100 played `shouldNotBe` from 100 skipping
+                from 2000 skipping `same` from 2000 played
 
         it "gives the last voice to the first trigger in the list at every block size" $ do
             let config = settings {effectVoiceCount = 2}
@@ -742,6 +826,64 @@ main = hspec $ do
             render settings {effectVoiceCount = 0} silence noEffects [1] >>= refused "effectVoiceCount"
             render settings {sampleRate = 11025} silence {musicBus = defaultMusicBus} noEffects [1]
                 >>= refused "musicTopHz"
+
+        it "accepts exactly the documented ranges" $ do
+            let compressor = Compressor (-20) 4 5 250
+                filt = LadderFilter 240 0.2 (Envelope 0 0 1 0) 0 0
+                patch change v = (settings, plain [change v] [], noEffects)
+                group change v = (settings, grouping (change v) sine [], noEffects)
+                bus change v = (settings, silence {musicBus = change v}, noEffects)
+                struck change v = (settings, silence, Effects [sine] [change v] 1)
+                trigger = Trigger 0 1 69 127 1 0 10
+                accepts (config, music, effects) = do
+                    result <- render config music effects [1]
+                    either (expectationFailure . show) (const (pure ())) result
+                refuses field (config, music, effects) = render config music effects [1] >>= refused field
+                tiny = 1e-9
+                ranges =
+                    [ ("sustain", 0, 1, patch (\v -> sine {amplitudeEnvelope = Envelope 0 0 v 0}))
+                    , ("oscillatorLevel", 0, 1, patch (\v -> sine {oscillators = [Oscillator Sine 8 0 v 0]}))
+                    , ("oscillatorPan", -1, 1, patch (\v -> sine {oscillators = [Oscillator Sine 8 0 1 v]}))
+                    , ("noiseLevel", 0, 1, patch (\v -> sine {noises = [Noise Pink v]}))
+                    , ("resonance", 0, 1, patch (\v -> sine {ladderFilter = Just filt {resonance = v}}))
+                    , ("cutoffHz", 20, 20000, patch (\v -> sine {ladderFilter = Just filt {cutoffHz = v}}))
+                    , ("instrumentDrive", 0, 1, patch (\v -> sine {instrumentDrive = v}))
+                    , ("instrumentLevel", 0, 1, patch (\v -> sine {instrumentLevel = v}))
+                    , ("instrumentPan", -1, 1, patch (\v -> sine {instrumentPan = v}))
+                    , ("groupDrive", 0, 1, group (\v -> Group (Just v) Nothing Nothing))
+                    , ("thresholdDb", -100, 0, group (\v -> Group Nothing (Just compressor {thresholdDb = v}) Nothing))
+                    , ("reverbAmount", 0, 1, group (\v -> Group Nothing Nothing (Just (Reverb v 1))))
+                    , ("reverbDecaySeconds", 0.1, 60, group (\v -> Group Nothing Nothing (Just (Reverb 0.5 v))))
+                    , ("musicSaturation", 0, 1, bus (\v -> plainBus {musicSaturation = Just v}))
+                    , ("musicTopHz", 20, 20000, bus (\v -> plainBus {musicTopHz = Just v}))
+                    , ("musicLevel", 0, 4, bus (\v -> plainBus {musicLevel = v}))
+                    , ("musicCeiling", 0, 1, bus (\v -> plainBus {musicCeiling = v}))
+                    , ("effectsLevel", 0, 4, \v -> (settings, silence, Effects [] [] v))
+                    , ("triggerLevel", 0, 1, struck (\v -> trigger {triggerLevel = v}))
+                    , ("triggerPan", -1, 1, struck (\v -> trigger {triggerPan = v})) ]
+                keys =
+                    [ ("key", \v -> (settings, plain [sine] [on 0 v 127], noEffects))
+                    , ("key", \v -> (settings, plain [sine] [off 0 v], noEffects))
+                    , ("velocity", \v -> (settings, plain [sine] [on 0 69 v], noEffects))
+                    , ("triggerKey", struck (\v -> trigger {triggerKey = v}))
+                    , ("triggerVelocity", struck (\v -> trigger {triggerVelocity = v})) ]
+            forM_ ranges $ \(field, low, high, input) -> do
+                mapM_ (accepts . input) [low, high]
+                mapM_ (refuses field . input) [low - tiny, high + tiny]
+            forM_ keys $ \(field, input) -> do
+                mapM_ (accepts . input) [0, 127]
+                mapM_ (refuses field . input) [-1, 128]
+            let ratioOf v = group (\x -> Group Nothing (Just compressor {ratio = x}) Nothing) v
+                slowTop hz = (settings {sampleRate = 8000}, silence {musicBus = plainBus {musicTopHz = Just hz}}, noEffects)
+            accepts (ratioOf 1)
+            refuses "ratio" (ratioOf (1 - tiny))
+            accepts (slowTop 3999)
+            refuses "musicTopHz" (slowTop 4000)
+
+        it "reports a core too large to allocate, after refusing invalid fields" $
+            forM_ [settings {voiceCount = maxBound}, settings {effectVoiceCount = maxBound}] $ \huge -> do
+                render huge silence noEffects [1] >>= refused "allocation"
+                render huge silence {musicBus = plainBus {musicLevel = -1}} noEffects [1] >>= refused "musicLevel"
 
         it "refuses non-finite settings, negative time, bad cutoff and unordered events" $ do
             let filt = LadderFilter 240 0.2 (Envelope 0 0 1 0) 0 0
