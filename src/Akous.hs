@@ -388,9 +388,16 @@ prepareSample core instrument index sample = do
             cTake core instrument index i (fromIntegral rate) (castPtr values)
                 (fromIntegral (Vector.length audio))
 
--- | Convert milliseconds to frames. Multiplying first keeps whole numbers whole.
+-- | Convert milliseconds to frames. Few whole numbers of frames are an exact
+-- 'Double' in milliseconds, so a result as near to a whole number as the
+-- rounding of the time can bring it is taken as that number.
 framesIn :: Int -> Double -> Double
-framesIn rate ms = ms * fromIntegral rate / 1000
+framesIn rate ms
+    | abs (frames - fromInteger whole) * 2 ^ (51 :: Int) <= frames = fromInteger whole
+    | otherwise = fromRational frames
+  where
+    frames = toRational ms * fromIntegral rate / 1000
+    whole = round frames :: Integer
 
 prepareMix :: Ptr Core -> RenderSettings -> Music -> Effects -> IO ()
 prepareMix core settings music effects = do

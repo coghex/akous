@@ -128,6 +128,17 @@ heldUp work = do
         finish <- getMonotonicTime
         (/ (finish - start)) <$> readIORef longest
 
+-- Rates, times in milliseconds and the whole number of frames they stand for.
+-- Hardly any is exact in milliseconds, and each is worked out in several ways.
+wholeFrameTimes :: [(Int, Double, Word64)]
+wholeFrameTimes =
+    [(280, 25, 7), (140, 50, 7), (44100, 10, 441), (48000, 2.5, 120), (44100, 517000 / 44100, 517)] ++
+    [ (rate, time, frames)
+    | rate <- [1, 7, 280, 8000, 11025, 22050, 44100, 48000, 96000, 192000, 4294967295]
+    , frames <- [1, 3, 47, 517, 577, 1001, 1691]
+    , let (k, r) = (fromIntegral frames, fromIntegral rate) :: (Double, Double)
+    , time <- nub [k * 1000 / r, k / r * 1000, fromRational (toRational k * 1000 / toRational r)] ]
+
 measurePitch :: [Float] -> Double
 measurePitch wave =
     let crossings = [ fromIntegral i - realToFrac a / (realToFrac b - realToFrac a)
@@ -346,6 +357,16 @@ main = hspec $ do
                 driven = expectedInput + 0.5 * (tanh (5.5 * expectedInput) - expectedInput)
             wave <- samples settings [patch] [on 0 69 127, on 0 69 127] [2]
             near wave [0, 0, realToFrac (0.15 * driven), 0]
+
+        it "ends an attack or a decay on the exact frame when it is a whole number of frames" $
+            forM_ wholeFrameTimes $ \(rate, time, frames) -> do
+                let steady = Instrument [] [] [Sample 69 False 1 [0] [Recording rate (Vector.replicate 2000 0.5)]] Nothing
+                    end = fromIntegral frames
+                    sounding envelope = map (/= 0) . left <$>
+                        samples settings {sampleRate = rate} [steady envelope 0 1 0] [on 0 69 127] [end + 5]
+                -- With no sustain the note is silent as soon as the stage ends.
+                sounding (Envelope time 0 0 0) >>= (`shouldBe` [i > 0 && i < end | i <- [0 .. end + 4]])
+                sounding (Envelope 0 time 0 0) >>= (`shouldBe` [i < end | i <- [0 .. end + 4]])
 
         it "opens the ladder cutoff with its envelope and velocity" $ do
             let filt = LadderFilter 150 0.2 (Envelope 0 20 0 10) 4 2
@@ -1437,12 +1458,12 @@ main = hspec $ do
                 run [strike 10, strike (10 + frames)] >>= (`shouldBe` 0)
 
         it "free their voice on the exact frame when their release is a whole number of frames" $
-            -- 25 ms at 280 Hz is 7 frames, but 25 * (280 / 1000) is a little more.
-            forM_ [(280, 25, 7), (140, 50, 7), (44100, 10, 441), (48000, 2.5, 120)] $ \(rate, release, frames) -> do
+            -- The last is a millionth of a frame more than 1000, so it does not end until 1001.
+            forM_ (wholeFrameTimes ++ [(48000, 1000.000001 / 48, 1001)]) $ \(rate, release, frames) -> do
                 let patch = sine {amplitudeEnvelope = Envelope 0 0 1 release}
                     strike frame = Trigger frame 1 69 127 1 0 0
                     run second = skipped <$> perform settings {sampleRate = rate, effectVoiceCount = 1} silence
-                        (Effects [patch] [strike 5, strike second] 1) [500]
+                        (Effects [patch] [strike 5, strike second] 1) [fromIntegral frames + 10]
                 run (4 + frames) >>= (`shouldBe` 1)
                 run (5 + frames) >>= (`shouldBe` 0)
 
@@ -1627,6 +1648,24 @@ main = hspec $ do
             refuses "ratio" (ratioOf (1 - tiny))
             accepts (slowTop 3999)
             refuses "musicTopHz" (slowTop 4000)
+
+        it "accepts any time that is finite in frames, and no other" $ do
+            let largest = 1.7976931348623157e308
+                timed rate time = map (\(field, music, effects) -> (field, settings {sampleRate = rate}, music, effects))
+                    [ ("attackMs", plain [sine {amplitudeEnvelope = Envelope time 0 1 0}] score, noEffects)
+                    , ("decayMs", plain [sine {amplitudeEnvelope = Envelope 0 time 1 0}] score, noEffects)
+                    , ("releaseMs", plain [sine {amplitudeEnvelope = Envelope 0 0 1 time}] score, noEffects)
+                    , ("compressorAttackMs", silence {musicBus = plainBus {musicCompressor = Just (Compressor (-20) 4 time 0)}}, noEffects)
+                    , ("compressorReleaseMs", silence {musicBus = plainBus {musicCompressor = Just (Compressor (-20) 4 0 time)}}, noEffects)
+                    , ("triggerHoldMs", silence, Effects [sine] [Trigger 0 1 69 127 1 0 time] 1) ]
+                score = [on 0 69 127, off 5 69]
+            forM_ [(1, largest), (1000, largest), (48000, 3e306), (4294967295, 4e301), (48000, 5e-324)] $ \(rate, time) ->
+                forM_ (timed rate time) $ \(_, config, music, effects) -> do
+                    output <- heard <$> perform config music effects [20]
+                    output `shouldSatisfy` all (\x -> abs x <= 1)
+            forM_ [(1001, largest), (48000, 4e306), (4294967295, 5e301)] $ \(rate, time) ->
+                forM_ (timed rate time) $ \(field, config, music, effects) ->
+                    render config music effects [1] >>= refused field
 
         it "lets other threads run while it prepares a long score" $ do
             let score = concat [[on (5000 * n) 60 100, off (5000 * n + 1000) 60] | n <- [0 .. 19999]]
