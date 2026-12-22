@@ -377,14 +377,17 @@ void akous_levels(AkousCore *core, double saturation, double music_level,
     core->effects_level = effects_level;
 }
 
-static int prepare_pool(Pool *pool, const Instrument *instruments, size_t count)
+/* Give each voice room for any instrument from first up to, not including, end.
+ * With no instruments at all the array may be null, so only index it here. */
+static int prepare_pool(AkousCore *core, Pool *pool, size_t first, size_t end)
 {
     size_t oscillators = 0, noises = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (instruments[i].oscillator_count > oscillators)
-            oscillators = instruments[i].oscillator_count;
-        if (instruments[i].noise_count > noises)
-            noises = instruments[i].noise_count;
+    for (size_t i = first; i < end; ++i) {
+        const Instrument *patch = &core->instruments[i];
+        if (patch->oscillator_count > oscillators)
+            oscillators = patch->oscillator_count;
+        if (patch->noise_count > noises)
+            noises = patch->noise_count;
     }
     for (size_t i = 0; i < pool->count; ++i) {
         Voice *voice = &pool->voices[i];
@@ -398,10 +401,9 @@ static int prepare_pool(Pool *pool, const Instrument *instruments, size_t count)
 
 int akous_prepare(AkousCore *core)
 {
-    size_t music = core->music_instrument_count;
-    return prepare_pool(&core->music, core->instruments, music)
-        && prepare_pool(&core->effects, core->instruments + music,
-                        core->instrument_count - music);
+    return prepare_pool(core, &core->music, 0, core->music_instrument_count)
+        && prepare_pool(core, &core->effects, core->music_instrument_count,
+                        core->instrument_count);
 }
 
 static double held_level(Envelope envelope, double age)

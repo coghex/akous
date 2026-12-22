@@ -355,6 +355,22 @@ main = hspec $ do
                         output <- left . heard <$> perform settings music noEffects [28800]
                         decibels (peak (drop 24000 output)) `shouldSatisfy` (\x -> abs (x - predicted) < 0.5)
 
+        it "turns both channels down together, at the speed of its attack" $
+            forM_ [1, 20] $ \attack -> do
+                -- The left channel alone would stay below the threshold.
+                let music = plain [sine {instrumentPan = 0.75}] [on 0 100 127]
+                    compressor = Compressor (-6) 4 attack 250
+                    average = sum . map (realToFrac . abs) :: [Float] -> Double
+                    nearby frame = take 96 . drop (frame - 48)
+                dry <- heard <$> perform settings music noEffects [9600]
+                output <- heard <$> perform settings
+                    music {musicBus = plainBus {musicCompressor = Just compressor}} noEffects [9600]
+                forM_ [left, left . drop 1] $ \side ->
+                    forM_ [240, 480, 960, 9000] $ \frame -> do
+                        let gain = average (nearby frame (side output)) / average (nearby frame (side dry))
+                            predicted = -4.5 * (1 - exp (-(fromIntegral frame / 48) / attack))
+                        abs (decibels gain - predicted) `shouldSatisfy` (< 0.1)
+
         it "leaves a tone below the threshold alone and recovers after a loud one" $ do
             let compressor = Compressor (-12) 8 1 20
                 compressed = plainBus {musicCompressor = Just compressor}
@@ -502,6 +518,19 @@ main = hspec $ do
             clamped over `shouldBe` True
             peak (heard over) `shouldBe` 1
             heard over `shouldBe` map (max (-1) . min 1 . (* 2)) (heard full)
+
+        it "clamps music and effects that exceed full scale only together" $ do
+            let quieter = sine {instrumentLevel = 0.7}
+                music = plain [quieter] [on 0 69 127]
+                effects = Effects [quieter] [Trigger 0 1 69 127 1 0 100] 1
+                run m e = perform settings m e [2000]
+            alone <- run music noEffects
+            struck <- run silence effects
+            both <- run music effects
+            map clamped [alone, struck, both] `shouldBe` [False, False, True]
+            let total = zipWith (+) (heard alone) (heard struck)
+            (maximum total, minimum total) `shouldSatisfy` (\(hi, lo) -> hi > 1.3 && lo < -1.3)
+            near (heard both) (map (max (-1) . min 1) total)
 
         it "is bit-identical at all block sizes with groups, both buses and effects" $ do
             let total = 6007
