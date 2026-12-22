@@ -8,14 +8,16 @@ module Akous.Score
     ) where
 
 import Akous.LoadError
-import Control.Exception (evaluate)
+import Control.Exception (evaluate, try)
 import Control.Monad (when)
+import Data.Bifunctor (first)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
 import qualified Data.ByteString.Unsafe as Bytes (unsafeIndex)
 import Data.List (sortOn)
 import Data.Word (Word64, Word8)
+import System.IO (IOMode (ReadMode), hFileSize, withBinaryFile)
 
 -- | Frame zero is the first sample; channels are numbered from one in the
 -- order of the supplied instruments. Events at one frame follow list order.
@@ -58,10 +60,13 @@ eventsAt rate (Score second end actions)
 -- SMPTE timing.
 loadScore :: FilePath -> IO (Either LoadError Score)
 loadScore path = do
-    contents <- readWholeFile path
+    contents <- first (unreadable path) <$> try (withBinaryFile path ReadMode whole)
     evaluate (contents >>= either (Left . inFile) Right . score)
   where
-    inFile (Fault track offset problem) = LoadError path track (Just offset) problem
+    -- Asking for the size refuses a device, which may never end.
+    whole file = hFileSize file >>= Bytes.hGet file . fromInteger
+    inFile (Fault track offset problem) =
+        (loadError path problem) {loadErrorTrack = track, loadErrorOffset = Just offset}
 
 data Fault = Fault (Maybe Int) Int String
 
@@ -173,14 +178,14 @@ trackFrom part = go 0 Nothing []
         | otherwise = do
             (delta, at) <- quantityAt part offset
             let !tick = before + fromIntegral delta
-            first <- byteAt part at
+            lead <- byteAt part at
             case running of
-                _ | first == 0xff -> meta tick found (at + 1)
-                  | first == 0xf0 || first == 0xf7 -> do
+                _ | lead == 0xff -> meta tick found (at + 1)
+                  | lead == 0xf0 || lead == 0xf7 -> do
                     (size, start) <- quantityAt part (at + 1)
                     sized part (at + 1) size start >>= go tick Nothing found
-                  | first > 0xf0 -> faultAt part at "a system message that a file cannot hold"
-                  | first >= 0x80 -> message tick first found (at + 1)
+                  | lead > 0xf0 -> faultAt part at "a system message that a file cannot hold"
+                  | lead >= 0x80 -> message tick lead found (at + 1)
                 Just status -> message tick status found at
                 Nothing -> faultAt part at "a data byte where a status byte is needed"
     message tick status found at = do

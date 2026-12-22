@@ -1,7 +1,8 @@
 # The first player: C core and instrument files
 
-Status: proposed, 22 December 2026. Nothing here is built. The field names are
-a starting point and will change as real patches are written.
+Status: proposed, 22 December 2026, and partly built. Section 3 says which
+instrument fields can be read today. The other field names are a starting point
+and will change as real patches are written.
 
 This covers how Akous turns a score, some instruments and a burst of effects
 into sound. It serves the first milestone in the [vision](../vision.md): one
@@ -39,6 +40,18 @@ the heart of the project.
 Haskell converts a MIDI file into a list of events, each with a frame number,
 channel, and note or controller change. The core knows nothing about MIDI
 files, which keeps V-5 open: something else could supply those events later.
+
+What is read from a Standard MIDI File:
+
+| | |
+| --- | --- |
+| Read | Formats 0 and 1, timed in ticks per quarter note. Notes and controller changes on channels 1 to 16. Tempo changes, which apply to every track whichever one holds them. The end of each track, the last of which is the length of the score. |
+| Skipped | Program changes, pitch bend and aftertouch. System exclusive events. Every other meta event, such as names, lyrics, markers, and time and key signatures. Chunks of an unknown type. |
+| Refused | Format 2, SMPTE timing and malformed files. The error gives the byte and the track. |
+
+Each time is worked out exactly from the start of the score, and then rounded to
+the nearest frame. Events at the same tick follow the order of the tracks. No
+instrument responds to a controller until `[controls]` is built (section 3).
 
 To seek, Haskell works out which notes are held and where every controller
 stands at the new position, and starts the core from there.
@@ -82,6 +95,50 @@ notes.
 
 Instruments are TOML. The signal path is fixed: sources, filter, envelope,
 drive. There is no patch-cable graph. Idou had one and it took over the project.
+
+### Fields
+
+These can be read today:
+
+| Table | Field | Value | When absent |
+| --- | --- | --- | --- |
+| top level | `drive` | 0 to 1 | 0 |
+| | `level` | 0 to 1 | 1 |
+| | `pan` | -1 to 1 | 0 |
+| `[[oscillator]]` | `waveform` | `"sine"`, `"saw"` or `"square"` | required |
+| | `footage` | above zero | 8 |
+| | `detune_cents` | any number | 0 |
+| | `level` | 0 to 1 | 1 |
+| | `pan` | -1 to 1 | 0 |
+| `[[noise]]` | `color` | `"white"` or `"pink"` | required |
+| | `level` | 0 to 1 | 1 |
+| `[filter]` | `kind` | `"ladder"` | required |
+| | `cutoff_hz` | 20 to 20000 | required |
+| | `resonance` | 0 to 1 | 0 |
+| | `envelope` | an envelope | see below |
+| | `envelope_octaves` | any number | 0 |
+| | `velocity_octaves` | any number | 0 |
+| `[envelope]` | `attack_ms` | zero or more | required |
+| | `decay_ms` | zero or more | required |
+| | `sustain` | 0 to 1 | required |
+| | `release_ms` | zero or more | required |
+
+- An instrument needs at least one source, an `[[oscillator]]` or a `[[noise]]`,
+  and an `[envelope]`. The filter is optional.
+- A filter's `envelope` has the same four fields, all required. It can be left
+  out only when `envelope_octaves` is zero.
+- Every number must be finite, and a whole number can stand for a decimal.
+  `footage` and `detune_cents` must together give a finite pitch above zero at
+  every key.
+- Any other field or table is an error, so a misspelling is never ignored.
+- Errors name the file and the field, with entries in a list counted from one:
+  `bass.toml: oscillator 2: waveform: is required`. Broken TOML gives its line.
+- Limits that depend on the sample rate are checked when rendering. The cutoff,
+  for example, must be below half the rate.
+
+The examples below also show fields that are still to come: `mode`,
+`[controls]`, `[[formant]]`, `[[sample]]` and drum kits. Until each is built it
+is refused like any unknown field.
 
 ### Drone
 
@@ -200,7 +257,7 @@ takes = [
 ```
 
 Until the recordings exist, a synthesized stand-in plays the same keys with
-oscillators tuned to the chord and `[drive]` standing in for the amplifier.
+oscillators tuned to the chord and `drive` standing in for the amplifier.
 
 `lanes` is the wall. It plays several separate performances at once, each at
 its own pan position. Repeated notes rotate which take goes to which lane. With

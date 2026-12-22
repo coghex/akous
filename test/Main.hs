@@ -15,13 +15,14 @@ import Data.Word (Word64)
 import FirstListen
 import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32)
+import qualified InstrumentFiles
 import Scores
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hGetContents')
 import System.IO.Error (isDoesNotExistError)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, readProcessWithExitCode, waitForProcess)
-import Temporary
+import Temporary (inTemporaryDirectory)
 import Test.Hspec
 
 settings :: RenderSettings
@@ -297,6 +298,8 @@ rendered config music effects blocks = render config music effects blocks >>= ei
 
 main :: IO ()
 main = hspec $ do
+    describe "instrument files" InstrumentFiles.spec
+
     describe "synthesized voices" $ do
         it "plays a sine at the expected pitch, footage and detune within one cent" $
             forM_ [(8, 0, 440), (16, 0, 220), (4, 25, 880 * 2 ** (25 / 1200))] $

@@ -87,7 +87,7 @@ refusedAt number offset words' bytes = inTemporaryDirectory $ \directory -> do
         Right _ -> expectationFailure ("Accepted a file with: " ++ words')
         Left err -> do
             loadErrorFile err `shouldBe` directory </> "score.mid"
-            (loadErrorTrack err, loadErrorOffset err) `shouldBe` (number, Just offset)
+            err `shouldBe` LoadError (loadErrorFile err) Nothing Nothing number (Just offset) (loadErrorProblem err)
             loadErrorProblem err `shouldSatisfy` isInfixOf words'
 
 -- One of everything that is read or skipped, in two tracks.
@@ -292,7 +292,7 @@ scoreTests = do
             let refuses path words' = loadScore path >>= \result -> case result of
                     Right _ -> expectationFailure ("Read " ++ show path)
                     Left err -> do
-                        (loadErrorFile err, loadErrorTrack err, loadErrorOffset err) `shouldBe` (path, Nothing, Nothing)
+                        err `shouldBe` LoadError path Nothing Nothing Nothing Nothing (loadErrorProblem err)
                         loadErrorProblem err `shouldSatisfy` (\problem -> all (`isInfixOf` problem) ["cannot be read", words'])
             refuses (directory </> "missing.mid") "does not exist"
             refuses directory "directory"
@@ -309,6 +309,25 @@ scoreTests = do
             missing <- either displayException (const "accepted") <$> loadScore (directory </> "missing.mid")
             missing `shouldSatisfy` isPrefixOf (directory </> "missing.mid: cannot be read: ")
             length (lines missing) `shouldBe` 1
+
+        it "name any file in one line, as instrument files do" $ inTemporaryDirectory $ \directory -> do
+            -- Line breaks of every kind, what else moves a terminal, half a
+            -- character, and what has nothing wrong with it.
+            let names = [ ("a\nb", "a\\nb"), ("a\r\nb", "a\\r\\nb"), ("a\v\f\ESC\DEL", "a\\v\\f\\ESC\\DEL"), ("a\x85\&b", "a\\133b")
+                        , ("a\x2028\x2029", "a\\8232\\8233"), ("a\xdcff", "a\\56575"), ("é 'a\" \\n", "é 'a\" \\n") ]
+                describes path shown failure = do
+                    loadErrorFile failure `shouldBe` path
+                    displayException failure `shouldBe` shown ++ drop (length path) (displayException failure {loadErrorFile = map (const 'x') path})
+                    length (lines (displayException failure)) `shouldBe` 1
+                unread path shown result = either (describes path shown) (const (expectationFailure "Read a missing file")) result
+            forM_ names $ \(name, shown) -> do
+                loadScore (directory </> name) >>= unread (directory </> name) (directory </> shown)
+                loadInstrument (directory </> name) >>= unread (directory </> name) (directory </> shown)
+            -- And where the file is there, but wrong.
+            let path = directory </> "a\nb"
+            Bytes.writeFile path (Bytes.pack [0xff])
+            loadScore path >>= either (describes path (directory </> "a\\nb")) (const (expectationFailure "Read a broken score"))
+            loadInstrument path >>= either (describes path (directory </> "a\\nb")) (const (expectationFailure "Read a broken instrument"))
 
     describe "the time of a score" $ do
         it "is exact for hours through many tempo changes, in either format, held notes and all" $ do

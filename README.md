@@ -5,7 +5,8 @@ to perform MIDI scores live on synthesized and sampled instruments, with
 effects mixed into the same output.
 
 **Status:** early. The library renders synthesized and sampled music and effects
-to memory or a WAV file. It does not read scores or play to a sound card yet.
+to memory or a WAV file. It reads MIDI scores into timed events, but does not
+play to a sound card yet.
 
 The [vision](docs/vision.md) describes where it is going:
 
