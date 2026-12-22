@@ -1,5 +1,6 @@
--- | Prepare synthesized and sampled instruments, render timed notes and effects
--- to stereo memory, and write the result to a WAV file.
+-- | Read scores from MIDI files, prepare synthesized and sampled instruments,
+-- render timed notes and effects to stereo memory, and write the result to a WAV
+-- file.
 --
 -- Music and effects meet only at the output. Music instruments pass through
 -- their group, if they have one, and then the music bus. Effects have their own
@@ -16,7 +17,11 @@ module Akous
     , Envelope (..)
     , LadderFilter (..)
     , Event (..)
-    , Note (..)
+    , Action (..)
+    , Score
+    , loadScore
+    , scoreEvents
+    , LoadError (..)
     , Music (..)
     , Channel (..)
     , Group (..)
@@ -38,6 +43,8 @@ module Akous
     ) where
 
 import Akous.Audio (Audio (..), audioPeak, audioSamples, foldPieces, writeWav)
+import Akous.LoadError (LoadError (..))
+import Akous.Score (Action (..), Event (..), Score, eventsAt, loadScore)
 import Control.Exception (Exception, bracket, catch, throwIO)
 import Control.Monad (foldM, forM_, unless, when)
 import qualified Data.Map.Strict as Map
@@ -133,17 +140,6 @@ data Instrument = Instrument
     , instrumentDrive :: Double
     , instrumentLevel :: Double
     , instrumentPan :: Double
-    } deriving (Eq, Show)
-
--- | Keys and note-on velocities range from 0 to 127.
-data Note = NoteOn Int Int | NoteOff Int deriving (Eq, Show)
-
--- | Frame zero is the first sample; channels are numbered from one in the
--- order of the supplied instruments. Events at one frame follow list order.
-data Event = Event
-    { eventFrame :: Word64
-    , eventChannel :: Int
-    , eventNote :: Note
     } deriving (Eq, Show)
 
 -- | A score, the instruments that perform it and the way they are mixed.
@@ -246,9 +242,22 @@ data Rendering = Rendering
     , skippedEffects :: Word64
     }
 
--- | Invalid fields or failure to allocate the prepared core.
+-- | Invalid fields, a score too long to count in frames, or failure to allocate
+-- the prepared core.
 newtype RenderError = RenderError String deriving (Eq, Show)
 instance Exception RenderError
+
+-- | The events of a score at a sample rate, in order, and its length in frames,
+-- which is when its last track ends. Any rate that 'render' accepts will do.
+--
+-- Each frame is the nearest to the exact time, and the later of two that are
+-- equally near. A score that ends beyond the last frame that a 'Word64' can hold
+-- is an error.
+scoreEvents :: Int -> Score -> Either RenderError ([Event], Word64)
+scoreEvents rate score = do
+    validateRate "sampleRate" rate
+    maybe (Left (RenderError "the score is too long: it ends beyond the last frame at this sampleRate"))
+        Right (eventsAt rate score)
 
 data Core
 
@@ -307,6 +316,12 @@ render settings music effects blocks =
     instruments = map channelInstrument (musicChannels music) ++ effectInstruments effects
     recordings = [recordingAudio take' | instrument <- instruments
                                        , sample <- instrumentSamples instrument, take' <- sampleTakes sample]
+    -- Notes are numbered by their place in this list, and their noise depends on
+    -- the number, so what makes no sound stays out of it.
+    notes = filter (not . isControl . eventAction) (musicEvents music)
+    isControl action = case action of
+        ControlChange _ _ -> True
+        _ -> False
     -- Long enough to need foldPieces, so not part of validate.
     checkAudio audio = do
         valid <- foldPieces (\ok piece -> ok && Vector.all (\x -> x >= -1 && x <= 1) piece) True audio
@@ -314,7 +329,7 @@ render settings music effects blocks =
     renderAudio frames =
         bracket create cDestroy $ \core -> do
             forM_ (zip [0..] instruments) $ uncurry (prepareInstrument core settings)
-            prepareEvents core (musicEvents music)
+            prepareEvents core notes
             prepareMix core settings music effects
             requireAllocation (cPrepare core)
             buffer <- mallocForeignPtrArray (2 * frames)
@@ -330,7 +345,7 @@ render settings music effects blocks =
                         (count (musicChannels music))
                         (count (effectInstruments effects))
                         (count (musicGroups music))
-                        (count (musicEvents music))
+                        (count notes)
                         (count (effectTriggers effects))
         when (core == nullPtr) allocationError
         pure core
@@ -429,12 +444,14 @@ prepareMix core settings music effects = do
 
 -- Pair note-offs with note-on IDs before rendering, even if the target will
 -- already have been stolen. The render thread needs only scan its voice pool.
+-- There are no controller changes among these events.
 prepareEvents :: Ptr Core -> [Event] -> IO ()
 prepareEvents core events = go Map.empty (zip [0..] events)
   where
     go _ [] = pure ()
-    go held ((index, Event frame channel note) : rest) =
-        case note of
+    go held ((index, Event frame channel action) : rest) =
+        case action of
+            ControlChange _ _ -> go held rest
             NoteOn key velocity -> do
                 let noteId = fromIntegral index + 1
                 send index frame channel noteId 1 key velocity
@@ -493,11 +510,14 @@ validate settings music effects blocks = do
     validateEvent previous event = do
         check "eventFrame (out of order)" (eventFrame event >= previous)
         check "eventChannel" (eventChannel event >= 1 && eventChannel event <= channels)
-        case eventNote event of
+        case eventAction event of
             NoteOn key velocity -> do
                 check "key" (key >= 0 && key <= 127)
                 check "velocity" (velocity >= 0 && velocity <= 127)
             NoteOff key -> check "key" (key >= 0 && key <= 127)
+            ControlChange controller value -> do
+                check "controller" (controller >= 0 && controller <= 127)
+                check "value" (value >= 0 && value <= 127)
         pure (eventFrame event)
     addBlock total frames = do
         check "block length" (frames > 0 && frames <= maxFrames - total)
