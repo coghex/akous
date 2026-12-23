@@ -61,8 +61,7 @@ eventsAt rate (Score second end actions)
 -- So is a malformed file: one whose header, chunks, times, events or meta events
 -- break the structure that the standard gives them, or whose chunk types are not
 -- printable ASCII. What a skipped event or chunk holds is not checked, only that
--- it fits. Extra data in the header, a tempo or an end of track is skipped too,
--- as the standard leaves room for it.
+-- it fits. A header may be longer than six bytes, and the rest is skipped.
 loadScore :: FilePath -> IO (Either LoadError Score)
 loadScore path = do
     contents <- first (unreadable path) <$> try (withBinaryFile path ReadMode whole)
@@ -230,10 +229,11 @@ trackFrom part = go 0 Nothing []
         end <- sized part (at + 1) size start
         case kind :: Int of
             0x2f -> do
+                when (size /= 0) (faultAt part (at + 1) "an end of track that is not empty")
                 when (end /= partEnd part) (faultAt part end "the track goes on after its end of track")
                 pure (tick, reverse found)
             0x51 -> do
-                when (size < 3) (faultAt part (at + 1) "a tempo shorter than three bytes")
+                when (size /= 3) (faultAt part (at + 1) "a tempo that is not three bytes long")
                 tempo <- wordAt part 3 start
                 when (tempo == 0) (faultAt part start "a tempo of zero")
                 go tick Nothing (Entry tick (Tempo tempo) : found) end

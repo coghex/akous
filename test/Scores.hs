@@ -187,12 +187,10 @@ scoreTests = do
             inTicks (midi ticks [track (map (at 1) skipped ++ [at 1 [0x90, 1, 2], endAt 1])]) `shouldReturn`
                 ([Event 129 1 (NoteOn 1 2)], 130)
 
-        it "may give a skipped event any size at any place, and a tempo or an end of track more than it needs" $ do
+        it "may give a skipped event any size at any place" $ do
             let empty = [[0xff, kind, 0] | kind <- [0 .. 127], kind `notElem` [0x2f, 0x51]] ++ [[0xf0, 0], [0xf7, 0]]
-                slower = [0xff, 0x51, 5] ++ big 3 1000000 ++ [0x90, 60]
-            eventsOf 960 (midi ticks [track ([at 0 [0x90, 1, 2]] ++ map (at 1) empty
-                ++ [at 0 slower, at 1 [0x90, 3, 4], at 2 [0xff, 0x2f, 2, 0x90, 60]])]) `shouldReturn`
-                ([Event 0 1 (NoteOn 1 2), Event 130 1 (NoteOn 3 4)], 134)
+            inTicks (midi ticks [track ([at 0 [0x90, 1, 2]] ++ map (at 1) empty ++ [at 1 [0x90, 3, 4], endAt 2])]) `shouldReturn`
+                ([Event 0 1 (NoteOn 1 2), Event 129 1 (NoteOn 3 4)], 131)
 
         it "are refused with the place of the fault when malformed" $ do
             let whole = track [endAt 0]
@@ -228,10 +226,9 @@ scoreTests = do
             inTrack 0 "no end of track" []
             inTrack 4 "no end of track" [at 0 [0x90, 60, 1]]
             inTrack 4 "goes on after its end" [endAt 0, at 0 [0x90, 60, 1]]
-            inTrack 5 "goes on after its end" [at 0 [0xff, 0x2f, 1, 0], at 0 [0x90, 60, 1]]
+            inTrack 3 "not empty" [at 0 [0xff, 0x2f, 1, 0]]
             inTrack 4 "tempo of zero" [at 0 (tempo 0), endAt 0]
-            inTrack 4 "tempo of zero" [at 0 [0xff, 0x51, 4, 0, 0, 0, 1], endAt 0]
-            forM_ [0 .. 2] $ \size -> inTrack 3 "shorter than three" [at 0 ([0xff, 0x51, fromIntegral size] ++ replicate size 1), endAt 0]
+            forM_ [0, 1, 2, 4, 5] $ \size -> inTrack 3 "not three bytes" [at 0 ([0xff, 0x51, fromIntegral size] ++ replicate size 1), endAt 0]
             inTrack 0 "more than four bytes" [[0x80, 0x80, 0x80, 0x80, 0], [0x90, 60, 1], endAt 0]
             inTrack 3 "more than four bytes" [at 0 [0xff, 1, 0x80, 0x80, 0x80, 0x80, 0], endAt 0]
             inTrack 2 "status byte where a data byte" [at 0 [0xff, 0x80, 0], endAt 0]
