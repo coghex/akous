@@ -57,7 +57,7 @@ flat :: Envelope
 flat = Envelope 0 0 1 0
 
 plain :: Instrument
-plain = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing flat 0 1 0
+plain = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing flat 0 1 0 Poly
 
 -- Every field that a file can hold, with no two the same.
 full :: Instrument
@@ -65,12 +65,13 @@ full = Instrument
     [Oscillator Sine 16.5 (-4.5) 0.5 (-0.6), Oscillator Saw 4.25 5.5 0.25 0.7, Oscillator Square 2.125 6.5 0.75 0.8]
     [Noise White 0.08, Noise Pink 0.09] []
     (Just (LadderFilter 240.5 0.35 (Envelope 1.5 160.5 0.125 60.5) 3.5 (-1.5)))
-    (Envelope 2.5 220.5 0.4 70.5) 0.3 0.9 (-0.2)
+    (Envelope 2.5 220.5 0.4 70.5) 0.3 0.9 (-0.2) Mono
 
 -- An instrument as a file that gives every field.
 written :: Instrument -> [String]
 written patch =
-    ["drive = " ++ decimal (instrumentDrive patch), "level = " ++ decimal (instrumentLevel patch), "pan = " ++ decimal (instrumentPan patch)]
+    ["mode = " ++ (case instrumentMode patch of Poly -> "\"poly\""; Mono -> "\"mono\"")]
+    ++ ["drive = " ++ decimal (instrumentDrive patch), "level = " ++ decimal (instrumentLevel patch), "pan = " ++ decimal (instrumentPan patch)]
     ++ concat [ [ "[[oscillator]]", "waveform = " ++ name (waveform o), "footage = " ++ decimal (footage o)
                 , "detune_cents = " ++ decimal (detuneCents o), "level = " ++ decimal (oscillatorLevel o)
                 , "pan = " ++ decimal (oscillatorPan o) ] | o <- oscillators patch ]
@@ -185,17 +186,18 @@ spec = do
             , "[filter]", "kind = \"ladder\"", "cutoff_hz = 240", "resonance = 0.35", ""
             , "[envelope]", "attack_ms = 4000", "decay_ms = 0", "sustain = 1.0", "release_ms = 9000" ]
             (Instrument [Oscillator Saw 16 (-4) 0.5 (-0.6), Oscillator Saw 16 5 0.5 0.6] [Noise Pink 0.08] []
-                (Just (LadderFilter 240 0.35 (Envelope 0 0 1 0) 0 0)) (Envelope 4000 0 1 9000) 0 1 0)
+                (Just (LadderFilter 240 0.35 (Envelope 0 0 1 0) 0 0)) (Envelope 4000 0 1 9000) 0 1 0 Poly)
 
     it "loads the sequence bass of the design and plays it as the same value built in Haskell" $
         performed
-            [ "[[oscillator]]", "waveform = \"square\"", "footage = 16", "level = 0.8", ""
+            [ "mode = \"mono\"", ""
+            , "[[oscillator]]", "waveform = \"square\"", "footage = 16", "level = 0.8", ""
             , "[filter]", "kind = \"ladder\"", "cutoff_hz = 180", "resonance = 0.5"
             , "envelope_octaves = 3.0", "velocity_octaves = 1.0"
             , "envelope = { attack_ms = 1, decay_ms = 160, sustain = 0.0, release_ms = 60 }", ""
             , "[envelope]", "attack_ms = 1", "decay_ms = 220", "sustain = 0.4", "release_ms = 60" ]
             (Instrument [Oscillator Square 16 0 0.8 0] [] []
-                (Just (LadderFilter 180 0.5 (Envelope 1 160 0 60) 3 1)) (Envelope 1 220 0.4 60) 0 1 0)
+                (Just (LadderFilter 180 0.5 (Envelope 1 160 0 60) 3 1)) (Envelope 1 220 0.4 60) 0 1 0 Mono)
 
     it "loads every field" $ loads (written full) full
 
@@ -206,7 +208,7 @@ spec = do
 
     it "accepts a whole number wherever a decimal is" $ do
         let whole = Instrument [Oscillator Saw 4 (-7) 1 (-1)] [Noise Pink 0] []
-                (Just (LadderFilter 300 1 (Envelope 2 3 1 4) (-2) 5)) (Envelope 6 7 0 8) 1 0 1
+                (Just (LadderFilter 300 1 (Envelope 2 3 1 4) (-2) 5)) (Envelope 6 7 0 8) 1 0 1 Mono
             shorten line = if ".0" `isInfixOf` line then takeWhile (/= '.') line else line
             file = map shorten (written whole)
         filter (elem '.') file `shouldBe` ["[filter.envelope]"]
@@ -302,6 +304,7 @@ spec = do
         refuses (["[[oscillator]]", "waveform = 1"] ++ steady) "oscillator 1: waveform" "must be a string (found integer)"
         refuses (["[[noise]]", "color = true"] ++ steady) "noise 1: color" "must be a string (found boolean)"
         refuses (tone ++ ["[filter]", "kind = []", "cutoff_hz = 240"] ++ steady) "filter.kind" "must be a string (found array)"
+        refuses (["mode = true"] ++ tone ++ steady) "mode" "must be a string (found boolean)"
         refuses (["filter = 1"] ++ tone ++ steady) "filter" "must be a table (found integer)"
         refuses (["envelope = 1"] ++ tone) "envelope" "must be a table (found integer)"
         refuses (tone ++ ladder ++ ["envelope = 1"] ++ steady) "filter.envelope" "must be a table (found integer)"
@@ -311,7 +314,8 @@ spec = do
 
     it "names a field it does not know, at each level of the file" $ do
         let unknown = "is not a known field"
-        refuses (["mode = 'mono'"] ++ tone ++ steady) "mode" unknown
+        refuses (["choke = 'hat'"] ++ tone ++ steady) "choke" unknown
+        refuses (tone ++ ["mode = 'mono'"] ++ steady) "oscillator 1: mode" unknown
         refuses (tone ++ steady ++ ["[controls]", "cc74 = 'filter.cutoff'"]) "controls" unknown
         refuses (tone ++ steady ++ ["[[formant]]", "hz = 420"]) "formant" unknown
         refuses (tone ++ ["[[oscillator]]", "wavefrom = 'saw'"] ++ steady) "oscillator 2: wavefrom" unknown
@@ -321,7 +325,12 @@ spec = do
         refuses (tone ++ ladder ++ ["[filter.envelope]", "attack = 1"] ++ steady) "filter.envelope.attack" unknown
         refuses (["\"two\\nlines\" = 1"] ++ tone ++ steady) "\"two\\nlines\"" unknown
 
-    it "names an unknown waveform, color and kind" $ do
+    it "reads either mode" $
+        forM_ [("poly", Poly), ("mono", Mono)] $ \(name, mode) ->
+            loads (["mode = '" ++ name ++ "'"] ++ tone ++ steady) plain {instrumentMode = mode}
+
+    it "names an unknown mode, waveform, color and kind" $ do
+        refuses (["mode = 'Mono'"] ++ tone ++ steady) "mode" "must be \"poly\" or \"mono\" (found \"Mono\")"
         refuses (["[[oscillator]]", "waveform = 'triangle'"] ++ steady) "oscillator 1: waveform"
             "must be \"sine\" or \"saw\" or \"square\" (found \"triangle\")"
         refuses (["[[noise]]", "color = 'Pink'"] ++ steady) "noise 1: color" "must be \"white\" or \"pink\" (found \"Pink\")"

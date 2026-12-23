@@ -8,6 +8,7 @@
 module Akous
     ( RenderSettings (..)
     , Instrument (..)
+    , Mode (..)
     , Oscillator (..)
     , Waveform (..)
     , Noise (..)
@@ -105,7 +106,8 @@ data Effects = Effects
 -- when the hold time ends. Instruments are numbered from one in the order of
 -- 'effectInstruments'. Each effect is driven by itself, and then its own level
 -- (from zero to one) and pan apply after those of its instrument. Triggers are in
--- order of frame, and those sharing a frame claim free voices in list order.
+-- order of frame, and those sharing a frame claim free voices in list order. One
+-- that is skipped cuts nothing.
 data Trigger = Trigger
     { triggerFrame :: Word64
     , triggerInstrument :: Int
@@ -174,7 +176,7 @@ foreign import ccall safe "akous_create" cCreate
     -> IO (Ptr Core)
 foreign import ccall safe "akous_destroy" cDestroy :: Ptr Core -> IO ()
 foreign import ccall safe "akous_instrument" cInstrument
-    :: Ptr Core -> CSize -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
+    :: Ptr Core -> CSize -> CSize -> CSize -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> IO CInt
 foreign import ccall safe "akous_oscillator" cOscillator
     :: Ptr Core -> CSize -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO CInt
 foreign import ccall unsafe "akous_noise" cNoise
@@ -273,6 +275,7 @@ prepareInstrument core settings index instrument = do
         cInstrument core index (fromIntegral (length (oscillators instrument)))
             (fromIntegral (length (noises instrument)))
             (fromIntegral (length (instrumentSamples instrument)))
+            (fromBool (instrumentMode instrument == Mono))
             (realToFrac (instrumentDrive instrument))
             (realToFrac (instrumentLevel instrument))
             (realToFrac (instrumentPan instrument))

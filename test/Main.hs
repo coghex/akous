@@ -16,6 +16,7 @@ import FirstListen
 import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32)
 import qualified InstrumentFiles
+import qualified Mono
 import Report (report)
 import qualified SampleFiles
 import Scores
@@ -32,7 +33,7 @@ settings :: RenderSettings
 settings = RenderSettings 48000 8 4 12345
 
 sine :: Instrument
-sine = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing (Envelope 0 0 1 0) 0 1 0
+sine = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing (Envelope 0 0 1 0) 0 1 0 Poly
 
 on :: Word64 -> Int -> Int -> Event
 on frame key velocity = Event frame 1 (NoteOn key velocity)
@@ -244,14 +245,14 @@ wall = Music
     }
   where
     drone = Instrument [Oscillator Saw 8 (-4) 0.7 (-0.6), Oscillator Saw 8 5 0.7 0.6] [Noise Pink 0.1] []
-        (Just (LadderFilter 900 0.3 (Envelope 3 50 0.7 20) 2 1)) (Envelope 5 30 0.8 15) 0.2 1 (-0.1)
+        (Just (LadderFilter 900 0.3 (Envelope 3 50 0.7 20) 2 1)) (Envelope 5 30 0.8 15) 0.2 1 (-0.1) Poly
 
 strikes :: Effects
 strikes = Effects [pick]
     [ Trigger 100 1 69 127 0.4 (-0.5) 5, Trigger 1023 1 76 100 0.4 0.5 20
     , Trigger 1023 1 81 90 0.3 0 1, Trigger 4096 1 60 127 0.4 0 30 ] 0.8
   where
-    pick = Instrument [Oscillator Square 8 0 0.5 0] [Noise White 0.3] [] Nothing (Envelope 0 20 0.2 10) 0.3 0.8 0
+    pick = Instrument [Oscillator Square 8 0 0.5 0] [Noise White 0.3] [] Nothing (Envelope 0 20 0.2 10) 0.3 0.8 0 Poly
 
 -- An instrument that only plays samples, with key 69 as recorded.
 sampled :: [Double] -> [Recording] -> Instrument
@@ -375,7 +376,7 @@ main = hspec $ do
                 let steady = Instrument [] [] [Sample 69 False 1 [0] [Recording rate (Vector.replicate 2000 0.5)]] Nothing
                     end = fromIntegral frames
                     sounding envelope = map (/= 0) . left <$>
-                        samples settings {sampleRate = rate} [steady envelope 0 1 0] [on 0 69 127] [end + 5]
+                        samples settings {sampleRate = rate} [steady envelope 0 1 0 Poly] [on 0 69 127] [end + 5]
                 -- With no sustain the note is silent as soon as the stage ends.
                 sounding (Envelope time 0 0 0) >>= (`shouldBe` [i > 0 && i < end | i <- [0 .. end + 4]])
                 sounding (Envelope 0 time 0 0) >>= (`shouldBe` [i < end | i <- [0 .. end + 4]])
@@ -410,7 +411,7 @@ main = hspec $ do
                     | otherwise = 0 :: Double
                 follows rate octaves envelope stages end count = do
                     let patch = Instrument [] [] [Sample 69 False 1 [0] [Recording rate source]]
-                            (Just (LadderFilter 20 0 envelope octaves 0)) (Envelope 0 0 1 1e300) 0 1 0
+                            (Just (LadderFilter 20 0 envelope octaves 0)) (Envelope 0 0 1 1e300) 0 1 0 Poly
                         gain age = let cutoff = min (min 20000 (0.49 * fromIntegral rate)) (20 * 2 ** (octaves * level stages (fromIntegral end) age))
                                        g = tan (pi * cutoff / fromIntegral rate)
                                    in g / (1 + g)
@@ -450,6 +451,8 @@ main = hspec $ do
                 forM_ [(a, b), (a, c), (b, c), (b, a), (c, a), (c, b)] $ \(earlier, later) ->
                     forM_ [0..2] $ \shift ->
                         (take (256 - shift) later == drop shift earlier) `shouldBe` False
+
+    describe "mono instruments" Mono.spec
 
     describe "event order and voice limits" $ do
         it "releases a chord member without ending the others or affecting another channel" $ do
@@ -515,7 +518,7 @@ main = hspec $ do
             let patch = Instrument [Oscillator Saw 16 (-4) 0.5 (-0.6), Oscillator Square 16 5 0.5 0.6]
                             [Noise Pink 0.08, Noise White 0.09] []
                             (Just (LadderFilter 240 0.35 (Envelope 3 50 0.7 20) 3 1))
-                            (Envelope 5 30 0.8 15) 0.3 0.5 (-0.1)
+                            (Envelope 5 30 0.8 15) 0.3 0.5 (-0.1) Poly
                 events = [on 0 69 127, on 63 72 90, off 64 69, on 65 76 80, off 1021 72, off 1022 76]
                 total = 4085
             whole <- samples settings [patch] events [total]

@@ -91,6 +91,11 @@ In a note's first 25 ms this is an estimate, because the note has not shown its
 level yet. The estimate accounts for the filter, but may still misjudge some
 notes.
 
+A note that a mono instrument cuts (section 3) counts as fading from the frame of
+the cut, and the cut is part of its current envelope. If it is cut in its first
+25 ms, the estimate leaves out what it would only have played after the cut had
+freed its voice.
+
 ## 3. Instrument files
 
 Instruments are TOML. The signal path is fixed: sources, filter, envelope,
@@ -102,7 +107,8 @@ These can be read today:
 
 | Table | Field | Value | When absent |
 | --- | --- | --- | --- |
-| top level | `drive` | 0 to 1 | 0 |
+| top level | `mode` | `"poly"` or `"mono"` | `"poly"` |
+| | `drive` | 0 to 1 | 0 |
 | | `level` | 0 to 1 | 1 |
 | | `pan` | -1 to 1 | 0 |
 | `[[oscillator]]` | `waveform` | `"sine"`, `"saw"` or `"square"` | required |
@@ -130,6 +136,14 @@ These can be read today:
 
 - An instrument needs at least one source, an `[[oscillator]]`, a `[[noise]]` or a
   `[[sample]]`, and an `[envelope]`. The filter is optional.
+- A `"poly"` instrument plays its notes over each other. A `"mono"` one plays one
+  note at a time: when a note starts, every other note of the instrument is cut,
+  held or not. A cut note fades to nothing in a straight line over 5 ms, on top of
+  its own envelopes and before the drive, and does not come back when the new note
+  ends. Of several notes that start at one frame, only the last sounds.
+- A note with no source for its key cuts nothing, and nor does an effect that is
+  skipped. Two channels with the same mono instrument do not cut each other, and
+  neither do music and effects.
 - A filter's `envelope` has the same four fields, all required. It can be left
   out only when `envelope_octaves` is zero.
 - A note name is a letter from A to G, an optional `#` or `b`, and an octave. C3
@@ -150,8 +164,8 @@ These can be read today:
 - Limits that depend on the sample rate are checked when rendering. The cutoff,
   for example, must be below half the rate.
 
-The examples below also show fields that are still to come: `mode`,
-`[controls]`, `[[formant]]`, drum kits, and the ranges and loops of a sample.
+The examples below also show fields that are still to come: `[controls]`,
+`[[formant]]`, drum kits, and the ranges and loops of a sample.
 Until each is built it is refused like any unknown field.
 
 ### Drone

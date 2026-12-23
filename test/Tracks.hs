@@ -44,7 +44,7 @@ steady = ["[envelope]", "attack_ms = 0", "decay_ms = 0", "sustain = 1", "release
 tone = ["[[oscillator]]", "waveform = 'sine'"] ++ steady
 
 toneValue :: Instrument
-toneValue = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing (Envelope 0 0 1 0) 0 1 0
+toneValue = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing (Envelope 0 0 1 0) 0 1 0 Poly
 
 -- A tone at some level, so that instruments can be told apart.
 levelled :: Double -> ([String], Instrument)
@@ -258,9 +258,9 @@ spec = do
                     , "compress = { threshold_db = -24, ratio = 4, attack_ms = 5, release_ms = 250 }"
                     , "reverb = { amount = 0.35, decay_seconds = 4.5 }" ] >>= loaded >>= musicAt 48000
                 let drone = Instrument [Oscillator Saw 16 (-4) 0.5 (-0.6)] [Noise Pink 0.08] []
-                        (Just (LadderFilter 240 0.35 (Envelope 0 0 1 0) 0 0)) (Envelope 40 0 1 90) 0 1 0
-                    chord = Instrument [] [] [Sample 45 False 1 [-1, 0.2, 1] (map (recorded . fst) takes)] Nothing (Envelope 0 0 1 400) 0 1 0
-                    bass = Instrument [Oscillator Square 16 0 0.8 0] [] [] Nothing (Envelope 0 0 1 0) 0.2 1 0
+                        (Just (LadderFilter 240 0.35 (Envelope 0 0 1 0) 0 0)) (Envelope 40 0 1 90) 0 1 0 Poly
+                    chord = Instrument [] [] [Sample 45 False 1 [-1, 0.2, 1] (map (recorded . fst) takes)] Nothing (Envelope 0 0 1 400) 0 1 0 Poly
+                    bass = Instrument [Oscillator Square 16 0 0.8 0] [] [] Nothing (Envelope 0 0 1 0) 0.2 1 0 Poly
                     wanted = Music [Channel drone (Just 1), Channel chord (Just 1), Channel bass Nothing]
                         [Group (Just 0.3) (Just (Compressor (-24) 4 5 250)) (Just (Reverb 0.35 4.5))]
                         [ Event 0 1 (NoteOn 45 100), Event 10000 2 (NoteOn 45 110), Event 15000 3 (NoteOn 33 90), Event 15500 1 (NoteOff 45)
@@ -438,6 +438,23 @@ spec = do
             let recordings = concatMap (concatMap sampleTakes . instrumentSamples . channelInstrument) (musicChannels music)
             length recordings `shouldBe` 6
             [[shared a b | b <- recordings] | a <- recordings] `shouldBe` [[a == b | b <- names] | a <- names]
+
+        it "play one note at a time where their instrument is mono, each by itself" $ withFiles $ \directory -> do
+            -- Two notes that overlap on the first channel, and one on the second.
+            putBytes (directory </> "score.mid") (midi 480 [track
+                [at 0 [0x90, 45, 100], at 0 [0x91, 57, 100], at 240 [0x90, 52, 100], at 240 [0x80, 45, 0], at 0 [0x80, 52, 0], at 0 [0x81, 57, 0], endAt 0]])
+            let load = loadLines directory (take 2 smallest ++ ["1 = { instrument = 'bass.toml' }", "2 = { instrument = 'bass.toml' }"]) >>= loaded >>= musicAt 48000
+                playing music = renderAt 48000 music [24000] >>= either (fail . show) (audioSamples . renderedAudio)
+                built mode = [Channel toneValue {instrumentMode = mode} Nothing | _ <- [1, 2 :: Int]]
+            put (directory </> "bass.toml") ("mode = 'mono'" : tone)
+            (mono, _) <- load
+            put (directory </> "bass.toml") tone
+            (poly, _) <- load
+            map musicChannels [mono, poly] `shouldBe` [built Mono, built Poly]
+            [one, two, both] <- mapM playing [mono, poly, mono {musicEvents = [event {eventChannel = 1} | event <- musicEvents mono]}]
+            -- The first note is cut, and only by the second on its own channel.
+            let early = 2 * 12000
+            (take early one == take early two, one == two, take early one == take early both) `shouldBe` (True, False, False)
 
         it "find the recordings beside each link to one instrument" $ withFiles $ \directory -> do
             forM_ [("one", 1), ("two", 2)] $ \(name, value) -> do
