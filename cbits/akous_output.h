@@ -11,6 +11,9 @@ typedef struct AkousOutput AkousOutput;
 /* How to look for a sound card, as akous_cards.h describes it. Null is the usual way. */
 typedef struct AkousCards AkousCards;
 
+/* The clock, in nanoseconds, for the time of a request. */
+uint64_t akous_now(void);
+
 /* The rate without a sound card. */
 #define AKOUS_SILENT_RATE 48000
 

@@ -15,6 +15,8 @@ module Akous.Engine
     , Now (..)
     , Report (..)
     , report
+    , carriedOut
+    , clock
     , renderEngine
     , Output
     , Cards
@@ -52,8 +54,12 @@ foreign import ccall unsafe "akous_engine_size" cEngineSize :: IO CSize
 foreign import ccall unsafe "akous_engine_prepare" cEnginePrepare :: Ptr Engine -> CUInt -> IO ()
 foreign import ccall unsafe "akous_engine_limit" cLimit :: IO CSize
 foreign import ccall unsafe "akous_engine_send" cSend
-    :: Ptr Engine -> Word64 -> CInt -> Ptr Performance -> Word64 -> CDouble -> IO CInt
+    :: Ptr Engine -> Word64 -> CInt -> Ptr Performance -> Word64 -> CDouble -> Word64 -> IO CInt
 foreign import ccall unsafe "akous_engine_collect" collect :: Ptr Engine -> IO (Ptr Performance)
+-- | The number of the last request that is carried out, which rises as soon as it is.
+foreign import ccall unsafe "akous_engine_carried" carriedOut :: Ptr Engine -> IO Word64
+-- | The time, for 'send'.
+foreign import ccall unsafe "akous_now" clock :: IO Word64
 foreign import ccall unsafe "akous_engine_report" cReport :: Ptr Engine -> Ptr Word64 -> IO ()
 foreign import ccall safe "akous_engine_render" cEngineRender :: Ptr Engine -> CSize -> Ptr CFloat -> IO ()
 foreign import ccall unsafe "akous_output_size" cOutputSize :: IO CSize
@@ -83,10 +89,10 @@ data Kind = DoNothing | DoPlay | DoPause | DoResume | DoStop | DoSeek | DoSetLev
     deriving (Eq, Show, Enum)
 
 -- | Send a request with its number, its performance or the null pointer, its frame or
--- length, and its level. Gives 'False' if the queue is full.
-send :: Ptr Engine -> Word64 -> Kind -> Ptr Performance -> Word64 -> Double -> IO Bool
-send engine number kind performance frame level =
-    (/= 0) <$> cSend engine number (fromIntegral (fromEnum kind)) performance frame (CDouble level)
+-- length, its level and its time. Gives 'False' if the queue is full.
+send :: Ptr Engine -> Word64 -> Kind -> Ptr Performance -> Word64 -> Double -> Word64 -> IO Bool
+send engine number kind performance frame level time =
+    (/= 0) <$> cSend engine number (fromIntegral (fromEnum kind)) performance frame (CDouble level) time
 
 -- | What the current track does. It is 'Stopped' too while there is none.
 data MusicState = Stopped | Playing | Paused | Finished
@@ -99,7 +105,7 @@ data Now = NoTrack | Now !MusicState !Word64 !Word64
 -- | What the audio thread has come to at the end of a block.
 data Report = Report
     { reportCarried :: !Word64
-    -- ^ The number of the last request that it has carried out.
+    -- ^ The number of the last request that it had carried out then.
     , reportNow :: !Now
     , reportNumber :: !Word64
     -- ^ This rises with every block.

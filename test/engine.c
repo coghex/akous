@@ -35,6 +35,7 @@ typedef struct {
     const Tune *tune;
     uint64_t number, frame;
     double level;
+    uint64_t time;
 } Ask;
 
 typedef struct {
@@ -54,6 +55,9 @@ typedef struct {
     uint64_t place, number;
     size_t made, freed;
     AkousPerformance *performances[AKOUS_PERFORMANCES];
+    /* Whether requests have a time, which is a frame here, and the most that it is ahead. */
+    int timed;
+    uint64_t ahead, seed;
 
     /* The model. */
     Ask asks[AKOUS_REQUESTS];
@@ -163,9 +167,10 @@ static int ask(Rig *rig, int kind, const Tune *tune, uint64_t frame, double leve
         if (rig->tune->length)
             performance = make(rig, rig->place < rig->tune->length ? rig->place : 0);
     }
-    if (!akous_engine_send(rig->engine, rig->number + 1, kind, performance, frame, level))
+    uint64_t time = rig->timed ? rig->frame + draw(&rig->seed, rig->ahead) : 0;
+    if (!akous_engine_send(rig->engine, rig->number + 1, kind, performance, frame, level, time))
         return 0;
-    rig->asks[rig->ask_count++] = (Ask){kind, tune, ++rig->number, frame, level};
+    rig->asks[rig->ask_count++] = (Ask){kind, tune, ++rig->number, frame, level, time};
     return 1;
 }
 
@@ -287,7 +292,8 @@ static void model_takes_all(Rig *rig)
 {
     size_t taken = 0;
     forget_over(rig);
-    while (taken < rig->ask_count && model_takes(rig, &rig->asks[taken]))
+    while (taken < rig->ask_count && (!rig->timed || rig->asks[taken].time <= rig->frame)
+           && model_takes(rig, &rig->asks[taken]))
         rig->carried = rig->asks[taken++].number;
     rig->ask_count -= taken;
     memmove(rig->asks, rig->asks + taken, rig->ask_count * sizeof(Ask));
@@ -355,8 +361,14 @@ static void block(Rig *rig, size_t frames, const char *what)
 {
     float *output = obtain(2 * frames * sizeof(float));
     uint64_t start = rig->frame;
-    akous_engine_render(rig->engine, frames, output);
+    if (rig->timed)
+        akous_engine_render_at(rig->engine, rig->frame, frames, output);
+    else
+        akous_engine_render(rig->engine, frames, output);
     model_takes_all(rig);
+    EXPECT(akous_engine_carried(rig->engine) == rig->carried, "%s: %llu are carried out, not %llu",
+           what, (unsigned long long)akous_engine_carried(rig->engine),
+           (unsigned long long)rig->carried);
     for (size_t i = 0; i < frames && !problem[0]; ++i) {
         float wanted[2];
         int exact = model_frame(rig, wanted);
@@ -427,13 +439,16 @@ static void free_tunes(Tune *tunes)
 
 /* Any requests in any order, at any time, in blocks of any size. At 44101 Hz, and at 8010,
  * the 50 ms are not a whole number of frames. */
-static void random_scripts(unsigned rate, uint64_t seed, int rounds)
+static void random_scripts(unsigned rate, uint64_t seed, int rounds, int timed)
 {
     Tune tunes[TUNES];
     tunes_at(rate, tunes);
     size_t alone = 0, together = 0, most = 0, waited = 0;
     for (int round = 0; round < rounds && !problem[0]; ++round) {
         Rig *rig = rig_at(rate);
+        rig->timed = timed;
+        rig->ahead = 2000;
+        rig->seed = seed;
         for (int blocks = 0; blocks < 60 && !problem[0]; ++blocks) {
             for (uint64_t asks = draw(&seed, 3) ? draw(&seed, 2) : draw(&seed, 8); asks; --asks) {
                 uint64_t length = rig->tune ? rig->tune->length : 100;
@@ -468,9 +483,10 @@ static void random_scripts(unsigned rate, uint64_t seed, int rounds)
            waited);
 }
 
-static void check_random(void) { random_scripts(RATE, 11, 60); }
-static void check_random_whole(void) { random_scripts(44100, 12, 12); }
-static void check_random_part(void) { random_scripts(44101, 13, 12); }
+static void check_random(void) { random_scripts(RATE, 11, 60, 0); }
+static void check_random_whole(void) { random_scripts(44100, 12, 12, 0); }
+static void check_random_part(void) { random_scripts(44101, 13, 12, 0); }
+static void check_random_times(void) { random_scripts(RATE, 14, 60, 1); }
 
 /* Every cell of the table, with the outcome written out here: the state, and the position
  * right after a block of ten frames. The track has 3333 frames. */
@@ -959,6 +975,7 @@ static const struct {
     {"carries out any requests at any time", check_random},
     {"does so at 44100 Hz too", check_random_whole},
     {"does so at 44101 Hz too", check_random_part},
+    {"takes no request before its time, nor any behind it", check_random_times},
     {"goes on while nothing is collected", check_uncollected},
     {"takes no longer once a paused track has died away", check_quiet},
     {"works with a thread that sends, one that renders and one that reads", check_threads},

@@ -42,7 +42,7 @@ size_t akous_output_size(void)
 }
 
 /* In nanoseconds. It stands still while the computer sleeps, as a sound card does. */
-static uint64_t now(void)
+uint64_t akous_now(void)
 {
     struct timespec time;
 #ifdef __APPLE__
@@ -73,7 +73,7 @@ static void ask(ma_device *device, void *frames, const void *input, ma_uint32 co
     (void)input;
     if (engine)
         akous_engine_render(engine, count, frames);
-    atomic_store_explicit(&output->asked, now(), memory_order_release);
+    atomic_store_explicit(&output->asked, akous_now(), memory_order_release);
 }
 
 static ma_result open_card(AkousOutput *output, const AkousCards *cards)
@@ -111,7 +111,7 @@ void akous_output_open(AkousOutput *output, int wanted, const AkousCards *cards)
     static const AkousCards usual = {backends, sizeof(backends) / sizeof(backends[0]), NULL, 5000};
     memset(output, 0, sizeof(*output));
     atomic_init(&output->engine, NULL);
-    atomic_init(&output->asked, now());
+    atomic_init(&output->asked, akous_now());
     atomic_init(&output->closing, 0);
     atomic_init(&output->has_problem, 0);
     output->rate = AKOUS_SILENT_RATE;
@@ -164,13 +164,15 @@ static void watch_card(AkousOutput *output)
     }
 }
 
-/* Ask for frames as the time for them comes, from a time on. */
+/* Ask for frames as the time for them comes, from a time on. It may be long after that time,
+ * when a sound card has gone or the machine is busy. Music that played then goes on by all
+ * of it, and a request only counts from when it was made. */
 static void keep_time(AkousOutput *output, uint64_t start)
 {
     AkousEngine *engine = atomic_load_explicit(&output->engine, memory_order_acquire);
     uint64_t done = 0;
     while (!closing(output)) {
-        uint64_t time = now(), elapsed = time - start;
+        uint64_t time = akous_now(), elapsed = time - start;
         uint64_t due = elapsed / SECOND * output->rate + elapsed % SECOND * output->rate / SECOND;
         if (due - done > LONGEST_LAG / SECOND * output->rate) {
             start = time;
@@ -178,7 +180,8 @@ static void keep_time(AkousOutput *output, uint64_t start)
         }
         while (done < due && !closing(output)) {
             size_t count = due - done < BLOCK ? (size_t)(due - done) : BLOCK;
-            akous_engine_render(engine, count, output->unheard);
+            uint64_t time_of = start + done / output->rate * SECOND + done % output->rate * SECOND / output->rate;
+            akous_engine_render_at(engine, time_of, count, output->unheard);
             done += count;
         }
         nap();
@@ -188,7 +191,7 @@ static void keep_time(AkousOutput *output, uint64_t start)
 static void *run(void *argument)
 {
     AkousOutput *output = argument;
-    uint64_t start = now();
+    uint64_t start = akous_now();
     if (output->card) {
         watch_card(output);
         if (closing(output))

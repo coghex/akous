@@ -17,6 +17,7 @@ typedef struct {
     AkousPerformance *performance;
     uint64_t frame;
     double level;
+    uint64_t time;
 } Request;
 
 struct AkousEngine {
@@ -28,12 +29,14 @@ struct AkousEngine {
     size_t fading;
     int state;
     /* The position is that of a stopped track. */
-    uint64_t length, position, carried;
+    uint64_t length, position;
     AkousLine level;
 
     /* Both queues count what was put in and taken out since the start. */
     Request requests[AKOUS_REQUESTS];
     _Atomic uint64_t sent, taken;
+    /* The number of the last request that was taken out. */
+    _Atomic uint64_t carried;
     AkousPerformance *returned[AKOUS_PERFORMANCES];
     _Atomic uint64_t given, collected;
 
@@ -59,6 +62,7 @@ void akous_engine_prepare(AkousEngine *engine, unsigned rate)
     engine->level = akous_line(rate, 1.0);
     atomic_init(&engine->sent, 0);
     atomic_init(&engine->taken, 0);
+    atomic_init(&engine->carried, 0);
     atomic_init(&engine->given, 0);
     atomic_init(&engine->collected, 0);
     for (size_t i = 0; i < REPORTS; ++i) {
@@ -72,12 +76,13 @@ void akous_engine_prepare(AkousEngine *engine, unsigned rate)
 }
 
 int akous_engine_send(AkousEngine *engine, uint64_t number, int kind,
-                      AkousPerformance *performance, uint64_t frame, double level)
+                      AkousPerformance *performance, uint64_t frame, double level,
+                      uint64_t time)
 {
     uint64_t sent = atomic_load_explicit(&engine->sent, memory_order_relaxed);
     if (sent - atomic_load_explicit(&engine->taken, memory_order_acquire) == AKOUS_REQUESTS)
         return 0;
-    engine->requests[sent % AKOUS_REQUESTS] = (Request){number, kind, performance, frame, level};
+    engine->requests[sent % AKOUS_REQUESTS] = (Request){number, kind, performance, frame, level, time};
     atomic_store_explicit(&engine->sent, sent + 1, memory_order_release);
     return 1;
 }
@@ -100,6 +105,11 @@ static void give_back(AkousEngine *engine, AkousPerformance *performance)
     atomic_store_explicit(&engine->given, given + 1, memory_order_release);
 }
 
+uint64_t akous_engine_carried(const AkousEngine *engine)
+{
+    return atomic_load_explicit(&engine->carried, memory_order_acquire);
+}
+
 /* Each value is stored after the number of the report before, and loaded before the number
  * is looked at again. So a reader that finds a value of a later report also finds that
  * report's number, or the one before it. */
@@ -112,7 +122,7 @@ static void report(AkousEngine *engine)
         position = engine->position;
     else if (engine->state == AKOUS_PLAYING || engine->state == AKOUS_PAUSED)
         position = akous_position(engine->parts[0].performance);
-    atomic_store_explicit(&entry->carried, engine->carried, memory_order_release);
+    atomic_store_explicit(&entry->carried, akous_engine_carried(engine), memory_order_release);
     atomic_store_explicit(&entry->state, (uint64_t)engine->state, memory_order_release);
     atomic_store_explicit(&entry->position, position, memory_order_release);
     atomic_store_explicit(&entry->length, engine->length, memory_order_release);
@@ -257,23 +267,29 @@ static void carry_out(AkousEngine *engine, const Request *request)
     }
 }
 
-static void take_requests(AkousEngine *engine)
+static void take_requests(AkousEngine *engine, uint64_t time)
 {
     uint64_t taken = atomic_load_explicit(&engine->taken, memory_order_relaxed);
     uint64_t sent = atomic_load_explicit(&engine->sent, memory_order_acquire);
     for (; taken != sent; ++taken) {
         const Request *request = &engine->requests[taken % AKOUS_REQUESTS];
-        if (engine->fading == AKOUS_FADING && needs_room(engine, request))
+        if (request->time > time
+            || (engine->fading == AKOUS_FADING && needs_room(engine, request)))
             break;
         carry_out(engine, request);
-        engine->carried = request->number;
+        atomic_store_explicit(&engine->carried, request->number, memory_order_release);
         atomic_store_explicit(&engine->taken, taken + 1, memory_order_release);
     }
 }
 
 void akous_engine_render(AkousEngine *engine, size_t frames, float *output)
 {
-    take_requests(engine);
+    akous_engine_render_at(engine, UINT64_MAX, frames, output);
+}
+
+void akous_engine_render_at(AkousEngine *engine, uint64_t time, size_t frames, float *output)
+{
+    take_requests(engine, time);
     while (frames) {
         size_t count = frames;
         int playing = engine->state == AKOUS_PLAYING;

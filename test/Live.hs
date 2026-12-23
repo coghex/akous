@@ -3,7 +3,7 @@
 module Live (spec) where
 
 import Akous
-import Akous.Engine (Cards, Engine, Performance, Report (..), createPerformance, destroyPerformance, renderEngine, report)
+import Akous.Engine (Cards, Engine, Performance, Report (..), carriedOut, createPerformance, destroyPerformance, renderEngine, report)
 import Akous.Live (Driver (..), Means (..), outputDriver, prepareWith, usualMeans, withAkousBy)
 import Akous.Request (Prepared (..))
 import Control.Concurrent
@@ -396,7 +396,9 @@ spec = around withTracks $ do
                     found <- status akous
                     all' <- readIORef history
                     length all' `shouldBe` 3
-                    pure [(gap, name1, name2, found) | found `notElem` all']
+                    -- The worker may just have made a performance, and the problem of memory is gone.
+                    after' <- status akous
+                    pure [(gap, name1, name2, found) | found `notElem` after' : all']
             take 5 (concat wrong) `shouldBe` []
 
         it "is one that there was, while another thread keeps asking" $ \Tracks' {minute} -> withDesk 8000 $ \desk -> do
@@ -542,6 +544,43 @@ spec = around withTracks $ do
             stop akous `shouldReturn` Accepted
             writeIORef (collecting hooks) (pure ()) >> putMVar gate ()
             eventually "both" (advance desk 0 >> (== 65) . reportCarried <$> report (deskEngine desk))
+
+        it "finds room as soon as others are carried out, although their block is not at its end" $ \Tracks' {minute} -> withDesk 48000 $ \desk -> do
+            let akous = deskAkous desk
+                engine = deskEngine desk
+                -- Until the block was long enough for all of this.
+                attempt :: Int -> IO ()
+                attempt seconds = do
+                    file <- prepared akous minute
+                    ask desk stop >> settle desk >> void (advance desk 2401)
+                    ask desk (`play` file) >> ask desk (`seek` 1)
+                    replicateM_ 61 (ask desk (`setMusicLevel` 1))
+                    ask desk (`setMusicLevel` 0.5)
+                    number <- readIORef (deskAccepted desk)
+                    stop akous `shouldReturn` Refused
+                    -- For the worker to hand all of them on, for the block takes no more after it
+                    -- has begun. If it does not, this is tried again.
+                    threadDelay 200000
+                    waited <- status akous
+                    earlier <- reportNumber <$> report engine
+                    ended <- newEmptyMVar
+                    void $ forkIO $ allocaArray (2 * 48000 * seconds) (renderEngine engine (48000 * seconds)) >> putMVar ended ()
+                    void (timeout 1000000 (let wait = carriedOut engine >>= \done -> unless (done == number) (yield >> wait) in wait))
+                    during <- status akous
+                    accepted <- replicateM 64 (pause akous)
+                    full <- pause akous
+                    asked <- status akous
+                    later <- reportNumber <$> report engine
+                    takeMVar ended
+                    modifyIORef' (deskAccepted desk) (+ fromIntegral (length (filter (== Accepted) (full : accepted))))
+                    asked' <- readIORef (deskAccepted desk)
+                    eventually "drained" (advance desk 0 >> (== asked') <$> carriedOut engine)
+                    if later /= earlier then attempt (2 * seconds) else do
+                        during `shouldBe` waited
+                        (statusMusic during, statusPosition during, statusLevel during) `shouldBe` (Playing, 1, 0.5)
+                        (all (== Accepted) accepted, full) `shouldBe` (True, Refused)
+                        asked `shouldBe` waited {statusMusic = Paused}
+            attempt 8
 
         it "is accepted or refused as at some moment while it was made, whichever two things happen then" $ \Tracks' {first} -> do
             -- The first that waits is a play whose performance is still being made. Each says how
@@ -901,6 +940,54 @@ spec = around withTracks $ do
                     before <- statusPosition <$> status akous
                     eventually "going on" ((> before + 0.1) . statusPosition <$> status akous)
                     statusMusic <$> status akous `shouldReturn` Playing
+
+        it "a request counts from when it was made, also if the sound card had gone by then" $ \Tracks' {second, minute} -> do
+            -- The card says nothing any more, and that is noticed after three seconds. The music
+            -- that plays goes on by all of them, and what comes in between starts in between.
+            let outage requests check = bracket (cCard 44100 0 3000 0) cCardDestroy $ \card -> do
+                    cards <- cCards card
+                    counting (\_ -> outputDriver True cards) defaultSettings $ \_ akous -> do
+                        long <- prepared akous minute
+                        short <- prepared akous second
+                        play akous long `shouldReturn` Accepted
+                        eventually "played" ((> 0.1) . statusPosition <$> status akous)
+                        begun <- getMonotonicTime
+                        cCardFault card 3
+                        threadDelay 50000
+                        still <- statusPosition <$> status akous
+                        threadDelay 1500000
+                        asked <- getMonotonicTime
+                        forM_ requests $ \wanted -> wanted short akous `shouldReturn` Accepted
+                        done <- getMonotonicTime
+                        gone <- null . statusProblems <$> status akous
+                        eventually "noticed" (not . null . statusProblems <$> status akous)
+                        -- Unless the machine was so busy that it was noticed before.
+                        when gone $ check akous still begun asked done
+                now = getMonotonicTime
+            -- At the same time, for each takes seconds.
+            ends <- forM
+                [ outage [\short akous -> play akous short] $ \akous _ _ asked _ -> do
+                    -- It lasts for more than a second and a half, and three have gone by.
+                    found <- status akous
+                    late <- now
+                    statusPosition found `shouldSatisfy` (<= late - asked + 0.02)
+                    eventually "finished" ((== Finished) . statusMusic <$> status akous)
+                    now >>= (`shouldSatisfy` (>= asked + statusLength found - 0.02))
+                , outage [\_ akous -> seek akous 30] $ \akous _ _ asked _ -> do
+                    found <- status akous
+                    late <- now
+                    statusPosition found `shouldSatisfy` (\position -> position >= 30 && position <= 30 + late - asked + 0.02)
+                    -- It has made up for the time since then.
+                    eventually "in step" ((\position time -> position > 30 + time - asked - 0.3) . statusPosition <$> status akous <*> now)
+                , outage [\_ -> pause] $ \akous still begun asked _ -> do
+                    eventually "caught up" ((> still + 0.5) . statusPosition <$> status akous)
+                    threadDelay 100000
+                    position <- statusPosition <$> status akous
+                    position `shouldSatisfy` (\found -> found >= still + asked - begun - 0.2 && found <= still + 2.8)
+                , outage [] $ \akous still begun _ _ ->
+                    eventually "in step" ((\position time -> abs (position - still - (time - begun)) < 0.2) . statusPosition <$> status akous <*> now)
+                ] $ \one -> newEmptyMVar >>= \ended -> ended <$ forkFinally one (putMVar ended)
+            forM_ ends (takeMVar >=> either throwIO pure)
 
     it "keeps its rate, time and pitch when the sound card changes to another rate" $ \Tracks' {minute} ->
         bracket (cCard 44100 0 5000 400000) cCardDestroy $ \card -> do

@@ -40,7 +40,7 @@ enum { AKOUS_NOTHING, AKOUS_PLAY, AKOUS_PAUSE, AKOUS_RESUME, AKOUS_STOP, AKOUS_S
 
 /* What the audio thread has come to, at the end of a block. */
 typedef struct {
-    /* The number of the last request that it has carried out. */
+    /* The number of the last request that it had carried out then. */
     uint64_t carried;
     uint64_t state;
     /* In frames, and both zero while there is no track. */
@@ -64,14 +64,18 @@ void akous_engine_prepare(AkousEngine *engine, unsigned rate);
  * paused, where the track goes on. That is a PLAY or a SEEK, or a RESUME after a STOP, but
  * not a SEEK to the end or beyond, nor any of a track without length. The frame is the place
  * that a SEEK asks for, or the length of the track to PLAY. The level, for SET_LEVEL, is
- * from 0 to 1. */
+ * from 0 to 1. The time is when it is sent, by the clock of akous_engine_render_at. */
 int akous_engine_send(AkousEngine *engine, uint64_t number, int kind,
-                      AkousPerformance *performance, uint64_t frame, double level);
+                      AkousPerformance *performance, uint64_t frame, double level,
+                      uint64_t time);
 /* For the sender: a performance to destroy, or null if there is none now. */
 AkousPerformance *akous_engine_collect(AkousEngine *engine);
 
 /* For any thread, at any time. */
 void akous_engine_report(const AkousEngine *engine, AkousReport *report);
+/* The same, for the number of the last request that is carried out. It rises at once, and
+ * not at the end of the block like that of a report. */
+uint64_t akous_engine_carried(const AkousEngine *engine);
 
 /* For the audio thread: carry out the requests that are there, and give the next frames of
  * interleaved stereo.
@@ -79,5 +83,8 @@ void akous_engine_report(const AkousEngine *engine, AkousReport *report);
  * Music that is stopped or replaced, or that comes to its end, goes on as it was for 50 ms
  * and fades out in them. */
 void akous_engine_render(AkousEngine *engine, size_t frames, float *output);
+/* The same for frames that belong to a time that may have passed. Requests from after that
+ * time are left for later, with all behind them. */
+void akous_engine_render_at(AkousEngine *engine, uint64_t time, size_t frames, float *output);
 
 #endif

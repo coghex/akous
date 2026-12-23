@@ -101,7 +101,8 @@ data Link = Link
 -- | What has been asked for.
 data Queue = Queue
     { waiting :: !(Seq (Word64, Request))
-    -- ^ Accepted, numbered and not known to be carried out.
+    -- ^ Accepted, numbered and not in any report that the worker has seen. The last of them may
+    -- have been carried out, by a block that is not at its end.
     , lastNumber :: !Word64
     , askedLevel :: !Double
     , noMemory :: !Bool
@@ -259,7 +260,7 @@ work means akous engine alive discard = do
           where
             plain kind frame level = hand kind nullPtr frame level
             hand kind performance frame level = do
-                sent <- send engine number kind performance frame level
+                sent <- clock >>= send engine number kind performance frame level
                 unless sent (collectAll >> threadDelay 2000 >> hand kind performance frame level)
             -- With a performance that begins at a place, unless the track has no length.
             starting kind track place frame
@@ -289,15 +290,15 @@ work means akous engine alive discard = do
 
 -- | Join the queue.
 --
--- With an old report the queue can look full when it is not. So it is only full if nothing
--- has been carried out since the report. Otherwise this tries again, which takes another
--- block of the audio thread each time. Other threads that ask cannot keep it here.
+-- By an old count the queue can look full when it is not. So it is only full if nothing has
+-- been carried out since. Otherwise this tries again, which takes another block of the audio
+-- thread each time. Other threads that ask cannot keep it here.
 request :: Akous -> Request -> IO Accepted
 request akous !wanted = mask_ $ readIORef (akousState akous) >>= \case
     Closed _ -> pure Refused
-    Open link _ -> carriedOut link >>= joinWith link
+    Open link _ -> latestOf link >>= joinWith link
   where
-    carriedOut link = reportCarried <$> withForeignPtr (linkEngine link) report
+    latestOf link = withForeignPtr (linkEngine link) carriedOut
     joinWith link carried = do
         akousBetween akous
         joined <- atomicModifyIORef' (akousState akous) (joining carried)
@@ -306,22 +307,22 @@ request akous !wanted = mask_ $ readIORef (akousState akous) >>= \case
             Just Refused -> pure Refused
             Nothing -> do
                 akousBetween akous
-                latest <- carriedOut link
+                latest <- latestOf link
                 if latest == carried then pure Refused else joinWith link latest
     -- Nothing if it looks full.
     joining carried state = case state of
         Closed _ -> (state, Just Refused)
         Open link queue
-            | Seq.length left >= requestLimit -> (state, Nothing)
+            | Seq.length (uncarried carried queue) >= requestLimit -> (state, Nothing)
             | otherwise -> (Open link queue
-                { waiting = left |> (number, wanted)
+                -- What is carried out stays until a report has it, for 'status'.
+                { waiting = waiting queue |> (number, wanted)
                 , lastNumber = number
                 , askedLevel = case wanted of
                     SetLevel level -> level
                     _ -> askedLevel queue
                 }, Just Accepted)
           where
-            left = uncarried carried queue
             number = lastNumber queue + 1
 
 -- | The requests that wait, given the number of the last that was carried out.
