@@ -58,7 +58,7 @@ flat :: Envelope
 flat = Envelope 0 0 1 0
 
 plain :: Instrument
-plain = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing flat 0 1 0 Poly
+plain = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing flat 0 1 0 Poly []
 
 -- Every field that a file can hold, with no two the same.
 full :: Instrument
@@ -67,6 +67,7 @@ full = Instrument
     [Noise White 0.08, Noise Pink 0.09] []
     (Just (LadderFilter 240.5 0.35 (Envelope 1.5 160.5 0.125 60.5) 3.5 (-1.5)))
     (Envelope 2.5 220.5 0.4 70.5) 0.3 0.9 (-0.2) Mono
+    [Control 11 InstrumentLevel 0.6 0.2, Control 74 FilterCutoff 120.5 2400.5]
 
 -- An instrument as a file that gives every field.
 written :: Instrument -> [String]
@@ -81,8 +82,11 @@ written patch =
                 , "envelope_octaves = " ++ decimal (envelopeOctaves f), "velocity_octaves = " ++ decimal (velocityOctaves f)
                 , "[filter.envelope]" ] ++ envelope (filterEnvelope f) | Just f <- [ladderFilter patch] ]
     ++ ["[envelope]"] ++ envelope (amplitudeEnvelope patch)
+    ++ concat [ [ "[controls.cc" ++ show (controlNumber c) ++ "]", "setting = " ++ moved (controlSetting c)
+                , "from = " ++ decimal (controlFrom c), "to = " ++ decimal (controlTo c) ] | c <- instrumentControls patch ]
   where
     name wave = case wave of Sine -> "\"sine\""; Saw -> "\"saw\""; Square -> "\"square\""
+    moved setting = case setting of FilterCutoff -> "\"filter.cutoff_hz\""; InstrumentLevel -> "\"level\""
     color hue = case hue of White -> "\"white\""; Pink -> "\"pink\""
     envelope e = [ "attack_ms = " ++ decimal (attackMs e), "decay_ms = " ++ decimal (decayMs e)
                  , "sustain = " ++ decimal (sustain e), "release_ms = " ++ decimal (releaseMs e) ]
@@ -115,7 +119,11 @@ closed =
     , (("level", "instrumentLevel", \x -> full {instrumentLevel = x}), 0, 1)
     , (("oscillator 2: pan", "oscillatorPan", \x -> second (\o -> o {oscillatorPan = x})), -1, 1)
     , (("pan", "instrumentPan", \x -> full {instrumentPan = x}), -1, 1)
-    , (("filter.cutoff_hz", "cutoffHz", \x -> filtered (\f -> f {cutoffHz = x})), 20, 20000) ]
+    , (("filter.cutoff_hz", "cutoffHz", \x -> filtered (\f -> f {cutoffHz = x})), 20, 20000)
+    , (("controls.cc11.from", "controlFrom", \x -> steered 11 (\c -> c {controlFrom = x})), 0, 1)
+    , (("controls.cc11.to", "controlTo", \x -> steered 11 (\c -> c {controlTo = x})), 0, 1)
+    , (("controls.cc74.from", "controlFrom", \x -> steered 74 (\c -> c {controlFrom = x})), 20, 20000)
+    , (("controls.cc74.to", "controlTo", \x -> steered 74 (\c -> c {controlTo = x})), 20, 20000) ]
 
 times, anyFinite :: [Setting]
 times =
@@ -142,6 +150,9 @@ filtered change = full {ladderFilter = change <$> ladderFilter full}
 swept, shaped :: (Envelope -> Envelope) -> Instrument
 swept change = filtered (\f -> f {filterEnvelope = change (filterEnvelope f)})
 shaped change = full {amplitudeEnvelope = change (amplitudeEnvelope full)}
+
+steered :: Int -> (Control -> Control) -> Instrument
+steered controller change = full {instrumentControls = [if controlNumber c == controller then change c else c | c <- instrumentControls full]}
 
 play :: Int -> Instrument -> [Event] -> Int -> IO (Either RenderError [Float])
 play rate patch events frames = do
@@ -173,11 +184,14 @@ spec = do
     let performed file expected = do
             loads file expected
             (_, result) <- load file
-            let score = [Event 0 1 (NoteOn 45 127), Event 30 1 (NoteOn 52 90), Event 3000 1 (NoteOff 45)]
+            let score = [ Event 0 1 (NoteOn 45 127), Event 20 1 (ControlChange 74 100), Event 30 1 (NoteOn 52 90)
+                        , Event 2000 1 (ControlChange 74 3), Event 3000 1 (NoteOff 45) ]
             heard <- traverse (\patch -> play 48000 patch score 6000) result
             wanted <- play 48000 expected score 6000
             fmap (either (const False) (any (/= 0))) heard `shouldBe` Right True
             (heard == Right wanted) `shouldBe` True
+            unmoved <- play 48000 expected [event | event@(Event _ _ action) <- score, action `notElem` [ControlChange 74 100, ControlChange 74 3]] 6000
+            (unmoved == wanted) `shouldBe` null (instrumentControls expected)
 
     it "loads the drone of the design and plays it as the same value built in Haskell" $
         performed
@@ -185,9 +199,11 @@ spec = do
             , "[[oscillator]]", "waveform = \"saw\"", "footage = 16", "detune_cents = 5.0", "level = 0.5", "pan = 0.6", ""
             , "[[noise]]", "color = \"pink\"", "level = 0.08", ""
             , "[filter]", "kind = \"ladder\"", "cutoff_hz = 240", "resonance = 0.35", ""
-            , "[envelope]", "attack_ms = 4000", "decay_ms = 0", "sustain = 1.0", "release_ms = 9000" ]
+            , "[envelope]", "attack_ms = 4000", "decay_ms = 0", "sustain = 1.0", "release_ms = 9000", ""
+            , "[controls]", "cc74 = { setting = \"filter.cutoff_hz\", from = 120, to = 2400 }" ]
             (Instrument [Oscillator Saw 16 (-4) 0.5 (-0.6), Oscillator Saw 16 5 0.5 0.6] [Noise Pink 0.08] []
-                (Just (LadderFilter 240 0.35 (Envelope 0 0 1 0) 0 0)) (Envelope 4000 0 1 9000) 0 1 0 Poly)
+                (Just (LadderFilter 240 0.35 (Envelope 0 0 1 0) 0 0)) (Envelope 4000 0 1 9000) 0 1 0 Poly
+                [Control 74 FilterCutoff 120 2400])
 
     it "loads the sequence bass of the design and plays it as the same value built in Haskell" $
         performed
@@ -198,7 +214,7 @@ spec = do
             , "envelope = { attack_ms = 1, decay_ms = 160, sustain = 0.0, release_ms = 60 }", ""
             , "[envelope]", "attack_ms = 1", "decay_ms = 220", "sustain = 0.4", "release_ms = 60" ]
             (Instrument [Oscillator Square 16 0 0.8 0] [] []
-                (Just (LadderFilter 180 0.5 (Envelope 1 160 0 60) 3 1)) (Envelope 1 220 0.4 60) 0 1 0 Mono)
+                (Just (LadderFilter 180 0.5 (Envelope 1 160 0 60) 3 1)) (Envelope 1 220 0.4 60) 0 1 0 Mono [])
 
     it "loads every field" $ loads (written full) full
 
@@ -210,9 +226,10 @@ spec = do
     it "accepts a whole number wherever a decimal is" $ do
         let whole = Instrument [Oscillator Saw 4 (-7) 1 (-1)] [Noise Pink 0] []
                 (Just (LadderFilter 300 1 (Envelope 2 3 1 4) (-2) 5)) (Envelope 6 7 0 8) 1 0 1 Mono
+                [Control 0 FilterCutoff 20 300, Control 127 InstrumentLevel 1 0]
             shorten line = if ".0" `isInfixOf` line then takeWhile (/= '.') line else line
             file = map shorten (written whole)
-        filter (elem '.') file `shouldBe` ["[filter.envelope]"]
+        filter (elem '.') file `shouldBe` ["[filter.envelope]", "[controls.cc0]", "setting = \"filter.cutoff_hz\"", "[controls.cc127]"]
         loads file whole
 
     it "rounds a whole number to the nearest decimal" $
@@ -274,7 +291,8 @@ spec = do
         let low = plain {oscillators = [Oscillator Sine 1e300 (-1200 * 71) 1 0]}
             high = plain {ladderFilter = Just (LadderFilter 20000 0 flat 0 0)}
             long = plain {amplitudeEnvelope = Envelope largest 0 1 0}
-        forM_ [(low, 1, 4294967295), (high, 48000, 40000), (long, 1000, 1001)] $ \(patch, good, bad) -> do
+            opening = plain {ladderFilter = Just (LadderFilter 200 0 flat 0 0), instrumentControls = [Control 1 FilterCutoff 100 20000]}
+        forM_ [(low, 1, 4294967295), (high, 48000, 40000), (opening, 48000, 40000), (long, 1000, 1001)] $ \(patch, good, bad) -> do
             loads (written patch) patch
             play good patch [] 1 >>= (`shouldBe` Right [0, 0])
             play bad patch [] 1 >>= (`shouldSatisfy` isLeft)
@@ -317,7 +335,6 @@ spec = do
         let unknown = "is not a known field"
         refuses (["choke = 'hat'"] ++ tone ++ steady) "choke" unknown
         refuses (tone ++ ["mode = 'mono'"] ++ steady) "oscillator 1: mode" unknown
-        refuses (tone ++ steady ++ ["[controls]", "cc74 = 'filter.cutoff'"]) "controls" unknown
         refuses (tone ++ steady ++ ["[[formant]]", "hz = 420"]) "formant" unknown
         refuses (tone ++ ["[[oscillator]]", "wavefrom = 'saw'"] ++ steady) "oscillator 2: wavefrom" unknown
         refuses (["[[noise]]", "color = 'pink'", "pan = 0"] ++ steady) "noise 1: pan" unknown
@@ -325,6 +342,41 @@ spec = do
         refuses (tone ++ steady ++ ["hold_ms = 1"]) "envelope.hold_ms" unknown
         refuses (tone ++ ladder ++ ["[filter.envelope]", "attack = 1"] ++ steady) "filter.envelope.attack" unknown
         refuses (["\"two\\nlines\" = 1"] ++ tone ++ steady) "\"two\\nlines\"" unknown
+
+    it "reads the controls of a level and a cutoff, and an empty table as none" $ do
+        let level = "{ setting = 'level', from = 0.0, to = 0.8 }"
+            cutoff = "{ setting = 'filter.cutoff_hz', from = 2400, to = 120 }"
+            swept' = plain {ladderFilter = Just (LadderFilter 240 0 flat 0 0)}
+        loads (tone ++ steady ++ ["[controls]"]) plain
+        loads (["controls = {}"] ++ tone ++ steady) plain
+        forM_ [0, 9, 127] $ \number ->
+            loads (tone ++ steady ++ ["[controls]", "cc" ++ show number ++ " = " ++ level]) plain {instrumentControls = [Control number InstrumentLevel 0 0.8]}
+        -- They come in the order of their numbers, however they are written.
+        loads (tone ++ ladder ++ steady ++ ["[controls]", "cc100 = " ++ level, "cc20 = " ++ cutoff])
+            swept' {instrumentControls = [Control 20 FilterCutoff 2400 120, Control 100 InstrumentLevel 0 0.8]}
+
+    it "refuses any other controller, and what a control lacks or gets wrong" $ do
+        let with line = tone ++ ladder ++ steady ++ ["[controls]", line]
+            level = " = { setting = 'level', from = 0.0, to = 0.8 }"
+        forM_ ["cc128", "cc07", "cc074", "CC74", "cc", "cc-1", "74", "cc1000"] $ \name -> refuses (with (name ++ level)) ("controls." ++ name) "is not a known field"
+        refuses (with "cc74 = { setting = 'level', from = 0, to = 1, curve = 2 }") "controls.cc74.curve" "is not a known field"
+        refuses (with "cc74 = { from = 0, to = 1 }") "controls.cc74.setting" "is required"
+        refuses (with "cc74 = { setting = 'level', to = 1 }") "controls.cc74.from" "is required"
+        refuses (with "cc74 = { setting = 'level', from = 1 }") "controls.cc74.to" "is required"
+        refuses (with "cc74 = 'filter.cutoff'") "controls.cc74" "must be a table (found string)"
+        refuses (["controls = 1"] ++ tone ++ steady) "controls" "must be a table (found integer)"
+        refuses (with "cc74 = { setting = 1, from = 0, to = 1 }") "controls.cc74.setting" "must be a string (found integer)"
+        forM_ ["filter.cutoff", "cutoff_hz", "Level", "pan", ""] $ \name ->
+            refuses (with ("cc74 = { setting = '" ++ name ++ "', from = 0, to = 1 }")) "controls.cc74.setting"
+                ("must be \"filter.cutoff_hz\" or \"level\" (found " ++ show name ++ ")")
+        load (with ("cc74" ++ level) ++ ["cc74" ++ level]) >>= (`fails` (Just 13, Nothing, "cc74 is defined more than once"))
+
+    it "refuses two controllers for one setting, and a cutoff without a filter" $ do
+        let control setting = " = { setting = '" ++ setting ++ "', from = 1, to = 1 }"
+            bright = " = { setting = 'filter.cutoff_hz', from = 100, to = 200 }"
+        refuses (tone ++ steady ++ ["[controls]", "cc9" ++ control "level", "cc10" ++ control "level"]) "controls.cc10.setting" "is already moved by cc9"
+        refuses (tone ++ ladder ++ steady ++ ["[controls]", "cc74" ++ bright, "cc1" ++ bright]) "controls.cc74.setting" "is already moved by cc1"
+        refuses (tone ++ steady ++ ["[controls]", "cc74" ++ bright]) "controls.cc74.setting" "needs a [filter]"
 
     it "reads either mode" $
         forM_ [("poly", Poly), ("mono", Mono)] $ \(name, mode) ->

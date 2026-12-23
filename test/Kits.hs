@@ -4,9 +4,10 @@ import Akous
 import Control.Monad (forM, forM_)
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
-import Data.List (permutations, sort, stripPrefix)
+import Data.List (permutations, sort, sortOn, stripPrefix)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64, Word8)
+import Controls (asks, controlled, course)
 import InstrumentFiles (above, below, decimal, notFinite)
 import Mono (seat, sidesFrom)
 import SampleFiles (le, pcm16, sampleLines, shared, wav)
@@ -84,11 +85,11 @@ recordings = concatMap (concatMap sampleTakes . instrumentSamples . channelInstr
 -- Small drums, as files and as they are in Haskell.
 drums :: [(String, [String], Instrument)]
 drums =
-    [ ("kick", ["[[oscillator]]", "waveform = 'sine'", "footage = 16"] ++ shape 0 90 0 90, Instrument [Oscillator Sine 16 0 1 0] [] [] Nothing (Envelope 0 90 0 90) 0 1 0 Poly)
-    , ("snare", ["drive = 0.3", "pan = 0.2", "[[noise]]", "color = 'white'", "level = 0.5"] ++ shape 0 60 0 60, Instrument [] [Noise White 0.5] [] Nothing (Envelope 0 60 0 60) 0.3 1 0.2 Poly)
-    , ("hat-closed", ["[[noise]]", "color = 'white'", "level = 0.4"] ++ shape 0 0 1 20, Instrument [] [Noise White 0.4] [] Nothing (Envelope 0 0 1 20) 0 1 0 Poly)
-    , ("hat-open", ["[[noise]]", "color = 'pink'", "level = 0.4"] ++ shape 0 0 1 400, Instrument [] [Noise Pink 0.4] [] Nothing (Envelope 0 0 1 400) 0 1 0 Poly)
-    , ("tom", ["mode = 'mono'", "[[oscillator]]", "waveform = 'saw'", "level = 0.5"] ++ shape 1 0 1 200, Instrument [Oscillator Saw 8 0 0.5 0] [] [] Nothing (Envelope 1 0 1 200) 0 1 0 Mono) ]
+    [ ("kick", ["[[oscillator]]", "waveform = 'sine'", "footage = 16"] ++ shape 0 90 0 90, Instrument [Oscillator Sine 16 0 1 0] [] [] Nothing (Envelope 0 90 0 90) 0 1 0 Poly [])
+    , ("snare", ["drive = 0.3", "pan = 0.2", "[[noise]]", "color = 'white'", "level = 0.5"] ++ shape 0 60 0 60, Instrument [] [Noise White 0.5] [] Nothing (Envelope 0 60 0 60) 0.3 1 0.2 Poly [])
+    , ("hat-closed", ["[[noise]]", "color = 'white'", "level = 0.4"] ++ shape 0 0 1 20, Instrument [] [Noise White 0.4] [] Nothing (Envelope 0 0 1 20) 0 1 0 Poly [])
+    , ("hat-open", ["[[noise]]", "color = 'pink'", "level = 0.4"] ++ shape 0 0 1 400, Instrument [] [Noise Pink 0.4] [] Nothing (Envelope 0 0 1 400) 0 1 0 Poly [])
+    , ("tom", ["mode = 'mono'", "[[oscillator]]", "waveform = 'saw'", "level = 0.5"] ++ shape 1 0 1 200, Instrument [Oscillator Saw 8 0 0.5 0] [] [] Nothing (Envelope 1 0 1 200) 0 1 0 Mono []) ]
   where
     shape :: Int -> Int -> Int -> Int -> [String]
     shape a d s r = ["[envelope]", "attack_ms = " ++ show a, "decay_ms = " ++ show d, "sustain = " ++ show s, "release_ms = " ++ show r]
@@ -107,6 +108,12 @@ groove =
     [ (0, True, 36), (0, True, 42), (1000, False, 42), (1000, True, 46), (1500, False, 46), (3000, True, 42), (3000, True, 38), (3750, False, 36)
     , (3750, True, 40), (4000, True, 46), (4500, True, 40), (4500, False, 42), (5500, True, 42), (5500, False, 40), (5750, False, 38), (7250, False, 40)
     , (7250, False, 42), (7300, True, 46), (7300, True, 42), (9000, False, 46), (9000, False, 46), (9500, False, 42) ]
+
+-- Still there, so that the others keep their noise.
+silenced :: Event -> Event
+silenced event = case eventAction event of
+    NoteOn key _ -> event {eventAction = NoteOn key 0}
+    _ -> event
 
 onChannel :: (Int -> Int) -> [(Word64, Played)]
 onChannel channelOf = [(frame, (if starts then Hit else Lift) (channelOf key) key) | (frame, starts, key) <- groove]
@@ -315,6 +322,34 @@ spec = do
             [one, other] <- mapM (`playing` 2000) [found, still]
             any (/= 0) one `shouldBe` True
             (one == other) `shouldBe` True
+
+        it "move each entry by a controller of the channel, as the entry's instrument has it" $ withDrums $ \directory -> do
+            -- The two hats have the controls, in opposite directions, and the kick has none.
+            let falling = Control 11 InstrumentLevel 1 0.2
+                rising = Control 11 InstrumentLevel 0.1 0.9
+                hats = [("hat-closed", falling), ("hat-open", rising)]
+                changes = [(1000, 90), (2000, 127), (6000, 5)]
+                notes = [(0, Hit 10 36), (0, Hit 10 42), (0, Hit 10 46), (3000, Hit 10 36), (5000, Hit 10 46), (7000, Lift 10 42)]
+            forM_ hats $ \(name, Control controller _ from to) -> do
+                let (_, file, _) = head' [found | found@(name', _, _) <- drums, name' == name]
+                put (directory </> name ++ ".toml") (file ++ ["[controls]", "cc" ++ show controller ++ " = { setting = 'level', from = " ++ show from ++ ", to = " ++ show to ++ " }"])
+            kit directory ["C1 = { instrument = 'kick.toml', level = 0.3 }", "'F#1' = { instrument = 'hat-closed.toml', level = 0.3 }", "'A#1' = { instrument = 'hat-open.toml', level = 0.3 }"]
+            score directory (sortOn fst (notes ++ [(frame, Turn 10 11 value) | (frame, value) <- changes]))
+            found <- musicIn directory
+            map channelInstrument (musicChannels found) `shouldBe` [drum "kick", controlled [falling] (drum "hat-closed"), controlled [rising] (drum "hat-open")]
+            output <- playing found {musicBus = quiet} 9000
+            -- Each entry by itself with nothing that moves, times its line.
+            parts <- forM (zip [1 ..] [Nothing, Just falling, Just rising]) $ \(place, control) -> do
+                alone <- playing found
+                    { musicBus = quiet
+                    , musicChannels = [channel {channelInstrument = controlled [] (channelInstrument channel)} | channel <- musicChannels found]
+                    , musicEvents = [ if eventChannel event == place then event else silenced event | event <- musicEvents found] } 9000
+                let line = case control of
+                        Nothing -> replicate 9000 1
+                        Just moving -> take 9000 (course 48000 InstrumentLevel 1 [(frame, asks moving value) | (frame, value) <- changes])
+                pure (zipWith (*) (concatMap (\x -> [x, x]) line) (map realToFrac alone))
+            let expected = foldr1 (zipWith (+)) parts :: [Double]
+            maximum (zipWith (\a b -> abs (realToFrac a - b)) output expected) `shouldSatisfy` (< 1e-6 * maximum (map abs expected))
 
     describe "a choke name" $
         it "belongs to its kit and its channel" $ withDrums $ \directory -> do

@@ -98,6 +98,7 @@ guitar count = Instrument
     , instrumentLevel = 1
     , instrumentPan = 0
     , instrumentMode = Poly
+    , instrumentControls = []
     }
   where
     pans | count == 1 = [0]
@@ -117,6 +118,7 @@ drone = Instrument
     , instrumentLevel = 0.8
     , instrumentPan = 0
     , instrumentMode = Poly
+    , instrumentControls = []
     }
 
 -- | Dry pick strikes over the wall.
@@ -131,7 +133,7 @@ pieceEffects = Effects
     }
   where
     strike = Instrument [] [] [Sample 64 True (0, 127) (0, 127) 1 [0] Nothing [strikeTake n (frequencyOf 64) | n <- [1, 2, 3]]]
-        Nothing (Envelope 0 0 1 10) 0 1 0 Poly
+        Nothing (Envelope 0 0 1 10) 0 1 0 Poly []
 
 renderPiece :: Options -> IO (Either RenderError Rendering)
 renderPiece options = render settings (pieceMusic options) pieceEffects

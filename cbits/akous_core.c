@@ -1,6 +1,7 @@
 #include "akous_core.h"
 #include "akous_mix.h"
 #include "akous_sample.h"
+#include "akous_setting.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -63,8 +64,12 @@ typedef struct {
     Noise *noises;
     Sample *samples;
     Envelope amplitude, filter_envelope;
-    double drive, left, right;
-    double cutoff, resonance, envelope_octaves, velocity_octaves, filter_gain;
+    double drive, resonance, envelope_octaves, velocity_octaves;
+    Setting level, cutoff;
+    /* The gains of its pan, and those of its place. */
+    double pan[2], place[2];
+    /* These follow the level and the cutoff. */
+    double left, right, filter_gain;
     size_t group;
     double sum_left, sum_right;
     /* Used in preparation: the last note to start in the cut group that is numbered
@@ -140,12 +145,15 @@ struct AkousCore {
     uint64_t span;
     /* The 5 ms that a cut takes, in frames and not rounded. */
     double cut_length;
+    /* The 50 ms that a setting takes to move, in the same way. */
+    double move_length;
     size_t instrument_count, music_instrument_count, group_count;
     size_t event_count, next_event, trigger_count, next_trigger;
     Instrument *instruments;
     Group *groups;
     Event *events;
     Trigger *triggers;
+    Change *changes;
     Pool music, effects;
     MusicBus bus;
     double effects_level;
@@ -199,7 +207,8 @@ static double *make_tables(int square)
 AkousCore *akous_create(unsigned rate, uint64_t seed,
                         size_t voice_count, size_t effect_voice_count,
                         size_t music_instrument_count, size_t effect_instrument_count,
-                        size_t group_count, size_t event_count, size_t trigger_count)
+                        size_t group_count, size_t event_count, size_t trigger_count,
+                        size_t change_count)
 {
     AkousCore *core = calloc(1, sizeof(*core));
     if (!core)
@@ -207,6 +216,7 @@ AkousCore *akous_create(unsigned rate, uint64_t seed,
     core->rate = rate;
     core->span = rate / 200 + (rate % 200 != 0);
     core->cut_length = rate / 200.0;
+    core->move_length = rate / 20.0;
     core->seed = seed;
     core->music.count = voice_count;
     core->effects.count = effect_voice_count;
@@ -221,11 +231,13 @@ AkousCore *akous_create(unsigned rate, uint64_t seed,
     core->groups = calloc(group_count, sizeof(Group));
     core->events = calloc(event_count, sizeof(Event));
     core->triggers = calloc(trigger_count, sizeof(Trigger));
+    core->changes = calloc(change_count, sizeof(Change));
     if (!core->music.voices || !core->effects.voices
         || (core->instrument_count && !core->instruments)
         || (group_count && !core->groups)
         || (event_count && !core->events)
-        || (trigger_count && !core->triggers)) {
+        || (trigger_count && !core->triggers)
+        || (change_count && !core->changes)) {
         akous_destroy(core);
         return NULL;
     }
@@ -281,10 +293,17 @@ void akous_destroy(AkousCore *core)
     free(core->groups);
     free(core->events);
     free(core->triggers);
+    free(core->changes);
     free(core->saw_tables);
     free(core->square_tables);
     free(core->kernel);
     free(core);
+}
+
+static void apply_level(Instrument *patch)
+{
+    patch->left = patch->level.value * patch->pan[0] * patch->place[0];
+    patch->right = patch->level.value * patch->pan[1] * patch->place[1];
 }
 
 int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
@@ -300,7 +319,10 @@ int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
     instrument->samples = calloc(samples, sizeof(Sample));
     instrument->cut_group = cut_group;
     instrument->drive = drive;
-    balance(level, pan, &instrument->left, &instrument->right);
+    akous_setting_prepare(&instrument->level, level, 0);
+    balance(1.0, pan, &instrument->pan[0], &instrument->pan[1]);
+    instrument->place[0] = instrument->place[1] = 1.0;
+    apply_level(instrument);
     return (!oscillators || instrument->oscillators) && (!noises || instrument->noises)
         && (!samples || instrument->samples);
 }
@@ -308,10 +330,8 @@ int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
 void akous_place(AkousCore *core, size_t instrument, double level, double pan)
 {
     Instrument *patch = &core->instruments[instrument];
-    double left, right;
-    balance(level, pan, &left, &right);
-    patch->left *= left;
-    patch->right *= right;
+    balance(level, pan, &patch->place[0], &patch->place[1]);
+    apply_level(patch);
 }
 
 int akous_oscillator(AkousCore *core, size_t instrument, size_t index,
@@ -408,17 +428,43 @@ static double filter_gain(double cutoff, unsigned rate)
     return g / (1.0 + g);
 }
 
+static void apply_cutoff(const AkousCore *core, Instrument *patch)
+{
+    patch->filter_gain = filter_gain(patch->cutoff.value, core->rate);
+}
+
 void akous_filter(AkousCore *core, size_t instrument, double cutoff,
                   double resonance, double envelope_octaves, double velocity_octaves)
 {
     Instrument *patch = &core->instruments[instrument];
-    patch->cutoff = cutoff;
+    akous_setting_prepare(&patch->cutoff, cutoff, 1);
     /* The linear ladder self-oscillates at feedback 4. Leave damping even
      * at the highest valid resonance so a held note reaches steady state. */
     patch->resonance = resonance * 3.8;
     patch->envelope_octaves = envelope_octaves;
     patch->velocity_octaves = velocity_octaves;
-    patch->filter_gain = filter_gain(cutoff, core->rate);
+    apply_cutoff(core, patch);
+}
+
+static Setting *setting_of(Instrument *patch, int setting)
+{
+    return setting == AKOUS_LEVEL ? &patch->level : &patch->cutoff;
+}
+
+void akous_change(AkousCore *core, size_t index, uint64_t frame, size_t instrument,
+                  int setting, double value)
+{
+    akous_setting_add(setting_of(&core->instruments[instrument], setting), core->changes,
+                      index, frame, value);
+}
+
+/* Bring the settings of an instrument to the current frame. */
+static void move_settings(const AkousCore *core, Instrument *patch)
+{
+    if (akous_setting_move(&patch->level, core->changes, core->move_length, core->frame))
+        apply_level(patch);
+    if (akous_setting_move(&patch->cutoff, core->changes, core->move_length, core->frame))
+        apply_cutoff(core, patch);
 }
 
 void akous_event(AkousCore *core, size_t index, uint64_t frame, size_t instrument,
@@ -897,14 +943,14 @@ static void voice_sample(AkousCore *core, Voice *voice, double *out_left, double
         left += sample * lane->left;
         right += sample * lane->right;
     }
-    if (patch->cutoff > 0.0) {
+    if (patch->cutoff.value > 0.0) {
         double g = patch->filter_gain;
         if (patch->envelope_octaves != 0.0 || patch->velocity_octaves != 0.0) {
             double env = envelope_level(patch->filter_envelope, voice, core->frame,
                                         voice->filter_release_level);
             double octaves = patch->envelope_octaves * env
                            + patch->velocity_octaves * voice->velocity;
-            double cutoff = patch->cutoff * exp2(octaves);
+            double cutoff = patch->cutoff.value * exp2(octaves);
             cutoff = fmax(20.0, fmin(cutoff, fmin(20000.0, core->rate * 0.49)));
             g = filter_gain(cutoff, core->rate);
         }
@@ -942,31 +988,37 @@ static void prepare_ends(AkousCore *core)
 
 /* Play the opening of every note that fades within it, to find the level the
  * note will be judged by. Every note takes its turn, so that each of these has
- * the takes it will have when played. */
+ * the takes it will have when played, and plays at its own frame, so that the cutoff
+ * moves as it will. */
 static void prepare_openings(AkousCore *core)
 {
     Voice *voice = &core->music.voices[0];
     uint64_t length = OPENING_SPANS * core->span;
     for (size_t i = 0; i < core->event_count; ++i) {
         Event *event = &core->events[i];
-        if (!event->note_on || !has_source(&core->instruments[event->instrument],
-                                           event->key, event->velocity))
+        Instrument *patch = &core->instruments[event->instrument];
+        if (!event->note_on || !has_source(patch, event->key, event->velocity))
             continue;
-        core->frame = 0;
+        core->frame = event->frame;
         start_voice(core, voice, event->note_id, event->instrument, event->key, event->velocity);
         if (event->held >= length && event->uncut >= length)
             continue;
-        for (; core->frame < length; ++core->frame) {
+        move_settings(core, patch);
+        /* The next note may start before this opening ends. */
+        const Instrument before = *patch;
+        for (uint64_t age = 0; age < length; ++age, ++core->frame) {
             double left, right;
-            if (core->frame == event->held)
+            move_settings(core, patch);
+            if (age == event->held)
                 release_voice(core, voice);
-            if (core->frame == event->uncut)
+            if (age == event->uncut)
                 cut_voice(core, voice);
             free_finished(core, &core->music);
             if (!voice->note_id)
                 break;
             voice_sample(core, voice, &left, &right);
         }
+        *patch = before;
         latest_peak(voice, &event->opening[0], &event->opening[1]);
     }
     core->frame = 0;
@@ -975,6 +1027,10 @@ static void prepare_openings(AkousCore *core)
         Instrument *patch = &core->instruments[i];
         for (size_t s = 0; s < patch->sample_count; ++s)
             memset(patch->samples[s].turns, 0, sizeof(patch->samples[s].turns));
+        akous_setting_rewind(&patch->level);
+        akous_setting_rewind(&patch->cutoff);
+        apply_level(patch);
+        apply_cutoff(core, patch);
     }
 }
 
@@ -1083,6 +1139,8 @@ static float clamp_output(AkousCore *core, double sample)
 void akous_render(AkousCore *core, size_t frames, float *output)
 {
     for (size_t f = 0; f < frames; ++f, ++core->frame) {
+        for (size_t i = 0; i < core->music_instrument_count; ++i)
+            move_settings(core, &core->instruments[i]);
         free_finished(core, &core->music);
         while (core->next_event < core->event_count
                && core->events[core->next_event].frame == core->frame) {
@@ -1117,6 +1175,11 @@ void akous_render(AkousCore *core, size_t frames, float *output)
         output[2 * f] = clamp_output(core, music_left + effects_left);
         output[2 * f + 1] = clamp_output(core, music_right + effects_right);
     }
+}
+
+double akous_setting(const AkousCore *core, size_t instrument, int setting)
+{
+    return setting_of(&core->instruments[instrument], setting)->value;
 }
 
 int akous_clamped(const AkousCore *core)

@@ -46,7 +46,7 @@ steady = ["[envelope]", "attack_ms = 0", "decay_ms = 0", "sustain = 1", "release
 tone = ["[[oscillator]]", "waveform = 'sine'"] ++ steady
 
 toneValue :: Instrument
-toneValue = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing (Envelope 0 0 1 0) 0 1 0 Poly
+toneValue = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing (Envelope 0 0 1 0) 0 1 0 Poly []
 
 -- A tone at some level, so that instruments can be told apart.
 levelled :: Double -> ([String], Instrument)
@@ -263,9 +263,9 @@ spec = do
                     , "compress = { threshold_db = -24, ratio = 4, attack_ms = 5, release_ms = 250 }"
                     , "reverb = { amount = 0.35, decay_seconds = 4.5 }" ] >>= loaded >>= musicAt 48000
                 let drone = Instrument [Oscillator Saw 16 (-4) 0.5 (-0.6)] [Noise Pink 0.08] []
-                        (Just (LadderFilter 240 0.35 (Envelope 0 0 1 0) 0 0)) (Envelope 40 0 1 90) 0 1 0 Poly
-                    chord = Instrument [] [] [Sample 45 False (45, 45) (0, 127) 1 [-1, 0.2, 1] Nothing (map (recorded . fst) takes)] Nothing (Envelope 0 0 1 400) 0 1 0 Poly
-                    bass = Instrument [Oscillator Square 16 0 0.8 0] [] [] Nothing (Envelope 0 0 1 0) 0.2 1 0 Poly
+                        (Just (LadderFilter 240 0.35 (Envelope 0 0 1 0) 0 0)) (Envelope 40 0 1 90) 0 1 0 Poly []
+                    chord = Instrument [] [] [Sample 45 False (45, 45) (0, 127) 1 [-1, 0.2, 1] Nothing (map (recorded . fst) takes)] Nothing (Envelope 0 0 1 400) 0 1 0 Poly []
+                    bass = Instrument [Oscillator Square 16 0 0.8 0] [] [] Nothing (Envelope 0 0 1 0) 0.2 1 0 Poly []
                     wanted = Music [seat drone (Just 1), seat chord (Just 1), seat bass Nothing]
                         [Group (Just 0.3) (Just (Compressor (-24) 4 5 250)) (Just (Reverb 0.35 4.5))]
                         [ Event 0 1 (NoteOn 45 100), Event 10000 2 (NoteOn 45 110), Event 15000 3 (NoteOn 33 90), Event 15500 1 (NoteOff 45)
