@@ -64,8 +64,8 @@ notes → voices → instrument → group → music bus ─┐
 effects → voices ───────────────→ effects bus ───┘
 ```
 
-- **Voice:** one sounding note, with its own oscillators or samples, filter and
-  envelope.
+- **Voice:** one sounding note, with its own oscillators or samples, formants, filter
+  and envelope.
 - **Instrument:** its notes added together, then optional drive, level and pan.
   Drive is for synthesized instruments. It comes after the notes are summed, as
   it would in an amplifier. Recorded guitar already carries the sound of its own
@@ -86,10 +86,10 @@ note already fading, then the oldest. When effects run out, the new one is
 skipped.
 
 Each fading note is judged by itself, by the highest level it has played in
-about the last 25 ms, after its filter and drive and at its current envelope, and
-at the level of its instrument at that frame.
+about the last 25 ms, after its formants, filter and drive and at its current envelope,
+and at the level of its instrument at that frame.
 In a note's first 25 ms this is an estimate, because the note has not shown its
-level yet. The estimate accounts for the filter, with its cutoff as the score will
+level yet. The estimate accounts for the formants and the filter, with its cutoff as the score will
 move it, but may still misjudge some notes.
 
 A note that a mono instrument or a choke cuts (section 3) counts as fading from the frame of
@@ -99,7 +99,7 @@ freed its voice.
 
 ## 3. Instrument files
 
-Instruments are TOML. The signal path is fixed: sources, filter, envelope,
+Instruments are TOML. The signal path is fixed: sources, formants, filter, envelope,
 drive. There is no patch-cable graph. Idou had one and it took over the project.
 
 ### Fields
@@ -130,6 +130,9 @@ These can be read today:
 | a loop | `start_ms` | zero or more | required |
 | | `end_ms` | zero or more, after `start_ms` | required |
 | | `crossfade_ms` | from zero to the shorter of `start_ms` and the loop | 0 |
+| `[[formant]]` | `hz` | 20 to 20000 | required |
+| | `q` | 0.1 to 100 | required |
+| | `gain` | 0 to 8 | 1 |
 | `[filter]` | `kind` | `"ladder"` | required |
 | | `cutoff_hz` | 20 to 20000 | required |
 | | `resonance` | 0 to 1 | 0 |
@@ -145,7 +148,8 @@ These can be read today:
 | | `from`, `to` | what the setting can be | required |
 
 - An instrument needs at least one source, an `[[oscillator]]`, a `[[noise]]` or a
-  `[[sample]]`, and an `[envelope]`. The filter is optional.
+  `[[sample]]`, and an `[envelope]`. Formants and the filter are optional, and are not
+  sources.
 - A `"poly"` instrument plays its notes over each other. A `"mono"` one plays one
   note at a time: when a note starts, every other note of the instrument is cut,
   held or not. A cut note fades to nothing in a straight line over 5 ms, on top of
@@ -154,6 +158,12 @@ These can be read today:
 - A note with no source cuts nothing, and nor does an effect that is
   skipped. Two channels with the same mono instrument do not cut each other, and
   neither do music and effects.
+- Formants are resonances that stay in place while the melody moves. Each is a band-pass
+  filter over the sum of a note's sources: a steady tone at `hz` comes through at
+  `gain`, and a higher `q` lets less through beside it. The note is then the sum of what
+  they let through, before the filter, the envelope and the drive, and nothing of the
+  sound from before them is left. A note ends when it would without them, even if they
+  would still ring.
 - A filter's `envelope` has the same four fields, all required. It can be left
   out only when `envelope_octaves` is zero.
 - A note name is a letter from A to G, an optional `#` or `b`, and an octave. C3
@@ -209,11 +219,8 @@ These can be read today:
 - Errors name the file and the field, with entries in a list counted from one:
   `bass.toml: oscillator 2: waveform: is required`. Broken TOML gives its line. An
   error in a take also names the WAV file.
-- Limits that depend on the sample rate are checked when rendering. The cutoff,
-  for example, must be below half the rate.
-
-The examples below also show a field that is still to come, `[[formant]]`.
-Until it is built it is refused like any unknown field.
+- Limits that depend on the sample rate are checked when rendering. The cutoff and the
+  `hz` of a formant, for example, must be below half the rate.
 
 ### Drone
 
@@ -281,15 +288,44 @@ release_ms = 60
 
 ### Pad and choir
 
-A pad uses the fields above with slow envelopes and wide detuned oscillators.
-A choir adds `[[formant]]` entries, the fixed resonances that give Alternatim's
-choir its vowels:
+A pad has slow envelopes and wide detuned oscillators. A choir is a pad with
+`[[formant]]` entries, the fixed resonances that give Alternatim's choir its vowels:
 
 ```toml
+[[oscillator]]
+waveform = "saw"
+footage = 8
+detune_cents = -7.0
+level = 0.4
+pan = -0.7
+
+[[oscillator]]
+waveform = "saw"
+footage = 8
+detune_cents = 6.0
+level = 0.4
+pan = 0.7
+
 [[formant]]
 hz = 420
 q = 4.2
 gain = 2.1
+
+[[formant]]
+hz = 820
+q = 6.5
+gain = 1.45
+
+[[formant]]
+hz = 2300
+q = 8.0
+gain = 0.65
+
+[envelope]
+attack_ms = 700
+decay_ms = 0
+sustain = 1.0
+release_ms = 1600
 ```
 
 ### Guitar chords
