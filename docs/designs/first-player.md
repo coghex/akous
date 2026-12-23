@@ -574,10 +574,13 @@ Of these, `loadTrack` exists today.
 a few milliseconds later. A prepared track can be played any number of times.
 
 The other requests only join a queue and return. A worker in Haskell carries them out in order:
-it makes the performance that a `play` or `seek` needs, and hands each one to the audio thread.
+it makes the performance that a `play`, a `seek` or a `resume` after a stop needs, and hands
+each one to the audio thread.
 
 - `play` starts a track from its beginning, in place of what is playing. `seek` goes to a
-  time in seconds and keeps playing, or stays paused. `stop` ends the music.
+  time in seconds and keeps playing, or stays paused or stopped.
+- `stop` ends the music and goes back to the beginning of the track, which stays the current
+  one. A `seek` then moves its position in silence, and `resume` plays from there.
 - Music that is stopped, or that `play` or `seek` replaces, fades out over 50 ms. The new
   music starts at the same time.
 - `setMusicLevel` is the volume of the music, from 0 to 1. It comes after the music bus and
@@ -619,9 +622,9 @@ Space Play/Pause   s Stop   r/F −/+10s   p Restart   R Repeat
 | `h`, `←` | Close a folder, or go back to the tracks |
 | `Esc` | Go back to the tracks |
 | `Enter` | Open or close a folder, or play a track |
-| `Space` | Pause or resume. With nothing playing, play the current or highlighted track |
-| `s` | Stop |
-| `r`, `F` | Go back or forward 10 seconds |
+| `Space` | Pause or go on, also after a stop. A finished track plays again, and without a current track the highlighted one plays |
+| `s` | Stop, and go back to the beginning |
+| `r`, `F` | Go back or forward 10 seconds, also when paused or stopped |
 | `p` | Play the current track from its beginning |
 | `R` | Repeat the track when it finishes, or not |
 | `-`, `+` | In the details, with Level highlighted, change it by 5 percentage points |
