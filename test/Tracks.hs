@@ -1,9 +1,9 @@
 module Tracks (spec) where
 
 import Akous
-import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, tryTakeMVar)
+import Control.Concurrent (forkIO, newEmptyMVar, isEmptyMVar, putMVar, takeMVar, tryTakeMVar)
 import Control.Exception (bracket_, displayException)
-import Control.Monad (filterM, forM, forM_, unless, when)
+import Control.Monad (forM, forM_, unless, when)
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
 import Data.Char (toUpper)
@@ -22,6 +22,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath (dropExtension, takeFileName, (</>))
 import System.Info (os)
 import System.IO (IOMode (ReadWriteMode), withBinaryFile)
+import System.IO.Error (catchIOError)
 import System.Process (callProcess, readProcess, readProcessWithExitCode)
 import System.Timeout (timeout)
 import Temporary (inTemporaryDirectory)
@@ -784,16 +785,17 @@ spec = do
                         when (from /= directory) $ put (directory </> "chord.wav") (sampleLines [from </> one])
                         failsWith directory ["render", directory </> "track.wav", to </> two] refused
                 write "." (drop 4 names)
-                -- The last is the same name with its accent as a character of its own.
-                -- Whether that and another case name the same file depends on the disk.
-                spelled <- filterM (doesFileExist . (directory </>)) (map shouted names ++ ["ke\x301.wav"])
-                when (os == "darwin") $ length spelled `shouldBe` length names + 1
+                -- Whether another letter case names the same file, and an accent that
+                -- is a character of its own, is for the disk to say.
+                caseless <- doesFileExist (directory </> "TAKE.wav")
+                accents <- doesFileExist (directory </> "ke\x301.wav")
+                let spelled = [shouted name | caseless, name <- names] ++ ["ke\x301.wav" | accents]
                 forM_ (names ++ spelled ++ ["link.wav"]) $ \name ->
                     failsWith directory ["render", directory </> "track.wav", other </> name] refused
                 forM_ (names ++ spelled) $ \name ->
                     failsWith directory ["render", other </> "track.wav", directory </> name] refused
                 -- And where the files themselves name each other that way.
-                write other (filter (`notElem` ["ke\x301.wav"]) (if length spelled > 1 then map shouted (drop 4 names) else drop 4 names))
+                write other (if caseless then map shouted (drop 4 names) else drop 4 names)
                 forM_ names $ \name ->
                     failsWith directory ["render", directory </> "track.wav", directory </> name] refused
 
@@ -843,7 +845,7 @@ spec = do
         it "replaces a link and not the file it leads to, and gives the file the usual permissions" $ withFiles $ \directory -> do
             put (directory </> "track.toml") ("tail_seconds = 0" : smallest)
             Bytes.writeFile (directory </> "precious.wav") (Text.pack "old")
-            forM_ ["precious.wav", "nowhere.wav"] $ \target -> do
+            forM_ ["precious.wav", "nowhere.wav", "/dev/null"] $ \target -> do
                 createFileLink target (directory </> "out.wav")
                 (code, _, problems) <- akous ("render" : rendered directory)
                 (code, problems) `shouldBe` (ExitSuccess, "")
@@ -864,11 +866,6 @@ spec = do
             (code, output, problems) <- unchanged directory $ running "sh"
                 (["-c", "trap '' XFSZ; ulimit -f 100; exec akous \"$@\"", "sh", "render"] ++ rendered directory)
             (code, output, problems) `shouldBe` (ExitFailure 1, "", "akous: cannot write OUTPUT: permission denied (File too large)\n")
-            -- A directory in its place, which only the rename finds.
-            createDirectory (directory </> "folder.wav")
-            Bytes.writeFile (directory </> "folder.wav" </> "kept") (Text.pack "old")
-            failsWith directory ["render", directory </> "track.toml", directory </> "folder.wav"]
-                "akous: cannot write OUTPUT: inappropriate type (is a directory)"
             -- And a directory where nothing can be made.
             createDirectory (directory </> "locked")
             Bytes.writeFile (directory </> "locked" </> "out.wav") (Text.pack "old")
@@ -878,6 +875,55 @@ spec = do
                 canWrite <- writable <$> getPermissions (directory </> "locked")
                 unless canWrite $ failsWith directory ["render", directory </> "track.toml", directory </> "locked" </> "out.wav"]
                     "akous: cannot write OUTPUT: permission denied (Permission denied)"
+
+        it "leaves nothing behind when only the rename fails" $ withFiles $ \directory -> do
+            put (directory </> "track.toml") ("tail_seconds = 60" : smallest)
+            let folder = directory </> "out.wav"
+                usual = ["score.mid", "tone.toml", "track.toml"]
+                -- A folder takes the place of OUTPUT while the file is written.
+                attempt :: Int -> IO ()
+                attempt left = do
+                    done <- newEmptyMVar
+                    _ <- forkIO (akous ["render", directory </> "track.toml", folder] >>= putMVar done)
+                    let waiting = do
+                            names <- listDirectory directory
+                            running' <- isEmptyMVar done
+                            when (running' && not (any (isSuffixOf ".tmp") names)) waiting
+                    waiting
+                    made <- (True <$ createDirectory folder) `catchIOError` const (pure False)
+                    result <- takeMVar done
+                    names <- sort . filter (`notElem` usual) <$> listDirectory directory
+                    if made then (result, names) `shouldBe`
+                            ((ExitFailure 1, "", "akous: cannot write OUTPUT: inappropriate type (is a directory)\n"), ["out.wav"])
+                        else do
+                            left `shouldSatisfy` (> 1)
+                            removeFile folder
+                            attempt (left - 1)
+            timeout 100000000 (attempt 5) >>= maybe (expectationFailure "Still running") pure
+            listDirectory folder >>= (`shouldBe` [])
+
+        it "refuses a folder and any link to one, before it renders" $ withFiles $ \directory -> do
+            createDirectory (directory </> "assets")
+            createDirectory (directory </> "empty")
+            createDirectory (directory </> "plain.wav")
+            Bytes.writeFile (directory </> "plain.wav" </> "kept") (Text.pack "old")
+            forM_ [("assets", "assets.wav"), ("assets.wav", "twice.wav"), ("empty", "other.wav"), ("..", "assets/up.wav")] $ \(target, name) ->
+                createDirectoryLink target (directory </> name)
+            -- Only render finds what is wrong with this track.
+            let wall from = ["score = '" ++ from </> "score.mid'", "[channels]", "1 = { instrument = '" ++ from </> "chord.toml' }"
+                    , "[music]", "compress = { threshold_db = 0, ratio = 1, attack_ms = 1.7e308, release_ms = 0 }"]
+            put (directory </> "assets" </> "track.toml") (wall ".")
+            put (directory </> "assets" </> "through.toml") (wall "../twice.wav")
+            putBytes (directory </> "assets" </> "score.mid") halfSecond
+            put (directory </> "assets" </> "chord.toml") (sampleLines ["take.wav"])
+            Bytes.writeFile (directory </> "assets" </> "take.wav") (wav pcm16 (le 2 5))
+            others <- otherPaths directory
+            forM_ ["assets/track.toml", "assets.wav/track.toml", "twice.wav/track.toml", "assets/through.toml"] $ \path ->
+                forM_ [from </> name | from <- directory : others, name <- ["assets.wav", "twice.wav", "other.wav", "assets/up.wav", "plain.wav"]] $ \output ->
+                    failsWith directory ["render", directory </> path, output] "akous: OUTPUT is a folder, or a link to one"
+            -- The same track with an output that is no folder gets as far as render.
+            failsWith directory ["render", directory </> "assets.wav/track.toml", directory </> "assets.wav/out.wav"]
+                "akous: cannot render the track: musicCompressor.compressorAttackMs"
 
         it "prints an error whatever the terminal can show" $ withFiles $ \directory -> do
             put (directory </> "track.toml") ("score = 'n\xf6.mid'" : drop 1 smallest)

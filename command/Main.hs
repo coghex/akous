@@ -8,7 +8,7 @@ import Data.List (isSuffixOf)
 import GHC.IO.Exception (IOException (..))
 import Report (report)
 import Replacing (replacesOneOf)
-import System.Directory (removeFile, renameFile)
+import System.Directory (doesDirectoryExist, removeFile, renameFile)
 import System.Environment (getArgs)
 import System.Exit (die)
 import System.FilePath (takeDirectory)
@@ -44,6 +44,9 @@ settings = RenderSettings {sampleRate = 48000, voiceCount = 64, effectVoiceCount
 renderTrack :: FilePath -> FilePath -> IO String
 renderTrack path output = do
     track <- loadTrack path >>= either (failure . displayException) pure
+    -- A link to a folder could be on the way to an input, or to anything else.
+    folder <- doesDirectoryExist output
+    when folder $ failure "akous: OUTPUT is a folder, or a link to one"
     replaced <- writing (output `replacesOneOf` trackFiles track)
     when replaced $ failure "akous: OUTPUT is one of the files that the track was loaded from"
     (music, frames) <- rendered (trackMusic (sampleRate settings) track)
