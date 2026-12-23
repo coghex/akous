@@ -100,6 +100,11 @@ blunt the effects. The music bus instead has a fixed ceiling that leaves room
 above it for effects. A plain safety clamp guards the output, and a render
 reports if it was ever reached.
 
+While one track fades out under another, or under itself after a seek, all music together
+stays under the highest ceiling of the performances that sound, so effects keep their
+room then too. It is a plain limit on their sum, and changes nothing while one
+performance sounds alone.
+
 Voices come from two fixed pools. When music runs out, it takes the quietest
 note already fading, then the oldest. When effects run out, the new one is
 skipped.
