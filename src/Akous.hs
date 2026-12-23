@@ -1,5 +1,5 @@
--- | Read synthesized instruments from files, prepare synthesized and sampled
--- instruments, render timed notes and effects to stereo memory, and write the
+-- | Read instruments and their recordings from files, prepare synthesized and
+-- sampled instruments, render timed notes and effects to stereo memory, and write the
 -- result to a WAV file.
 --
 -- Music and effects meet only at the output. Music instruments pass through
@@ -448,10 +448,7 @@ validateInstrument rate instrument = do
     forM_ (noises instrument) (named "" . checkNoise)
     forM_ (instrumentSamples instrument) $ \sample -> do
         check "sampleKey" (sampleKey sample >= 0 && sampleKey sample <= 127)
-        range "sampleLevel" 0 1 (sampleLevel sample)
-        check "sampleLanes (none)" (not (null (sampleLanes sample)))
-        forM_ (sampleLanes sample) (range "sampleLanes" (-1) 1)
-        check "sampleTakes (none)" (not (null (sampleTakes sample)))
+        named "" (checkSample sample >> checkTakes (sampleTakes sample))
         forM_ (sampleTakes sample) $ \take' -> do
             validateRate "recordingRate" (recordingRate take')
             check "recordingAudio (empty)" (not (Vector.null (recordingAudio take')))

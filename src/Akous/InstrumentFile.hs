@@ -7,7 +7,8 @@ module Akous.InstrumentFile
     ) where
 
 import Akous.Instrument
-import Control.Exception (Exception (..), evaluate, try)
+import Akous.WavFile (readWav)
+import Control.Exception (Exception (..), evaluate, throwIO, try)
 import Control.Monad (forM_, unless, when, zipWithM)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as Bytes
@@ -17,7 +18,10 @@ import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (decodeUtf8')
+import Data.Traversable (mapAccumM)
 import GHC.IO.Exception (IOException (..))
+import System.Directory (canonicalizePath)
+import System.FilePath (takeDirectory, (</>))
 import Toml.Pretty (prettySimpleKey)
 import Toml.Semantics (SemanticError (..), Table' (..), Value' (..), semantics)
 import Toml.Semantics.Types (valueType)
@@ -39,16 +43,44 @@ instance Exception LoadError where
     displayException (LoadError file line field problem) = intercalate ": " $
         [file] ++ ["line " ++ show n | Just n <- [line]] ++ [name | Just name <- [field]] ++ [problem]
 
--- | Read an instrument file. A field that is not known, and a value that 'render'
--- would refuse at every sample rate, are errors. So are an instrument with no
--- source, and a filter with @envelope_octaves@ but no envelope.
+-- | Read an instrument file, and the WAV files that its samples name by paths
+-- relative to it. A field that is not known, and a value that 'render' would
+-- refuse at every sample rate, are errors. So are an instrument with no source, a
+-- filter with @envelope_octaves@ but no envelope, and a WAV file that cannot be
+-- used, which the error names too.
+--
+-- Recordings are mono, of 16-bit or 24-bit integers or 32-bit float, at 1 to
+-- 384000 Hz, and have at most 2^26 samples. A file named more than once is read
+-- and held once.
 loadInstrument :: FilePath -> IO (Either LoadError Instrument)
 loadInstrument path = do
     contents <- try (Bytes.readFile path)
-    evaluate (first ($ path) (first unreadable contents >>= parse >>= instrument))
+    parsed <- evaluate (first (wrong Nothing Nothing . unreadable) contents >>= parse >>= instrument)
+    either (pure . Left . ($ path)) (try . addSamples path) parsed
+
+unreadable :: IOException -> String
+unreadable err = "cannot be read: " ++ show err {ioe_location = "", ioe_filename = Nothing}
+
+-- | A sample without its takes, and the field and path of each.
+type Unread = (Sample, [(String, FilePath)])
+
+-- | Read the takes of each sample, once the rest of the file is known to be
+-- right. Throws a 'LoadError'.
+addSamples :: FilePath -> (Instrument, [Unread]) -> IO Instrument
+addSamples path (patch, unread) = do
+    (_, complete) <- mapAccumM addTakes Map.empty unread
+    pure patch {instrumentSamples = complete}
   where
-    unreadable err = wrong Nothing Nothing
-        ("cannot be read: " ++ show err {ioe_location = "", ioe_filename = Nothing})
+    addTakes known (recorded, names) =
+        fmap (\takes -> recorded {sampleTakes = takes}) <$> mapAccumM addTake known names
+    addTake known (field, name) = do
+        let file = takeDirectory path </> name
+        result <- try $ do
+            whole <- canonicalizePath file
+            fmap ((,) whole) <$> maybe (readWav file) (pure . Right) (Map.lookup whole known)
+        case either (Left . unreadable) id result of
+            Left problem -> throwIO (wrong Nothing (Just field) (file ++ ": " ++ problem) path)
+            Right (whole, recording) -> pure (Map.insert whole recording known, recording)
 
 -- | A result, or an error that lacks only the name of the file.
 type Load = Either (FilePath -> LoadError)
@@ -66,18 +98,19 @@ parse contents = do
     first (\(SemanticError at key _) -> wrong (Just (posLine at)) Nothing (keyName key ++ " is defined more than once"))
         (semantics expressions)
 
-instrument :: Table' Position -> Load Instrument
+instrument :: Table' Position -> Load (Instrument, [Unread])
 instrument contents = do
-    top <- section "" ["oscillator", "noise", "filter", "envelope", "drive", "level", "pan"] contents
+    top <- section "" ["oscillator", "noise", "sample", "filter", "envelope", "drive", "level", "pan"] contents
     sources <- entries top "oscillator" oscillator
     hiss <- entries top "noise" noise
-    when (null sources && null hiss) $
-        Left (wrong Nothing Nothing "has no source: it needs an [[oscillator]] or a [[noise]]")
+    recorded <- entries top "sample" sample
+    when (null sources && null hiss && null recorded) $
+        Left (wrong Nothing Nothing "has no source: it needs an [[oscillator]], a [[noise]] or a [[sample]]")
     filt <- optional top "filter" ladder
     amplitude <- required top "envelope" envelope
     result <- Instrument sources hiss [] filt amplitude
         <$> numberOr 0 top "drive" <*> numberOr 1 top "level" <*> numberOr 0 top "pan"
-    result <$ obey top (checkOutput result)
+    (result, recorded) <$ obey top (checkOutput result)
 
 oscillator :: String -> Value' Position -> Load Oscillator
 oscillator field value = do
@@ -94,6 +127,16 @@ noise field value = do
     result <- Noise
         <$> required entry "color" (choice [("white", White), ("pink", Pink)]) <*> numberOr 1 entry "level"
     result <$ obey entry (checkNoise result)
+
+sample :: String -> Value' Position -> Load Unread
+sample field value = do
+    entry <- table (field ++ ": ") ["key", "follow_pitch", "level", "lanes", "takes"] field value
+    result <- Sample
+        <$> required entry "key" noteKey <*> (fromMaybe False <$> optional entry "follow_pitch" boolean)
+        <*> numberOr 1 entry "level" <*> (fromMaybe [0] <$> optional entry "lanes" (list "a list of numbers" number))
+        <*> pure []
+    takes <- required entry "takes" (list "a list of file names" (\name path -> (,) name <$> string name path))
+    (result, takes) <$ obey entry (checkSample result >> checkTakes takes)
 
 ladder :: String -> Value' Position -> Load LadderFilter
 ladder field value = do
@@ -152,11 +195,14 @@ numberOr :: Double -> Section -> Text -> Load Double
 numberOr absent entry key = fromMaybe absent <$> optional entry key number
 
 entries :: Section -> Text -> Reader a -> Load [a]
-entries entry key reader = fromMaybe [] <$> optional entry key list
-  where
-    list field (List' _ values) =
-        zipWithM (\n -> reader (field ++ " " ++ show n)) [1 :: Int ..] values
-    list field value = mismatch ("a list of tables, written [[" ++ field ++ "]]") field value
+entries entry key reader =
+    fromMaybe [] <$> optional entry key (list ("a list of tables, written [[" ++ keyName key ++ "]]") reader)
+
+-- | Each value in a list is named by its position, counted from one.
+list :: String -> Reader a -> Reader [a]
+list _ reader field (List' _ values) =
+    zipWithM (\n -> reader (field ++ " " ++ show n)) [1 :: Int ..] values
+list expected _ field value = mismatch expected field value
 
 table :: String -> [Text] -> Reader Section
 table prefix known _ (Table' _ values) = section prefix known values
@@ -166,6 +212,36 @@ number :: Reader Double
 number _ (Double' _ value) = Right value
 number _ (Integer' _ value) = Right (fromInteger value)
 number field value = mismatch "a number" field value
+
+boolean :: Reader Bool
+boolean _ (Bool' _ value) = Right value
+boolean field value = mismatch "true or false" field value
+
+string :: Reader String
+string _ (Text' _ value) = Right (Text.unpack value)
+string field value = mismatch "a string" field value
+
+-- | A key by its number or its name. C3 is middle C, key 60.
+noteKey :: Reader Int
+noteKey field value = case value of
+    Integer' _ key | key >= 0 && key <= 127 -> Right (fromInteger key)
+                   | otherwise -> unknown (show key)
+    Text' _ name -> maybe (unknown (show (Text.unpack name))) Right (lookup name keyNames)
+    _ -> mismatch "a note name or a whole number" field value
+  where
+    unknown found = refuse field
+        ("must be a note from C-2 to G8 or a whole number from 0 to 127 (found " ++ found ++ ")")
+
+-- | Every name of every key. A few keys take their octave from a neighbor: B#-3
+-- is key 0.
+keyNames :: [(Text, Int)]
+keyNames =
+    [ (Text.pack (letter : sign ++ show octave), key)
+    | octave <- [-3 .. 8 :: Int]
+    , (letter, above) <- [('C', 0), ('D', 2), ('E', 4), ('F', 5), ('G', 7), ('A', 9), ('B', 11)]
+    , (sign, shift) <- [("", 0), ("#", 1), ("b", -1)]
+    , let key = 12 * (octave + 2) + above + shift
+    , key >= 0 && key <= 127 ]
 
 choice :: [(Text, a)] -> Reader a
 choice choices field (Text' _ name) = maybe (refuse field problem) Right (lookup name choices)

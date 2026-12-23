@@ -25,8 +25,8 @@ library
     import: language
     hs-source-dirs: src
     exposed-modules: Akous
-    other-modules: Akous.Audio, Akous.Instrument, Akous.InstrumentFile
-    build-depends: base >=4.22 && <4.23, bytestring, containers, text, toml-parser ^>=2.0.2, vector
+    other-modules: Akous.Audio, Akous.Instrument, Akous.InstrumentFile, Akous.WavFile
+    build-depends: base >=4.22 && <4.23, bytestring, containers, directory, filepath, text, toml-parser ^>=2.0.2, vector
     c-sources: cbits/akous_core.c, cbits/akous_mix.c, cbits/akous_sample.c
     include-dirs: cbits
     includes: akous_core.h
@@ -45,7 +45,7 @@ test-suite akous-test
     type: exitcode-stdio-1.0
     hs-source-dirs: test, first-listen
     main-is: Main.hs
-    other-modules: FirstListen, InstrumentFiles, StandIn, Temporary
+    other-modules: FirstListen, InstrumentFiles, SampleFiles, StandIn, Temporary
     ghc-options: -threaded
     build-tool-depends: akous:first-listen
     build-depends: base >=4.22 && <4.23, akous, bytestring, directory, filepath, hspec, process, vector

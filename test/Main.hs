@@ -16,6 +16,7 @@ import FirstListen
 import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32)
 import qualified InstrumentFiles
+import qualified SampleFiles
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hGetContents')
@@ -286,6 +287,8 @@ rendered config music effects blocks = render config music effects blocks >>= ei
 main :: IO ()
 main = hspec $ do
     describe "instrument files" InstrumentFiles.spec
+
+    describe "sample files" SampleFiles.spec
 
     describe "synthesized voices" $ do
         it "plays a sine at the expected pitch, footage and detune within one cent" $
@@ -1705,6 +1708,15 @@ main = hspec $ do
             peak' `shouldBe` 2
             -- Refused at the very end, so that nothing but the check runs.
             sharesTime $ render settings (plain [sampled [0] [Recording 48000 long]] []) noEffects [1] >>= refused "recordingAudio"
+
+        it "lets other threads run while it loads a long recording" $ inTemporaryDirectory $ \directory -> do
+            let path = directory </> "patch.toml"
+                bytes = 2 * 40000000
+                start = SampleFiles.wav SampleFiles.pcm16 Bytes.empty
+            Bytes.writeFile path (Text.pack (unlines (SampleFiles.sampleLines ["long.wav"])))
+            SampleFiles.sparse (directory </> "long.wav") (44 + bytes)
+                [(0, Bytes.take 40 start <> SampleFiles.le 4 bytes)]
+            sharesTime $ loadInstrument path >>= either (expectationFailure . show) (const (pure ()))
 
         it "checks every value of a long recording" $
             forM_ [0, 65535, 65536, 131071, 131072, 150000] $ \place -> do
