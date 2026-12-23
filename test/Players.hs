@@ -30,6 +30,10 @@ data Stage = Stage
     -- ^ All of them, the latest first.
     , lengths :: IORef (Map.Map Int Double)
     , nextNumber :: IORef Int
+    , meanwhile :: IORef (IO ())
+    -- ^ What goes on in the music before each answer and before each look.
+    , log' :: IORef [Either (Event Int Int) (Action Int Int)]
+    -- ^ All that has happened and was done, the latest first.
     }
 
 data Now = Now (Maybe Int) MusicState Double Double deriving (Eq, Show)
@@ -37,7 +41,7 @@ data Now = Now (Maybe Int) MusicState Double Double deriving (Eq, Show)
 onStage :: [Entry] -> (Stage -> IO a) -> IO a
 onStage found action = do
     stage <- Stage <$> newIORef (player found) <*> newIORef (Now Nothing Stopped 0 0) <*> newIORef [] <*> newIORef 1
-        <*> newIORef False <*> newIORef False <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Map.empty <*> newIORef 1
+        <*> newIORef False <*> newIORef False <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Map.empty <*> newIORef 1 <*> newIORef (pure ()) <*> newIORef []
     tick stage
     action stage
 
@@ -72,11 +76,14 @@ happens :: Stage -> Event Int Int -> IO ()
 happens stage event = do
     (next, wanted) <- (`step` event) <$> readIORef (now stage)
     writeIORef (now stage) next
+    modifyIORef' (log' stage) (Left event :)
     forM_ wanted $ \action -> do
         modifyIORef' (actions stage) (action :)
+        modifyIORef' (log' stage) (Right action :)
         case action of
-            LookAgain -> statusOf stage >>= happens stage . Looked AfterRequest
+            LookAgain -> join (readIORef (meanwhile stage)) >> statusOf stage >>= happens stage . Looked AfterRequest
             Ask request -> do
+                join (readIORef (meanwhile stage))
                 accepted <- and . take 1 <$> readIORef (room stage)
                 modifyIORef' (room stage) (drop 1)
                 when accepted $ do
@@ -758,6 +765,103 @@ spec = do
                 did stage []
             press stage [Repeat] >> finish stage >> tick stage >> did stage []
             press stage [Leave] >> did stage [Quit]
+
+        it "is of the track that the look after a level shows, and of none if that one plays" $
+            forM_ [(level', aEnds, same) | level' <- [True, False], aEnds <- [True, False], same <- [True, False]] $ \(level', aEnds, same) -> withA $ \stage -> do
+                -- B has another level than the last that was accepted. A has that one, or the same
+                -- as B, so that nothing is asked for between the look that shows A and the repeat.
+                writeIORef (room stage) [False]
+                when same (press stage [Back, Up, Open, Down, Quieter, Back, Down, Open])
+                writeIORef (room stage) []
+                press stage [Repeat, Down, Quieter, Enter]
+                writeIORef (room stage) [True, False]
+                2 <- ready stage "B" 60
+                writeIORef (actions stage) []
+                -- A look finds B at its end, as after a seek, while it still waits for its memory.
+                writeIORef (room stage) [level']
+                -- Before the answer about its level it fails.
+                once <- newIORef True
+                writeIORef (meanwhile stage) $ do
+                    first <- readIORef once
+                    writeIORef once False
+                    when first $ do
+                        writeIORef (waiting stage) []
+                        when aEnds (modifyIORef' (started stage) (\(Now track _ _ total) -> Now track Finished total total))
+                happens stage (Looked Regular (Seen (Just (2, 2)) Finished 60 60 1 []))
+                -- A's own level is asked for after that of B, and then A is repeated if it has finished.
+                did stage ([Ask (SetLevel 95)] ++ [Ask (SetLevel 100) | level', not same] ++ [again 1 "A" | level', aEnds])
+                tick stage
+                did stage ([Ask (SetLevel 95) | not level', same] ++ [again 1 "A" | not level', aEnds])
+                statusLine <$> readIORef (now stage) `shouldReturn` "Playing · A  ·  Repeat on"
+                tick stage >> did stage []
+
+        it "is only of the current track of the newest look, once at most for a regular look, in any order of things" $ do
+            counts <- forM [1 .. 4000] $ \seed -> onStage abc $ \stage -> do
+                dice <- newIORef (seed * 7919 :: Int)
+                let roll sides = do
+                        modifyIORef' dice (\n -> (n * 1103515245 + 12345) `mod` 2147483648)
+                        (\n -> n `div` 65536 `mod` sides) <$> readIORef dice
+                    -- Some requests are carried out, some plays among them fail, and time goes by.
+                    world = roll 3 >>= \chance -> when (chance == 0) $ do
+                        (requests, later) <- splitAt <$> roll 5 <*> readIORef (waiting stage)
+                        failing <- filterM (const ((== 0) <$> roll 3)) [loadedTrack track | Play _ track <- requests]
+                        writeIORef (waiting stage) requests
+                        carryOut stage failing
+                        roll 4 >>= passes stage . fromIntegral
+                        writeIORef (waiting stage) later
+                        full <- roll 4
+                        writeIORef (room stage) (replicate (if full == 0 then 2 else 0) False)
+                    end = do
+                        found <- readIORef (now stage)
+                        underWay <- (\paths -> not (null paths) && loading found /= Idle) <$> readIORef (loads stage)
+                        good <- roll 4
+                        when underWay (if good == 0 then fails stage "broken" else roll 4 >>= void . ready stage "X" . fromIntegral)
+                writeIORef (meanwhile stage) world
+                press stage [Repeat]
+                replicateM_ 120 $ roll 10 >>= \what -> case what of
+                    0 -> end
+                    1 -> world
+                    n | n < 6 -> tick stage
+                    _ -> roll (fromEnum Louder + 1) >>= \key -> press stage [toEnum key]
+                history <- reverse <$> readIORef (log' stage)
+                let check (looked, fresh, asked, repeats) entry = case entry of
+                        Left (Looked look new) -> pure (Just new, True, if look == Regular then 0 else asked, repeats)
+                        Left (Answered _ Accepted) -> pure (looked, False, asked, repeats)
+                        Right (Ask request) -> do
+                            -- Every request comes after a look at what the last one has done.
+                            (seed, fresh) `shouldBe` (seed, True)
+                            case request of
+                                Play Repeated track -> do
+                                    (seed, (\found -> (seenTrack found, seenMusic found, seenLength found > 0)) <$> looked)
+                                        `shouldBe` (seed, Just (Just (loadedName track, loadedTrack track), Finished, True))
+                                    (seed, asked) `shouldBe` (seed, 0 :: Int)
+                                    pure (looked, fresh, asked + 1, repeats + 1)
+                                _ -> pure (looked, fresh, asked, repeats)
+                        _ -> pure (looked, fresh, asked, repeats)
+                (_, _, _, repeats) <- foldM check (Nothing, True, 1, 0 :: Int) history
+                let levelsBefore = length [() | (Right (Ask (SetLevel _)), Right (Ask (Play Repeated _))) <- zip history' (drop 1 history')]
+                    history' = [Right action | Right action@(Ask _) <- history] :: [Either () (Action Int Int)]
+                pure (repeats, levelsBefore)
+            -- It has really tried that, also straight after a level.
+            (sum (map fst counts), sum (map snd counts)) `shouldSatisfy` (\(repeats, both) -> repeats > 1000 && both > 50)
+
+        it "is asked for at no other look, not even if the last regular one came to nothing" $ withA $ \stage -> do
+            press stage [Repeat] >> tick stage
+            -- The regular look saw it play, and a key takes it to its end.
+            press stage (replicate 6 Forward)
+            did stage [Ask (Seek place) | place <- [15, 25 .. 65]]
+            statusLine <$> readIORef (now stage) `shouldReturn` "Finished · A  ·  Repeat on"
+            tick stage >> did stage [again 1 "A"]
+            -- And one at which a level was refused is over with that.
+            press stage [Back, Up, Open, Down]
+            finish stage >> did stage [again 1 "A"]
+            passes stage 100
+            writeIORef (room stage) [False, False]
+            press stage [Quieter] >> tick stage
+            did stage [Ask (SetLevel 95), Ask (SetLevel 95)]
+            press stage [Forward, Quieter]
+            did stage [Ask (Seek 70), Ask (SetLevel 95), Ask (SetLevel 90)]
+            tick stage >> did stage [again 1 "A"]
 
         it "asks for the level too if that is another" $ withA $ \stage -> do
             press stage [Back, Up, Open, Down, Repeat]

@@ -71,6 +71,9 @@ data Player name prepared = Player
     , loading :: Loading
     , notice :: Maybe Notice
     , repeating :: Bool
+    , mayRepeat :: Bool
+    -- ^ A regular look had to ask for a level first. If the look after that shows a finished
+    -- track, it may be played again.
     , seen :: Seen name prepared
     -- ^ This holds the only track that the player keeps. One that can become the current one
     -- again, because a later 'Play' may still fail, is kept by the 'Akous.Akous', and comes
@@ -132,7 +135,7 @@ data Seen name prepared = Seen
 begin :: FilePath -> ([Entry], [LoadError]) -> Player name prepared
 begin place (found, problems) = Player
     { folder = place, entries = found, opened = Set.empty, row = 0, pane = Tracks, inspected = Nothing, field = Title, movedTo = 0, size = (80, 24)
-    , levels = Map.empty, known = Map.empty, loading = Idle, notice = first, repeating = False
+    , levels = Map.empty, known = Map.empty, loading = Idle, notice = first, repeating = False, mayRepeat = False
     , seen = Seen Nothing Stopped 0 0 1 [], played = Map.empty }
   where
     first = case problems of
@@ -183,36 +186,45 @@ data Request name prepared
 
 data Reason = Chosen | Repeated deriving (Eq, Show)
 
--- | What the player is after something has happened, and what is to be done, in this order.
-step :: Ord name => Player name prepared -> Event name prepared -> (Player name prepared, [Action name prepared])
+-- | What the player is after something has happened, and what is to be done.
+--
+-- That is one thing at most, so nothing is ever done because of a status that is older than
+-- an answer or another look. Whatever is to follow is decided when that has come.
+step :: Ord name => Player name prepared -> Event name prepared -> (Player name prepared, Maybe (Action name prepared))
 step player event = case event of
     Pressed key -> press key player
-    Resized now -> (player {size = now}, [])
+    Resized now -> (player {size = now}, Nothing)
     Ready path facts (name, track) -> case loading player of
-        Wanted -> (learnt {loading = Idle, notice = withoutLoading (notice player)}, [Ask (Play Chosen (Loaded name track path (knownTitle facts)))])
+        Wanted -> (learnt {loading = Idle, notice = withoutLoading (notice player)}, Just (Ask (Play Chosen (Loaded name track path (knownTitle facts)))))
         _ -> loadNext learnt
       where learnt = player {known = Map.insert path facts (known player)}
     Failed _ problem -> case loading player of
-        Wanted -> (player {loading = Idle, notice = Just (Problem problem)}, [])
+        Wanted -> (player {loading = Idle, notice = Just (Problem problem)}, Nothing)
         _ -> loadNext player
-    Looked look now -> (noted, relevel noted ++
-        [ Ask (Play Repeated track)
-        | look == Regular, repeating player, seenMusic now == Finished, seenLength now > 0, Just track <- [current noted] ])
-      where noted = player {seen = now}
-    Answered request Accepted -> (,) (case request of
+    Looked look now
+        -- The level comes first, and the look after it is the one that a repeat is decided by.
+        | Just level <- relevel noted -> (noted {mayRepeat = due}, Just level)
+        | due, repeating player, seenMusic now == Finished, seenLength now > 0, Just track <- current noted ->
+            (noted {mayRepeat = False}, Just (Ask (Play Repeated track)))
+        | otherwise -> (noted {mayRepeat = False}, Nothing)
+      where
+        noted = player {seen = now}
+        due = look == Regular || mayRepeat player
+    Answered request Accepted -> (case request of
         Play _ track -> player {played = Map.insert (loadedName track) (Played (loadedPath track) (loadedTitle track)) (played player)}
-        _ -> player) [LookAgain]
-    Answered request Refused -> case request of
+        _ -> player, Just LookAgain)
+    -- There is no room now, so none for a repeat either.
+    Answered request Refused -> (player {mayRepeat = False, notice = maybe (notice player) (Just . Problem . refused) (case request of
         -- Both are asked for again after another look.
-        SetLevel _ -> (player, [])
-        Play Repeated _ -> (player, [])
-        Play Chosen (Loaded _ _ _ title) -> refused ("Playing " ++ title)
-        Pause -> refused "Pausing"
-        Resume -> refused "Going on"
-        Stop -> refused "Stopping"
-        Seek _ -> refused "Moving"
+        SetLevel _ -> Nothing
+        Play Repeated _ -> Nothing
+        Play Chosen (Loaded _ _ _ title) -> Just ("Playing " ++ title)
+        Pause -> Just "Pausing"
+        Resume -> Just "Going on"
+        Stop -> Just "Stopping"
+        Seek _ -> Just "Moving")}, Nothing)
   where
-    refused what = (player {notice = Just (Problem (what ++ " was refused, because too many requests are waiting"))}, [])
+    refused what = what ++ " was refused, because too many requests are waiting"
     withoutLoading shown = case shown of
         Just (NowLoading _) -> Nothing
         _ -> shown
@@ -228,40 +240,41 @@ levelOf :: FilePath -> Player name prepared -> Int
 levelOf path = Map.findWithDefault 100 path . levels
 
 -- | Ask for the level of the current track, if another was asked for last.
-relevel :: Ord name => Player name prepared -> [Action name prepared]
-relevel player =
-    [ Ask (SetLevel level) | Just track <- [current player], let level = levelOf (loadedPath track) player
-                           , fromIntegral level / 100 /= seenLevel (seen player) ]
+relevel :: Ord name => Player name prepared -> Maybe (Action name prepared)
+relevel player = do
+    track <- current player
+    let level = levelOf (loadedPath track) player
+    if fromIntegral level / 100 == seenLevel (seen player) then Nothing else Just (Ask (SetLevel level))
 
-press :: Ord name => Key -> Player name prepared -> (Player name prepared, [Action name prepared])
+press :: Ord name => Key -> Player name prepared -> (Player name prepared, Maybe (Action name prepared))
 press key player = case key of
-    Down -> (move 1, [])
-    Up -> (move (-1), [])
+    Down -> (move 1, Nothing)
+    Up -> (move (-1), Nothing)
     Open -> case (pane player, chosen) of
-        (Tracks, Just (HeadingRow _ _ path)) -> (player {opened = Set.insert path (opened player)}, [])
-        (Tracks, Just (TrackRow _ track)) -> (inspect track player, [])
-        _ -> (player, [])
+        (Tracks, Just (HeadingRow _ _ path)) -> (player {opened = Set.insert path (opened player)}, Nothing)
+        (Tracks, Just (TrackRow _ track)) -> (inspect track player, Nothing)
+        _ -> (player, Nothing)
     Back -> case (pane player, chosen) of
-        (Tracks, Just (HeadingRow _ _ path)) -> (player {opened = Set.delete path (opened player)}, [])
-        _ -> (player {pane = Tracks}, [])
-    Browse -> (player {pane = Tracks}, [])
+        (Tracks, Just (HeadingRow _ _ path)) -> (player {opened = Set.delete path (opened player)}, Nothing)
+        _ -> (player {pane = Tracks}, Nothing)
+    Browse -> (player {pane = Tracks}, Nothing)
     Enter -> case (pane player, chosen) of
-        (Tracks, Just (HeadingRow open _ path)) -> (player {opened = (if open then Set.delete else Set.insert) path (opened player)}, [])
+        (Tracks, Just (HeadingRow open _ path)) -> (player {opened = (if open then Set.delete else Set.insert) path (opened player)}, Nothing)
         (Tracks, Just (TrackRow _ track)) -> load track (inspect track player)
         (Details, _) | Just track <- inspected player -> load track player
-        _ -> (player, [])
+        _ -> (player, Nothing)
     Space -> transport $ \calm -> case (current calm, seenMusic (seen calm)) of
-        (Just _, Playing) -> (calm, [Ask Pause])
-        (Just _, state) | state /= Finished -> (calm, [Ask Resume])
+        (Just _, Playing) -> (calm, Just (Ask Pause))
+        (Just _, state) | state /= Finished -> (calm, Just (Ask Resume))
         _ -> playAgain calm
-    StopKey -> transport $ \calm -> (calm, [Ask Stop | isJust (current calm)])
+    StopKey -> transport $ \calm -> (calm, Ask Stop <$ current calm)
     Restart -> transport playAgain
     Rewind -> (player, seekBy (-10))
     Forward -> (player, seekBy 10)
-    Repeat -> (player {repeating = not (repeating player)}, [])
+    Repeat -> (player {repeating = not (repeating player)}, Nothing)
     Quieter -> change (-5)
     Louder -> change 5
-    Leave -> (player, [Quit])
+    Leave -> (player, Just Quit)
   where
     chosen = listToMaybe (drop (row player) (rows player))
     move by = case pane player of
@@ -282,39 +295,39 @@ press key player = case key of
 
     -- For the keys that give up a track that would be played, and then act on the current one.
     transport act
-        | wanted (loading player) && null (current player) = (calm, [])
+        | wanted (loading player) && null (current player) = (calm, Nothing)
         | otherwise = act calm
       where
         calm = player {notice = Nothing, loading = if loading player == Idle then Idle else Unwanted Nothing}
     wanted state = state `notElem` [Idle, Unwanted Nothing]
     playAgain calm = case current calm of
-        Just track -> (calm, [Ask (Play Chosen track)])
+        Just track -> (calm, Just (Ask (Play Chosen track)))
         Nothing -> case (pane calm, inspected calm, chosen) of
             (Details, Just track, _) -> load track calm
             (Tracks, _, Just (TrackRow _ track)) -> load track (inspect track calm)
-            _ -> (calm, [])
-    seekBy seconds = [Ask (Seek (seenPosition (seen player) + seconds)) | isJust (current player)]
+            _ -> (calm, Nothing)
+    seekBy seconds = Ask (Seek (seenPosition (seen player) + seconds)) <$ current player
 
     change by = case inspected player of
         Just track | pane player == Details, highlighted player == Level ->
             let path = listedPath track
                 changed = player {levels = Map.insert path (max 0 (min 100 (levelOf path player + by))) (levels player)}
-            in (changed, if (loadedPath <$> current player) == Just path then relevel changed else [])
-        _ -> (player, [])
+            in (changed, if (loadedPath <$> current player) == Just path then relevel changed else Nothing)
+        _ -> (player, Nothing)
 
 -- | Load a track to play it, as soon as nothing else is being loaded.
-load :: Listed -> Player name prepared -> (Player name prepared, [Action name prepared])
+load :: Listed -> Player name prepared -> (Player name prepared, Maybe (Action name prepared))
 load track player = case loading player of
-    Idle -> (shown {loading = Wanted}, [Load (listedPath track)])
-    _ -> (shown {loading = Unwanted (Just (listedPath track))}, [])
+    Idle -> (shown {loading = Wanted}, Just (Load (listedPath track)))
+    _ -> (shown {loading = Unwanted (Just (listedPath track))}, Nothing)
   where
     shown = player {notice = Just (NowLoading (titleOf player track))}
 
 -- | After one that is not wanted.
-loadNext :: Player name prepared -> (Player name prepared, [Action name prepared])
+loadNext :: Player name prepared -> (Player name prepared, Maybe (Action name prepared))
 loadNext player = case loading player of
-    Unwanted (Just path) -> (player {loading = Wanted}, [Load path])
-    _ -> (player {loading = Idle}, [])
+    Unwanted (Just path) -> (player {loading = Wanted}, Just (Load path))
+    _ -> (player {loading = Idle}, Nothing)
 
 data Row
     = HeadingRow Bool String FilePath

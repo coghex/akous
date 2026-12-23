@@ -17,7 +17,7 @@ import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import Control.DeepSeq (force)
 import Control.Exception
-import Control.Monad (foldM, forever, void, when)
+import Control.Monad (forever, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Maybe (fromMaybe)
 import Data.Unique (Unique)
@@ -80,13 +80,13 @@ app akous tell = App
 follow :: Akous -> (FilePath -> IO ()) -> Player Unique Prepared -> Player.Event Unique Prepared -> IO (Player Unique Prepared, Bool)
 follow akous background = go
   where
-    go player event = let (next, actions) = step player event in foldM act (next, True) actions
-    act (player, False) _ = pure (player, False)
-    act (player, True) action = case action of
-        Load path -> (player, True) <$ background path
-        Ask request -> ask request >>= go player . Answered request
-        LookAgain -> look akous >>= go player . Looked AfterRequest
-        Quit -> pure (player, False)
+    go player event = case step player event of
+        (next, Nothing) -> pure (next, True)
+        (next, Just action) -> case action of
+            Load path -> (next, True) <$ background path
+            Ask request -> ask request >>= go next . Answered request
+            LookAgain -> look akous >>= go next . Looked AfterRequest
+            Quit -> pure (next, False)
     ask request = case request of
         Play _ track -> play akous (loadedTrack track)
         Pause -> pause akous
