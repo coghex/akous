@@ -1,0 +1,52 @@
+# The drone: low, always there, and what is left at the end. The two saws beat
+# slowly against each other. Further apart in detune_cents they beat faster.
+level = 0.13
+
+[[oscillator]]
+waveform = "saw"
+footage = 16
+detune_cents = -4
+level = 0.5
+pan = -0.6
+
+[[oscillator]]
+waveform = "saw"
+footage = 16
+detune_cents = 5
+level = 0.5
+pan = 0.6
+
+# An octave up, so that small speakers have something to play too.
+[[oscillator]]
+waveform = "saw"
+footage = 8
+detune_cents = 2
+level = 0.3
+
+[[oscillator]]
+waveform = "sine"
+footage = 16
+level = 0.35
+
+# Air. It is heard only once the filter is open.
+[[noise]]
+color = "pink"
+level = 0.1
+
+[filter]
+kind = "ladder"
+cutoff_hz = 120
+resonance = 0.35
+
+[envelope]
+attack_ms = 3500
+decay_ms = 0
+sustain = 1
+release_ms = 7000
+
+# The score opens the filter for more than a minute and closes it at the end.
+# A higher "to" there makes the drone brighter at its most open. The score raises the
+# level too, up to the wall.
+[controls]
+cc74 = { setting = "filter.cutoff_hz", from = 120, to = 3000 }
+cc11 = { setting = "level", from = 0, to = 0.6 }

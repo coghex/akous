@@ -1,0 +1,33 @@
+# The snare: noise over a short tone. The hz of the formants are the ring of its shell
+# and the rattle of its wires.
+level = 0.9
+
+[[noise]]
+color = "white"
+level = 0.8
+
+[[oscillator]]
+waveform = "saw"
+footage = 2
+level = 0.5
+
+[[formant]]
+hz = 190
+q = 3
+gain = 2.5
+
+[[formant]]
+hz = 1700
+q = 0.7
+gain = 1
+
+[[formant]]
+hz = 4800
+q = 0.8
+gain = 1
+
+[envelope]
+attack_ms = 0
+decay_ms = 380
+sustain = 0
+release_ms = 380

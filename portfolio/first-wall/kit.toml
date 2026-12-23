@@ -1,0 +1,9 @@
+# The drums, on their usual keys. The closed hat cuts the open one. "key" is what an
+# instrument plays, so it tunes a drum: the kick is on the A of the drone.
+[keys]
+C1 = { instrument = "kick.toml", key = "A0", level = 0.5 }
+D1 = { instrument = "snare.toml", pan = 0.08, level = 0.8 }
+"F#1" = { instrument = "hat-closed.toml", choke = "hat", pan = -0.35, level = 0.6 }
+"A#1" = { instrument = "hat-open.toml", choke = "hat", pan = -0.35, level = 0.5 }
+A1 = { instrument = "tom.toml", key = "E1", pan = 0.4, level = 0.6 }
+G1 = { instrument = "tom.toml", key = "A0", pan = -0.4, level = 0.6 }

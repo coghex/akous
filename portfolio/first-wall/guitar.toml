@@ -1,0 +1,78 @@
+# The guitar: recordings of whole chords, played through the amplifier. The files in
+# samples/ are stand-ins until there are recordings. The README says what each holds.
+#
+# Each of the six lanes plays another take, from left to right. With fewer lanes the
+# wall is thinner. Then multiply each level by about 1.25 for four lanes or 1.4 for three.
+# A note is held for as long as the score asks, by going round the loop.
+level = 0.9
+
+# A minor
+[[sample]]
+key = "A1"
+lanes = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]
+level = 0.5
+loop = { start_ms = 2000, end_ms = 7000, crossfade_ms = 1000 }
+takes = [
+    "samples/a-minor-1.wav",
+    "samples/a-minor-2.wav",
+    "samples/a-minor-3.wav",
+    "samples/a-minor-4.wav",
+    "samples/a-minor-5.wav",
+    "samples/a-minor-6.wav",
+]
+
+# B flat major 7
+[[sample]]
+key = "Bb1"
+lanes = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]
+level = 0.5
+loop = { start_ms = 2000, end_ms = 7000, crossfade_ms = 1000 }
+takes = [
+    "samples/b-flat-major-7-1.wav",
+    "samples/b-flat-major-7-2.wav",
+    "samples/b-flat-major-7-3.wav",
+    "samples/b-flat-major-7-4.wav",
+    "samples/b-flat-major-7-5.wav",
+    "samples/b-flat-major-7-6.wav",
+]
+
+# G minor add 9
+[[sample]]
+key = "G1"
+lanes = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]
+level = 0.5
+loop = { start_ms = 2000, end_ms = 7000, crossfade_ms = 1000 }
+takes = [
+    "samples/g-minor-add-9-1.wav",
+    "samples/g-minor-add-9-2.wav",
+    "samples/g-minor-add-9-3.wav",
+    "samples/g-minor-add-9-4.wav",
+    "samples/g-minor-add-9-5.wav",
+    "samples/g-minor-add-9-6.wav",
+]
+
+# F major 7
+[[sample]]
+key = "F1"
+lanes = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]
+level = 0.5
+loop = { start_ms = 2000, end_ms = 7000, crossfade_ms = 1000 }
+takes = [
+    "samples/f-major-7-1.wav",
+    "samples/f-major-7-2.wav",
+    "samples/f-major-7-3.wav",
+    "samples/f-major-7-4.wav",
+    "samples/f-major-7-5.wav",
+    "samples/f-major-7-6.wav",
+]
+
+# A longer attack_ms softens the start of each chord.
+[envelope]
+attack_ms = 60
+decay_ms = 0
+sustain = 1
+release_ms = 2500
+
+# The score lets the guitars grow into the wall and sink out of it.
+[controls]
+cc11 = { setting = "level", from = 0, to = 0.9 }
