@@ -563,7 +563,7 @@ Without a sound card, `withAkous` still runs, every call works silently, and
 4. **Effects.** Effect files, variations and limits, triggered over live music.
 
 A two-minute portfolio piece grows alongside: drone, sequence, slow drums, then
-the wall.
+the wall. It is [First wall](../../portfolio/first-wall/first-wall.toml).
 
 Automated checks render to memory. They cover timing, pitch, held and released
 notes, identical output at different block sizes, voice limits, and effects
