@@ -30,14 +30,17 @@ void akous_noise(AkousCore *core, size_t instrument, size_t index,
 /* A sample is played by the notes whose key and velocity are both in its ranges,
  * which include their ends. If it follows pitch it is transposed by the distance
  * from key, which may be outside the range. Set its lanes, numbered from zero like
- * its takes, and then the takes. The audio is mono, not empty, and copied. */
+ * its takes, and then the takes. The audio is mono, not empty, and copied. A take
+ * that loops gives its loop as Loop in akous_sample.h describes it, and any other
+ * gives zeros. */
 int akous_sample(AkousCore *core, size_t instrument, size_t index, unsigned key,
                  int follow, unsigned lowest_key, unsigned highest_key,
                  unsigned lowest_velocity, unsigned highest_velocity,
                  double level, size_t lanes, size_t takes);
 void akous_lane(AkousCore *core, size_t instrument, size_t sample, size_t index, double pan);
 int akous_take(AkousCore *core, size_t instrument, size_t sample, size_t index,
-               unsigned rate, const float *audio, size_t length);
+               unsigned rate, const float *audio, size_t length,
+               size_t loop_start, size_t loop_end, size_t loop_crossfade);
 /* Envelope, compressor and hold times are in frames. */
 void akous_envelope(AkousCore *core, size_t instrument, int filter,
                     double attack, double decay, double sustain, double release);

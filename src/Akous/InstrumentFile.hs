@@ -3,12 +3,14 @@
 -- | Reading an instrument from a TOML file.
 module Akous.InstrumentFile (loadInstrument, loadInstrumentFiles) where
 
+import Akous.Fault (Fault (..))
 import Akous.Instrument
 import Akous.LoadError
 import Akous.TomlFile
 import Akous.WavFile (readWav)
 import Control.Exception (throwIO, try)
-import Control.Monad (when)
+import Control.Monad (forM_, when)
+import Data.Bifunctor (first)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
@@ -23,7 +25,7 @@ import Toml.Syntax (Position)
 -- relative to it. A field that is not known, and a value that 'render' would
 -- refuse at every sample rate, are errors. So are an instrument with no source, a
 -- filter with @envelope_octaves@ but no envelope, and a WAV file that cannot be
--- used, which the error names too.
+-- used or is too short for its sample's loop, which the error names too.
 --
 -- Recordings are mono, of 16-bit or 24-bit integers or 32-bit float, at 1 to
 -- 384000 Hz, and have at most 2^26 samples. A file named more than once is read
@@ -46,11 +48,12 @@ type Unread = (Sample, [(String, FilePath)])
 -- | Read the takes of each sample, once the rest of the instrument file, whose path
 -- comes first, is known to be right. Throws a 'LoadError'.
 readSamples :: FilePath -> [Unread] -> IO [Sample]
-readSamples path unread = snd <$> mapAccumM addTakes Map.empty unread
+readSamples path unread = snd <$> mapAccumM addTakes Map.empty (zip [1 :: Int ..] unread)
   where
-    addTakes known (recorded, names) =
-        fmap (\takes -> recorded {sampleTakes = takes}) <$> mapAccumM addTake known names
-    addTake known (field, file) = do
+    addTakes known (place, (recorded, names)) =
+        fmap (\takes -> recorded {sampleTakes = takes})
+            <$> mapAccumM (addTake ("sample " ++ show place ++ ": ") (sampleLoop recorded)) known names
+    addTake prefix loop' known (field, file) = do
         result <- try $ do
             -- Another path to a file already read can still be wrong itself.
             ordinary <- isOrdinaryFile file
@@ -60,8 +63,12 @@ readSamples path unread = snd <$> mapAccumM addTakes Map.empty unread
                 Just found -> pure (Right found)
                 Nothing -> readWav file
             pure ((,) whole <$> recording)
-        case either (Left . loadErrorProblem . unreadable file) id result of
-            Left problem -> throwIO (wrong Nothing (Just field) (file ++ ": " ++ problem) path)
+        let usable = do
+                (whole, recording) <- first ((,) field) (either (Left . loadErrorProblem . unreadable file) id result)
+                forM_ loop' (first (\fault -> (prefix ++ faultKey fault, faultProblem fault)) . checkLoopIn recording)
+                pure (whole, recording)
+        case usable of
+            Left (at, problem) -> throwIO (wrong Nothing (Just at) (file ++ ": " ++ problem) path)
             Right (whole, recording) -> pure (Map.insert whole recording known, recording)
 
 instrument :: Table' Position -> Load (Instrument, [Unread])
@@ -97,16 +104,21 @@ noise field value = do
 
 sample :: String -> Value' Position -> Load Unread
 sample field value = do
-    entry <- table (field ++ ": ") ["key", "follow_pitch", "keys", "velocity", "level", "lanes", "takes"] field value
+    entry <- table (field ++ ": ") ["key", "follow_pitch", "keys", "velocity", "level", "lanes", "loop", "takes"] field value
     key <- required entry "key" noteKey
     follows <- fromMaybe False <$> optional entry "follow_pitch" boolean
     result <- Sample key follows
         <$> (fromMaybe (if follows then (0, 127) else (key, key)) <$> optional entry "keys" (pair "a list of two keys" noteKey))
         <*> (fromMaybe (0, 127) <$> optional entry "velocity" (pair "a list of two whole numbers" (wholeNumber 0 127)))
         <*> numberOr 1 entry "level" <*> (fromMaybe [0] <$> optional entry "lanes" (list "a list of numbers" number))
-        <*> pure []
+        <*> optional entry "loop" loop <*> pure []
     takes <- required entry "takes" (list "a list of file names" (\name path -> (,) name <$> string name path))
     (result, takes) <$ obey entry (checkSample result >> checkTakes takes)
+
+loop :: String -> Value' Position -> Load Loop
+loop field value = do
+    entry <- table (field ++ ".") ["start_ms", "end_ms", "crossfade_ms"] field value
+    Loop <$> required entry "start_ms" number <*> required entry "end_ms" number <*> numberOr 0 entry "crossfade_ms"
 
 ladder :: String -> Value' Position -> Load LadderFilter
 ladder field value = do

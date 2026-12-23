@@ -13,7 +13,7 @@ recorded parts = (sampled [0] []) {instrumentSamples = parts}
 
 -- Key 69 as recorded, on one lane in the middle.
 covering :: Bool -> (Int, Int) -> (Int, Int) -> [Recording] -> Sample
-covering follow keys velocities = Sample 69 follow keys velocities 1 [0]
+covering follow keys velocities = Sample 69 follow keys velocities 1 [0] Nothing
 
 panned :: Double -> Instrument -> Instrument
 panned pan patch = patch {instrumentPan = pan}
@@ -65,7 +65,7 @@ spec = do
     it "play as recorded on every key they cover if they do not follow pitch, whatever their own key is" $
         forM_ [(rate, own) | rate <- [44100, 48000, 96000], own <- [0, 50, 61, 127]] $ \(rate, own) -> do
             let recording = grit rate 300
-                patch = recorded [Sample own False (60, 63) (0, 127) 1 [0] [recording]]
+                patch = recorded [Sample own False (60, 63) (0, 127) 1 [0] Nothing [recording]]
                 expected = concat [[x, x] | x <- replicate 5 0 ++ Vector.toList (recordingAudio recording) ++ replicate 20 0]
             forM_ [59 .. 64] $ \key -> do
                 let wanted = if key >= 60 && key <= 63 then expected else map (const 0) expected
@@ -74,7 +74,7 @@ spec = do
 
     it "are transposed from their own key if they follow pitch, whether it is below, within or above the range" $
         forM_ [(rate, own) | rate <- [44100, 48000], own <- [0, 40, 60, 62, 64, 80, 127]] $ \(rate, own) -> do
-            let sample keys = recorded [Sample own True keys (0, 127) 1 [-0.5, 0.5] [grit 48000 3000, grit 44100 2000]]
+            let sample keys = recorded [Sample own True keys (0, 127) 1 [-0.5, 0.5] Nothing [grit 48000 3000, grit 44100 2000]]
             forM_ [59 .. 65] $ \key -> do
                 let notes = [on 3 1 key 127, on 200 1 key 90]
                     triggers = concatMap (struckBy 700) notes
@@ -87,8 +87,8 @@ spec = do
                     >>= (`shouldBe` if key >= 60 && key <= 64 then everywhere else (wanted, 0))
 
     it "add up where their ranges overlap, together with oscillators and noise" $ do
-        let low = Sample 60 False (50, 70) (0, 90) 0.5 [-0.6] [grit 48000 500, grit 48000 400]
-            high = Sample 64 True (65, 80) (60, 127) 0.4 [0.3, 0.9] [grit 44100 700, grit 48000 600]
+        let low = Sample 60 False (50, 70) (0, 90) 0.5 [-0.6] Nothing [grit 48000 500, grit 48000 400]
+            high = Sample 64 True (65, 80) (60, 127) 0.4 [0.3, 0.9] Nothing [grit 44100 700, grit 48000 600]
             synthesized = tone {noises = [Noise White 0.05], instrumentLevel = 0.5}
             with parts = synthesized {oscillators = [], noises = [], instrumentSamples = parts}
             notes = [on (150 * n) 1 key velocity | (n, (key, velocity)) <- zip [0 ..] [(key, velocity) | key <- [49, 50, 64, 65, 70, 71, 80, 81], velocity <- [59, 60, 90, 91]]]
@@ -105,7 +105,7 @@ spec = do
         forM_ [1 .. 40] $ \seed -> do
             let ends place = [(min a b, max a b) | (a, b) <- pairs (pick seed place [0, 30, 60, 64, 69, 70, 100, 127])]
                 parts = take 4
-                    [ Sample own follow keys velocities 1 lanes (take takes [grit 48000 700, grit 44100 300, grit 48000 450])
+                    [ Sample own follow keys velocities 1 lanes Nothing (take takes [grit 48000 700, grit 44100 300, grit 48000 450])
                     | ((own, follow), ((keys, velocities), (lanes, takes))) <- zip (zip (pick seed 0 [57, 64, 69, 76]) (pick seed 1 [False, True]))
                         (zip (zip (ends 2) (ends 3)) (zip (pick seed 4 [[0], [-0.7, 0.4], [1, 0, -1]]) (pick seed 5 [1, 2, 3]))) ]
                 notes = take 12 (zip3 [0, 60 ..] (pick seed 6 [60, 64, 69, 69, 70, 71]) (pick seed 7 [0, 1, 30, 63, 64, 65, 100, 127]))
@@ -125,7 +125,7 @@ spec = do
 
     -- Four samples of the same recording, each for a quarter of the notes.
     it "choose what plays and nothing else, so level and filter still follow velocity" $ do
-        let quarter keys velocities = Sample 64 True keys velocities 0.5 [-0.4, 0.7] [grit 48000 2000]
+        let quarter keys velocities = Sample 64 True keys velocities 0.5 [-0.4, 0.7] Nothing [grit 48000 2000]
             shaped mode parts = (recorded parts)
                 { ladderFilter = Just (LadderFilter 500 0.4 (Envelope 2 9 0.3 5) 1 3), amplitudeEnvelope = Envelope 2 5 0.6 9
                 , instrumentDrive = 0.3, instrumentLevel = 0.3, instrumentMode = mode }
@@ -215,8 +215,8 @@ spec = do
                 ([on 0 1 69 velocity, on 0 1 69 100] ++ offs) `same` [on 0 1 69 100, off 600 1 69]
 
     it "render the same at any block size" $ do
-        let follows = Sample 60 True (50, 75) (0, 80) 0.6 [-0.7, 0.7] [grit 48000 3000, grit 44100 2000, grit 48000 900]
-            fixed = Sample 90 False (60, 90) (50, 127) 0.5 [0] [grit 96000 4000, grit 48000 1500]
+        let follows = Sample 60 True (50, 75) (0, 80) 0.6 [-0.7, 0.7] Nothing [grit 48000 3000, grit 44100 2000, grit 48000 900]
+            fixed = Sample 90 False (60, 90) (50, 127) 0.5 [0] Nothing [grit 96000 4000, grit 48000 1500]
             patch = (recorded [follows, fixed]) { ladderFilter = Just (LadderFilter 900 0.4 (Envelope 1 30 0.2 10) 2 1)
                                                 , amplitudeEnvelope = Envelope 1 40 0.5 20, instrumentDrive = 0.3 }
             group = Group (Just 0.3) (Just (Compressor (-24) 4 5 100)) (Just (Reverb 0.3 0.5))

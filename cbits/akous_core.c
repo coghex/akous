@@ -369,14 +369,16 @@ void akous_lane(AkousCore *core, size_t instrument, size_t sample, size_t index,
 }
 
 int akous_take(AkousCore *core, size_t instrument, size_t sample, size_t index,
-               unsigned rate, const float *audio, size_t length)
+               unsigned rate, const float *audio, size_t length,
+               size_t loop_start, size_t loop_end, size_t loop_crossfade)
 {
     Sample *owner = &core->instruments[instrument].samples[sample];
     if (!core->kernel)
         core->kernel = akous_kernel_create();
     return core->kernel
         && akous_take_prepare(&owner->takes[index], core->kernel, core->rate, rate, audio,
-                              length, owner->follow ? KEY_COUNT - 1 - (int)owner->key : 0);
+                              length, (Loop){loop_start, loop_end, loop_crossfade},
+                              owner->follow ? KEY_COUNT - 1 - (int)owner->key : 0);
 }
 
 void akous_envelope(AkousCore *core, size_t instrument, int filter,
@@ -577,7 +579,7 @@ static int lane_sounds(const AkousCore *core, const Voice *voice, const Lane *la
     return core->frame - voice->start < lane->playback.end;
 }
 
-/* Oscillators and noise never end by themselves, but every lane may have. */
+/* Oscillators, noise and loops never end by themselves, but every lane may have. */
 static int exhausted(const AkousCore *core, const Voice *voice)
 {
     if (synthesizes(&core->instruments[voice->instrument]))
