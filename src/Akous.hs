@@ -14,6 +14,7 @@ module Akous
     , Noise (..)
     , NoiseColor (..)
     , Sample (..)
+    , Loop (..)
     , Recording (..)
     , Envelope (..)
     , LadderFilter (..)
@@ -223,7 +224,8 @@ foreign import ccall safe "akous_sample" cSample
 foreign import ccall unsafe "akous_lane" cLane
     :: Ptr Core -> CSize -> CSize -> CSize -> CDouble -> IO ()
 foreign import ccall safe "akous_take" cTake
-    :: Ptr Core -> CSize -> CSize -> CSize -> CUInt -> Ptr CFloat -> CSize -> IO CInt
+    :: Ptr Core -> CSize -> CSize -> CSize -> CUInt -> Ptr CFloat -> CSize
+    -> CSize -> CSize -> CSize -> IO CInt
 foreign import ccall unsafe "akous_envelope" cEnvelope
     :: Ptr Core -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_filter" cFilter
@@ -357,10 +359,12 @@ prepareSample core instrument index sample = do
             (fromIntegral (length (sampleTakes sample)))
     forM_ (zip [0..] (sampleLanes sample)) $ \(i, pan) ->
         cLane core instrument index i (realToFrac pan)
-    forM_ (zip [0..] (sampleTakes sample)) $ \(i, Recording rate audio) ->
+    forM_ (zip [0..] (sampleTakes sample)) $ \(i, Recording rate audio) -> do
+        let (start, end, crossfade) = maybe (0, 0, 0) (loopSamples rate) (sampleLoop sample)
         requireAllocation $ Vector.unsafeWith audio $ \values ->
             cTake core instrument index i (fromIntegral rate) (castPtr values)
                 (fromIntegral (Vector.length audio))
+                (fromInteger start) (fromInteger end) (fromInteger crossfade)
   where
     (lowestKey, highestKey) = sampleKeys sample
     (lowestVelocity, highestVelocity) = sampleVelocities sample
@@ -487,6 +491,7 @@ validateInstrument rate instrument = do
         forM_ (sampleTakes sample) $ \take' -> do
             validateRate "recordingRate" (recordingRate take')
             check "recordingAudio (empty)" (not (Vector.null (recordingAudio take')))
+            forM_ (sampleLoop sample) (named "" . checkLoopIn take')
     named "amplitudeEnvelope." (checkEnvelope (Just rate) (amplitudeEnvelope instrument))
     forM_ (ladderFilter instrument) $ \filt -> do
         named "" (checkFilter (Just rate) filt)

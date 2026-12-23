@@ -52,7 +52,10 @@ test-suite akous-test
     type: exitcode-stdio-1.0
     hs-source-dirs: test, first-listen, command
     main-is: Main.hs
-    other-modules: Chokes, FirstListen, InstrumentFiles, Kits, Mono, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Tracks
+    other-modules: Chokes, FirstListen, InstrumentFiles, Kits, Loops, Mono, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Tracks
     ghc-options: -threaded
+    c-sources: test/reading.c
+    include-dirs: cbits
+    cc-options: -std=c11 -Wall -Wextra
     build-tool-depends: akous:akous, akous:first-listen
     build-depends: base >=4.22 && <4.23, akous, bytestring, containers, directory, filepath, hspec, process, vector

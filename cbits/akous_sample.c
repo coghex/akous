@@ -62,6 +62,28 @@ static double interpolate(const double *kernel, const float *audio, size_t lengt
     return sum / stretch;
 }
 
+/* The furthest that interpolation reaches, since it never reads faster than two
+ * input frames at a time from a take that loops. */
+#define LOOP_REACH (2 * KERNEL_REACH)
+
+/* The length of a copy that repeats from a place on: far enough for a whole period
+ * with all that interpolation reaches on both sides of it. */
+static size_t looped_length(size_t repeats_from, size_t period)
+{
+    return repeats_from + period + 2 * LOOP_REACH;
+}
+
+/* The place in a copy that holds what an endless one has at a position. Whole
+ * periods are taken away exactly, so the error is only that of the position. */
+static double wrap(double position, size_t length, size_t period)
+{
+    if (!period || position < (double)(length - LOOP_REACH))
+        return position;
+    uint64_t whole = (uint64_t)position;
+    uint64_t first = length - LOOP_REACH - period;
+    return (double)(first + (whole - first) % period) + (position - (double)whole);
+}
+
 static double transposition(int semitones)
 {
     return exp2(semitones / 12.0);
@@ -96,31 +118,61 @@ static uint64_t end_of(const Take *take, int semitones)
     return (uint64_t)ceil(duration / transposition(semitones));
 }
 
+/* Fade the end of a loop into what comes before its start, at equal power, and go
+ * round once more for as long as the copy lasts. */
+static void close_loop(float *copy, size_t length, const float *audio, Loop loop)
+{
+    size_t fade = loop.end - loop.crossfade;
+    for (size_t n = 0; n < loop.crossfade; ++n) {
+        double t = (double)n / (double)loop.crossfade * PI / 2.0;
+        double out = audio[fade + n] * cos(t);
+        double in = audio[loop.start - loop.crossfade + n] * sin(t);
+        copy[fade + n] = (float)(out + in);
+    }
+    for (size_t k = loop.end; k < length; ++k)
+        copy[k] = copy[k - (loop.end - loop.start)];
+}
+
 int akous_take_prepare(Take *take, const double *kernel, unsigned rate,
                        unsigned recorded_rate, const float *audio, size_t length,
-                       int highest)
+                       Loop loop, int highest)
 {
+    size_t period = loop.end - loop.start;
     take->speed = (double)recorded_rate / rate;
     measure(take, rate, recorded_rate, length);
+    if (period)
+        length = looped_length(loop.start, period);
     float *copy = malloc(length * sizeof(float));
     if (!copy)
         return 0;
-    memcpy(copy, audio, length * sizeof(float));
+    memcpy(copy, audio, (period ? loop.end : length) * sizeof(float));
+    if (period)
+        close_loop(copy, length, audio, loop);
     take->levels[0] = copy;
     take->lengths[0] = length;
+    take->periods[0] = period;
     take->level_count = 1;
     for (double speed = take->speed * transposition(highest); speed >= 2.0 && length > 1
          && take->level_count < TAKE_LEVELS; speed /= 2.0) {
         const float *previous = take->levels[take->level_count - 1];
-        size_t half = length / 2 + length % 2;
+        size_t half = length / 2 + length % 2, half_period = 0;
+        if (period) {
+            /* The first sample made only from what repeats. */
+            size_t from = (length - period - LOOP_REACH + 1) / 2;
+            half_period = period % 2 ? period : period / 2;
+            half = looped_length(from, half_period);
+        }
         float *level = malloc(half * sizeof(float));
         if (!level)
             return 0;
         for (size_t i = 0; i < half; ++i)
-            level[i] = (float)interpolate(kernel, previous, length, 2.0 * i, 2.0);
+            level[i] = (float)interpolate(kernel, previous, length,
+                                          wrap(2.0 * i, length, period), 2.0);
         take->levels[take->level_count] = level;
+        take->periods[take->level_count] = half_period;
         take->lengths[take->level_count++] = half;
         length = half;
+        period = half_period;
     }
     return 1;
 }
@@ -140,13 +192,19 @@ Playback akous_play(const Take *take, int semitones)
         increment /= 2.0;
         ++level;
     }
-    return (Playback){take->levels[level], take->lengths[level], increment,
-                      end_of(take, semitones)};
+    size_t period = take->periods[level];
+    return (Playback){take->levels[level], take->lengths[level], period, increment,
+                      period ? UINT64_MAX : end_of(take, semitones)};
+}
+
+double akous_playback_place(const Playback *playback, uint64_t age)
+{
+    return wrap((double)age * playback->increment, playback->length, playback->period);
 }
 
 double akous_playback_read(const Playback *playback, const double *kernel, uint64_t age)
 {
-    double position = (double)age * playback->increment;
+    double position = akous_playback_place(playback, age);
     /* As recorded, sample for sample. */
     if (playback->increment == 1.0)
         return position < playback->length ? playback->audio[(size_t)position] : 0.0;

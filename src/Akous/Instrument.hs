@@ -7,6 +7,7 @@ module Akous.Instrument
     , Noise (..)
     , NoiseColor (..)
     , Sample (..)
+    , Loop (..)
     , Recording (..)
     , Envelope (..)
     , LadderFilter (..)
@@ -14,6 +15,8 @@ module Akous.Instrument
     , checkNoise
     , checkSample
     , checkTakes
+    , checkLoopIn
+    , loopSamples
     , checkEnvelope
     , checkFilter
     , checkOutput
@@ -49,8 +52,9 @@ data Noise = Noise
 -- takes. Each time the sample plays on a key, its lanes there move on by one take,
 -- so with one lane repeated notes go through the takes in order.
 --
--- A take plays once and does not loop. A note with no oscillators or noise ends
--- when its longest lane does, even if it is still held.
+-- Without a loop a take plays once, and a note with no oscillators or noise ends when
+-- its longest lane does, even if it is still held. A lane that loops goes on until the
+-- note is released and has faded out.
 data Sample = Sample
     { sampleKey :: Int
     , sampleFollowsPitch :: Bool
@@ -62,8 +66,25 @@ data Sample = Sample
     -- ^ From zero to one, for each lane.
     , sampleLanes :: [Double]
     -- ^ The pan position of each lane, from -1 to 1. At least one.
+    , sampleLoop :: Maybe Loop
+    -- ^ The part of each take that repeats.
     , sampleTakes :: [Recording]
     -- ^ Separate performances of the same sound. At least one.
+    } deriving (Eq, Show)
+
+-- | Where a recording loops, in milliseconds of the recording as it was made. At the
+-- end it goes back to the start, and what comes after the end is never heard. The
+-- crossfade is the last part of the loop, in which it fades at equal power into what
+-- comes just before the start.
+--
+-- The start must be before the end, and the crossfade no longer than the start or than
+-- the loop. In each take, the exact value of each time is rounded to the nearest sample,
+-- and the later of two that are equally near. There the loop must end within the take
+-- and be at least one sample long.
+data Loop = Loop
+    { loopStartMs :: Double
+    , loopEndMs :: Double
+    , loopCrossfadeMs :: Double
     } deriving (Eq, Show)
 
 -- | Mono audio at any sample rate, with values from -1 to 1. It cannot be empty.
@@ -139,6 +160,7 @@ checkSample sample = do
     notEmpty "sampleLanes (none)" "lanes" (sampleLanes sample)
     forM_ (zip [1 :: Int ..] (sampleLanes sample)) $ \(n, pan) ->
         range "sampleLanes" ("lanes " ++ show n) (-1) 1 pan
+    forM_ (sampleLoop sample) checkLoop
   where
     ends field key (lowest, highest) = do
         forM_ [(1 :: Int, lowest), (2, highest)] $ \(n, end) ->
@@ -146,6 +168,39 @@ checkSample sample = do
                 Left (Fault field (key ++ " " ++ show n) ("must be from 0 to 127 (found " ++ show end ++ ")"))
         when (lowest > highest) $
             Left (Fault field key ("must have the lower value first (found " ++ show lowest ++ " and then " ++ show highest ++ ")"))
+
+-- | What must be true of a loop in any recording.
+checkLoop :: Loop -> Either Fault ()
+checkLoop (Loop start end crossfade) = do
+    time "loopStartMs" "start_ms" start
+    time "loopEndMs" "end_ms" end
+    time "loopCrossfadeMs" "crossfade_ms" crossfade
+    number "loopEndMs" "loop.end_ms" ("must be after start_ms, which is " ++ show start) (> start) end
+    number "loopCrossfadeMs" "loop.crossfade_ms" ("must be no longer than start_ms, which is " ++ show start) (<= start) crossfade
+    -- The difference is exact unless the start is less than half the end, and then the
+    -- loop is longer than the start.
+    number "loopCrossfadeMs" "loop.crossfade_ms" "must be no longer than the loop" (<= end - start) crossfade
+  where
+    time field key = number field ("loop." ++ key) "must be finite and not negative" (validTime Nothing)
+
+-- | What must be true of a loop, already checked by itself, in one of its takes.
+checkLoopIn :: Recording -> Loop -> Either Fault ()
+checkLoopIn (Recording rate audio) loop = do
+    unless (end <= toInteger (Vector.length audio)) $ ends
+        ("must not be after the end of the recording, which has " ++ show (Vector.length audio) ++ " samples at " ++ show rate ++ " Hz")
+    unless (end > start) $ ends ("must be at least one sample after start_ms, at " ++ show rate ++ " Hz")
+  where
+    (start, end, _) = loopSamples rate loop
+    ends rule = Left (Fault "loopEndMs" "loop.end_ms"
+        (rule ++ " (found " ++ show (loopEndMs loop) ++ ")"))
+
+-- | The start, end and crossfade of a loop in the samples of a recording at a rate.
+-- Rounding can make the crossfade a sample longer than the loop, so it is held to that.
+loopSamples :: Int -> Loop -> (Integer, Integer, Integer)
+loopSamples rate (Loop startMs endMs crossfadeMs) = (start, end, min (samples crossfadeMs) (end - start))
+  where
+    (start, end) = (samples startMs, samples endMs)
+    samples ms = floor (toRational ms * fromIntegral rate / 1000 + 1 / 2)
 
 checkTakes :: [take] -> Either Fault ()
 checkTakes = notEmpty "sampleTakes (none)" "takes"

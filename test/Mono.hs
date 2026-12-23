@@ -58,7 +58,7 @@ poly patch = patch {instrumentMode = Poly}
 
 -- Plays samples on key 69 only.
 sampled :: [Double] -> [Recording] -> Instrument
-sampled pans takes = tone {oscillators = [], instrumentSamples = [Sample 69 False (69, 69) (0, 127) 1 pans takes]}
+sampled pans takes = tone {oscillators = [], instrumentSamples = [Sample 69 False (69, 69) (0, 127) 1 pans Nothing takes]}
 
 grit :: Int -> Int -> Recording
 grit rate frames = Recording rate (Vector.generate frames

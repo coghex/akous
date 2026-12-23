@@ -12,6 +12,7 @@ import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32, castWord32ToFloat)
+import Loops (endless)
 import Mono (seat)
 import System.Directory
 import System.FilePath ((</>))
@@ -600,7 +601,7 @@ spec = do
                 let names shape = ["samples/a-" ++ shape ++ "-" ++ show n ++ ".wav" | n <- [1 .. 6 :: Int]]
                     lanes = [-1, -0.6, -0.2, 0.2, 0.6, 1]
                     expected = (sampled
-                        [ Sample 45 False (45, 45) (0, 127) 1 lanes (map recorded [1 .. 6]), Sample 57 False (57, 57) (0, 127) 1 lanes (map recorded [7 .. 12]) ])
+                        [ Sample 45 False (45, 45) (0, 127) 1 lanes Nothing (map recorded [1 .. 6]), Sample 57 False (57, 57) (0, 127) 1 lanes Nothing (map recorded [7 .. 12]) ])
                         {amplitudeEnvelope = Envelope 0 0 1 400}
                     chord key name = ["[[sample]]", "key = " ++ show key, "follow_pitch = false", "lanes = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]", "takes = ["]
                         ++ ["    " ++ show file ++ "," | file <- names name] ++ ["]", ""]
@@ -613,7 +614,7 @@ spec = do
             inTemporaryDirectory $ \directory -> do
                 write directory ["a.wav", "b.wav", "c.wav"]
                 let expected = Instrument [Oscillator Saw 16 0 0.2 0] [Noise Pink 0.1]
-                        [Sample 60 True (0, 127) (0, 127) 0.75 [-0.5, 0.25] [recorded 1, recorded 2], Sample 0 False (0, 0) (0, 127) 1 [0] [recorded 3]]
+                        [Sample 60 True (0, 127) (0, 127) 0.75 [-0.5, 0.25] Nothing [recorded 1, recorded 2], Sample 0 False (0, 0) (0, 127) 1 [0] Nothing [recorded 3]]
                         Nothing (Envelope 1 0 1 5) 0.2 0.9 0.1 Poly
                 result <- loadLines directory
                     [ "drive = 0.2", "level = 0.9", "pan = 0.1", "[[oscillator]]", "waveform = 'saw'", "footage = 16", "level = 0.2"
@@ -631,18 +632,18 @@ spec = do
                          , ("keys = [58, 62]", \s -> s {sampleKeys = (58, 62)}), ("velocity = [1, 80]", \s -> s {sampleVelocities = (1, 80)})
                          , ("keys = [60, 60]", id), ("velocity = [0, 127]", id) ]
                 needed = ["[[sample]]", "key = 60", "takes = ['a.wav']"]
-                bare = Sample 60 False (60, 60) (0, 127) 1 [0] [recorded 1]
+                bare = Sample 60 False (60, 60) (0, 127) 1 [0] Nothing [recorded 1]
             loadLines directory (needed ++ steady) >>= (`shouldBe` Right (sampled [bare]))
             forM_ fields $ \(line, change) ->
                 loadLines directory (needed ++ [line] ++ steady) >>= (`shouldBe` Right (sampled [change bare]))
             loadLines directory (needed ++ map fst (take 3 fields) ++ steady)
-                >>= (`shouldBe` Right (sampled [Sample 60 True (0, 127) (0, 127) 0.5 [1, -1] [recorded 1]]))
+                >>= (`shouldBe` Right (sampled [Sample 60 True (0, 127) (0, 127) 0.5 [1, -1] Nothing [recorded 1]]))
 
         it "accepts both ends of the ranges of level and lanes and refuses the next value outside, as render does" $ do
             let line name number = ["[[sample]]", "key = 60", "takes = ['a.wav']", name ++ number] ++ steady
                 recording = Recording 48000 (Vector.fromList heard16)
-                fields = [ ("level = ", id, "level", "sampleLevel", 0, \x -> Sample 60 False (60, 60) (0, 127) x [0] [recording])
-                         , ("lanes = ", \x -> "[0.5, " ++ x ++ "]", "lanes 2", "sampleLanes", -1, \x -> Sample 60 False (60, 60) (0, 127) 1 [0.5, x] [recording]) ]
+                fields = [ ("level = ", id, "level", "sampleLevel", 0, \x -> Sample 60 False (60, 60) (0, 127) x [0] Nothing [recording])
+                         , ("lanes = ", \x -> "[0.5, " ++ x ++ "]", "lanes 2", "sampleLanes", -1, \x -> Sample 60 False (60, 60) (0, 127) 1 [0.5, x] Nothing [recording]) ]
             forM_ fields $ \(name, wrap, field, rendered, low, build) -> do
                 forM_ [low, 1] $ \x -> inTemporaryDirectory $ \directory -> do
                     Bytes.writeFile (directory </> "a.wav") (wav pcm16 two16)
@@ -657,8 +658,8 @@ spec = do
             refusesLines (["[[sample]]", "key = 60", "takes = ['a.wav']", "lanes = []"] ++ steady) "sample 1: lanes" "must not be empty"
             refusesLines (["[[sample]]", "key = 60", "takes = []"] ++ steady) "sample 1: takes" "must not be empty"
             let recording = Recording 48000 (Vector.fromList [0])
-            play (sampled [Sample 60 False (60, 60) (0, 127) 1 [] [recording]]) [] 1 >>= (`shouldBe` Left (RenderError "sampleLanes (none)"))
-            play (sampled [Sample 60 False (60, 60) (0, 127) 1 [0] []]) [] 1 >>= (`shouldBe` Left (RenderError "sampleTakes (none)"))
+            play (sampled [Sample 60 False (60, 60) (0, 127) 1 [] Nothing [recording]]) [] 1 >>= (`shouldBe` Left (RenderError "sampleLanes (none)"))
+            play (sampled [Sample 60 False (60, 60) (0, 127) 1 [0] Nothing []]) [] 1 >>= (`shouldBe` Left (RenderError "sampleTakes (none)"))
 
         it "names a field that is missing, unknown or of the wrong type" $ do
             let good = ["[[sample]]", "key = 60", "takes = ['a.wav']"]
@@ -666,7 +667,7 @@ spec = do
                 takes = "takes = ['a.wav']"
             refusesLines (entry [takes]) "sample 2: key" "is required"
             refusesLines (entry ["key = 60"]) "sample 2: takes" "is required"
-            refusesLines (entry ["key = 60", takes, "loop = 1"]) "sample 2: loop" "is not a known field"
+            refusesLines (entry ["key = 60", takes, "loop = 1"]) "sample 2: loop" "must be a table (found integer)"
             forM_ ["true", "[60]", "{ note = 60 }", "2026-12-22"] $ \value ->
                 refusesLines (entry ["key = " ++ value, takes]) "sample 2: key" "must be a note name or a whole number (found"
             forM_ ["1", "'true'", "[]"] $ \value ->
@@ -738,7 +739,7 @@ spec = do
             let audio n = Bytes.concat [le 2 (toInteger (scramble (n * 1000 + i) `shiftR` 49)) | i <- [0 .. 799]]
                 value n = Recording 48000 (Vector.fromList [fromIntegral (scramble (n * 1000 + i) `shiftR` 49) / 32768 | i <- [0 .. 799]])
                 expected = sampled
-                    [ Sample 45 True (40, 50) (1, 80) 1 [0] [value 1, value 2], Sample 57 False (48, 60) (70, 127) 0.5 [0] [value 3] ]
+                    [ Sample 45 True (40, 50) (1, 80) 1 [0] Nothing [value 1, value 2], Sample 57 False (48, 60) (70, 127) 0.5 [0] Nothing [value 3] ]
                 score = concat [[Event (100 * n) 1 (NoteOn key velocity)] | (n, (key, velocity)) <- zip [0 ..] [(k, v) | k <- [39, 40, 48, 50, 51, 60], v <- [69, 70, 80, 81]]]
             forM_ [("a-soft-1", 1), ("a-soft-2", 2), ("chord", 3)] $ \(name, n) ->
                 Bytes.writeFile (directory </> "samples" </> name ++ ".wav") (wav pcm16 (audio n))
@@ -747,6 +748,89 @@ spec = do
                 , "takes = [\"samples/a-soft-1.wav\", \"samples/a-soft-2.wav\"]"
                 , "[[sample]]", "key = 57", "keys = [48, 'C3']", "velocity = [70, 127]", "level = 0.5", "takes = ['samples/chord.wav']" ] ++ steady)
             sounds result expected {instrumentLevel = 1} score 3000
+
+    describe "loops in an instrument file" $ do
+        -- 600 samples at 48000 Hz are 12.5 ms.
+        let performance n = [toInteger (scramble (n * 1000 + i) `shiftR` 40) - 8388608 | i <- [0 .. 599]]
+            recorded n = Recording 48000 (Vector.fromList [fromInteger value / 8388608 | value <- performance n])
+            write directory name format values = Bytes.writeFile (directory </> name) (wav format (Bytes.concat (map (le 3) values)))
+            takes names = ["[[sample]]", "key = 60", "takes = " ++ show names]
+            second fields = takes ["a.wav"] ++ takes ["a.wav"] ++ fields ++ steady
+            refusesLoop fields = refusesLines (second ["loop = " ++ fields])
+            -- An instrument whose second sample has a loop and some takes.
+            blamesLoop names fields name problem = inTemporaryDirectory $ \directory -> do
+                write directory "a.wav" pcm24 (performance 1)
+                write directory "short.wav" pcm24 (take 480 (performance 2))
+                write directory "slow.wav" pcm24 {rate = 1000} (performance 3)
+                result <- loadLines directory (takes ["a.wav", "short.wav"] ++ takes names ++ ["loop = " ++ fields] ++ steady)
+                result `blames` (directory, "sample 2: loop.end_ms", name, problem)
+
+        it "are read with all their fields, without a crossfade when it is absent, and not at all when they are absent" $
+            forM_ [ ([], Nothing), (["loop = { start_ms = 4.5, end_ms = 9.25, crossfade_ms = 1.5 }"], Just (Loop 4.5 9.25 1.5))
+                  , (["loop = { start_ms = 4.5, end_ms = 9.25 }"], Just (Loop 4.5 9.25 0)), (["loop = { end_ms = 12, start_ms = 0 }"], Just (Loop 0 12 0))
+                  , (["[sample.loop]", "start_ms = 4", "end_ms = 9", "crossfade_ms = 4"], Just (Loop 4 9 4)) ] $ \(fields, expected) ->
+                inTemporaryDirectory $ \directory -> do
+                    write directory "a.wav" pcm24 (performance 1)
+                    result <- loadLines directory (takes ["a.wav"] ++ fields ++ steady)
+                    result `shouldBe` Right (sampled [Sample 60 False (60, 60) (0, 127) 1 [0] expected [recorded 1]])
+
+        it "need a start and an end, and no field that is unknown or of the wrong type" $ do
+            refusesLoop "{ end_ms = 9 }" "sample 2: loop.start_ms" "is required"
+            refusesLoop "{ start_ms = 4 }" "sample 2: loop.end_ms" "is required"
+            refusesLoop "{}" "sample 2: loop.start_ms" "is required"
+            refusesLoop "{ start_ms = 4, end_ms = 9, fade_ms = 1 }" "sample 2: loop.fade_ms" "is not a known field"
+            forM_ ["true", "[4, 9]", "'4'", "4.5"] $ \value -> refusesLoop value "sample 2: loop" "must be a table (found"
+            forM_ ["'4'", "true", "[4]"] $ \value -> do
+                refusesLoop ("{ start_ms = " ++ value ++ ", end_ms = 9 }") "sample 2: loop.start_ms" "must be a number (found"
+                refusesLoop ("{ start_ms = 4, end_ms = " ++ value ++ " }") "sample 2: loop.end_ms" "must be a number (found"
+                refusesLoop ("{ start_ms = 4, end_ms = 9, crossfade_ms = " ++ value ++ " }") "sample 2: loop.crossfade_ms" "must be a number (found"
+
+        it "keep to the rules of render, and are refused before any audio is read" $ do
+            forM_ ["-5e-324", "-1", "nan", "inf", "-inf"] $ \value -> do
+                refusesLoop ("{ start_ms = " ++ value ++ ", end_ms = 9 }") "sample 2: loop.start_ms" "must be finite and not negative"
+                refusesLoop ("{ start_ms = 4, end_ms = " ++ value ++ " }") "sample 2: loop.end_ms" "must be finite and not negative"
+                refusesLoop ("{ start_ms = 4, end_ms = 9, crossfade_ms = " ++ value ++ " }") "sample 2: loop.crossfade_ms" "must be finite and not negative"
+            refusesLoop "{ start_ms = 9, end_ms = 9 }" "sample 2: loop.end_ms" "must be after start_ms, which is 9.0 (found 9.0)"
+            refusesLoop "{ start_ms = 9.000000000000002, end_ms = 9 }" "sample 2: loop.end_ms" "must be after start_ms"
+            refusesLoop "{ start_ms = 4, end_ms = 9, crossfade_ms = 4.000000000000001 }" "sample 2: loop.crossfade_ms" "must be no longer than start_ms, which is 4.0"
+            refusesLoop "{ start_ms = 6, end_ms = 9, crossfade_ms = 3.0000000000000004 }" "sample 2: loop.crossfade_ms" "must be no longer than the loop"
+
+        it "must end within every take, which the error names, once rounded to its samples" $ do
+            -- The short one has 480 samples, 10 ms.
+            blamesLoop ["short.wav"] "{ start_ms = 1, end_ms = 10.02 }" "short.wav" "must not be after the end of the recording, which has 480 samples at 48000 Hz (found 10.02)"
+            blamesLoop ["a.wav", "short.wav", "a.wav"] "{ start_ms = 1, end_ms = 12 }" "short.wav" "must not be after the end"
+            blamesLoop ["short.wav", "a.wav"] "{ start_ms = 1, end_ms = 1e308 }" "short.wav" "must not be after the end"
+            blamesLoop ["a.wav", "slow.wav"] "{ start_ms = 1, end_ms = 1.4 }" "slow.wav" "must be at least one sample after start_ms, at 1000 Hz (found 1.4)"
+            inTemporaryDirectory $ \directory -> do
+                write directory "a.wav" pcm24 (performance 1)
+                write directory "short.wav" pcm24 (take 480 (performance 2))
+                forM_ ["10", "10.01", "10.000000000000002"] $ \end -> do
+                    result <- loadLines directory (takes ["a.wav", "short.wav"] ++ ["loop = { start_ms = 1, end_ms = " ++ end ++ " }"] ++ steady)
+                    either (Left . displayException) (Right . length . takesOf) result `shouldBe` Right 2
+
+        it "can differ between samples that name the same file, which is held once" $ inTemporaryDirectory $ \directory -> do
+            write directory "a.wav" pcm24 (performance 1)
+            let entry key loop = ["[[sample]]", "key = " ++ show (key :: Int), "level = 0.5", "takes = ['a.wav']"] ++ loop
+                file = entry 60 ["loop = { start_ms = 1, end_ms = 5 }"] ++ entry 61 ["loop = { start_ms = 5, end_ms = 12.5, crossfade_ms = 2.5 }"] ++ entry 62 []
+                audio = recordingAudio (recorded 1)
+            Right patch <- loadLines directory (file ++ steady)
+            and (zipWith shared (takesOf patch) (drop 1 (takesOf patch))) `shouldBe` True
+            forM_ [(60, endless 3000 (48, 240, 0) audio), (61, endless 3000 (240, 600, 120) audio), (62, audio <> Vector.replicate 2400 0)] $ \(key, expected) ->
+                play patch [Event 0 1 (NoteOn key 127)] 3000 >>= (`shouldBe` Right (concat [[x / 2, x / 2] | x <- Vector.toList expected]))
+            -- Each keeps to the file by itself.
+            forM_ [(1, "12.52", "5"), (2, "5", "12.52")] $ \(place, one, two) -> do
+                result <- loadLines directory (entry 60 ["loop = { start_ms = 1, end_ms = " ++ one ++ " }"] ++ entry 61 ["loop = { start_ms = 1, end_ms = " ++ two ++ " }"] ++ steady)
+                result `blames` (directory, "sample " ++ show (place :: Int) ++ ": loop.end_ms", "a.wav", "must not be after the end")
+
+        it "load as the same instrument built in Haskell, and render the same" $ inTemporaryDirectory $ \directory -> do
+            forM_ [1, 2, 3] $ \n -> write directory (show n ++ ".wav") pcm24 (performance n)
+            let expected = sampled
+                    [ Sample 57 True (0, 127) (0, 127) 0.2 [-1, 1] (Just (Loop 4.2 11.3 0.9)) [recorded 1, recorded 2], Sample 60 False (60, 60) (0, 127) 0.3 [0] Nothing [recorded 3] ]
+            result <- loadLines directory (
+                [ "[[sample]]", "key = 'A2'", "follow_pitch = true", "lanes = [-1, 1]", "level = 0.2", "takes = ['1.wav', '2.wav']"
+                , "loop = { start_ms = 4.2, end_ms = 11.3, crossfade_ms = 0.9 }"
+                , "[[sample]]", "key = 60", "level = 0.3", "takes = ['3.wav']" ] ++ steady)
+            sounds result expected [Event 0 1 (NoteOn 60 127), Event 900 1 (NoteOn 45 90), Event 3000 1 (NoteOff 60), Event 3500 1 (NoteOn 69 60)] 5000
 
     describe "keys" $ do
         let keyed value = ["[[sample]]", "key = " ++ value, "takes = ['a.wav']"] ++ steady
