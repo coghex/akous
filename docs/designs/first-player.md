@@ -125,6 +125,10 @@ These can be read today:
 | | `velocity` | the lowest and highest velocity, whole numbers from 0 to 127 | `[0, 127]` |
 | | `lanes` | a list of pan positions, -1 to 1 | `[0.0]` |
 | | `level` | 0 to 1 | 1 |
+| | `loop` | a loop | the sample plays once |
+| a loop | `start_ms` | zero or more | required |
+| | `end_ms` | zero or more, after `start_ms` | required |
+| | `crossfade_ms` | from zero to the shorter of `start_ms` and the loop | 0 |
 | `[filter]` | `kind` | `"ladder"` | required |
 | | `cutoff_hz` | 20 to 20000 | required |
 | | `resonance` | 0 to 1 | 0 |
@@ -164,6 +168,19 @@ These can be read today:
   there.
 - `lanes` and `takes` cannot be empty. Each take is a path relative to the
   instrument file. A file named more than once is read and held once.
+- A `loop` applies to each take of its sample. When a held note reaches `end_ms` it
+  goes on from `start_ms`, and what comes after `end_ms` is never heard. It goes round
+  until the note has been released and has faded out, so a note can last longer than its
+  recording.
+- `crossfade_ms` is the last part of the loop, in which it fades at equal power into
+  what comes just before `start_ms`. That suits a sound that changes, such as a chord. A
+  loop of exact cycles of a steady tone needs none: at equal power it would grow louder
+  in the middle. A crossfade of two loud parts can go beyond full level, and is mixed
+  like any other sound.
+- The times of a loop are times in the recording, before any transposition. In each
+  take they are rounded to the nearest sample, with half a sample going later. There
+  the loop must be at least one sample long, and must not end after the recording. An
+  error in this names the field and the WAV file.
 - A take is a mono RIFF WAV file of 16-bit integers, 24-bit integers or 32-bit
   float, at 1 to 384000 Hz. It has at most 2^26 samples, about 23 minutes at 48
   kHz.
@@ -179,7 +196,7 @@ These can be read today:
   for example, must be below half the rate.
 
 The examples below also show fields that are still to come: `[controls]`,
-`[[formant]]`, drum kits, and the loops of a sample.
+`[[formant]]` and drum kits.
 Until each is built it is refused like any unknown field.
 
 ### Drone
@@ -324,7 +341,7 @@ velocity = [1, 80]
 takes = ["samples/a-soft-1.wav", "samples/a-soft-2.wav"]
 ```
 
-Later, a sample can also have a loop:
+A loop lets a note be held for longer than its recording:
 
 ```toml
 loop = { start_ms = 4200, end_ms = 13800, crossfade_ms = 900 }
