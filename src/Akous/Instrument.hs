@@ -1,6 +1,7 @@
 -- | Instruments, and the rules their settings follow wherever they come from.
 module Akous.Instrument
     ( Instrument (..)
+    , Mode (..)
     , Oscillator (..)
     , Waveform (..)
     , Noise (..)
@@ -98,7 +99,17 @@ data Instrument = Instrument
     , instrumentDrive :: Double
     , instrumentLevel :: Double
     , instrumentPan :: Double
+    , instrumentMode :: Mode
     } deriving (Eq, Show)
+
+-- | What happens to the other notes of an instrument when one starts. 'Poly'
+-- leaves them to sound together. 'Mono' cuts them: each fades to nothing in 5 ms,
+-- whether it is held or released, and does not come back when the new note ends.
+-- Of several that start at one frame, only the last sounds.
+--
+-- A note that has no source for its key cuts nothing. Each channel, and each of
+-- the effects' instruments, cuts only its own notes.
+data Mode = Poly | Mono deriving (Eq, Show)
 
 -- | A setting that breaks a rule: its field in Haskell, its field in a file, and
 -- what is wrong with it.

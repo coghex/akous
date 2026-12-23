@@ -45,7 +45,7 @@ test-suite akous-test
     type: exitcode-stdio-1.0
     hs-source-dirs: test, first-listen
     main-is: Main.hs
-    other-modules: FirstListen, InstrumentFiles, SampleFiles, Scores, StandIn, Temporary
+    other-modules: FirstListen, InstrumentFiles, Mono, SampleFiles, Scores, StandIn, Temporary
     ghc-options: -threaded
     build-tool-depends: akous:first-listen
     build-depends: base >=4.22 && <4.23, akous, bytestring, directory, filepath, hspec, process, vector

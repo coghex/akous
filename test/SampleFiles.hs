@@ -94,7 +94,7 @@ sampleLines :: [String] -> [String]
 sampleLines names = ["[[sample]]", "key = 60", "takes = " ++ show names] ++ steady
 
 sampled :: [Sample] -> Instrument
-sampled samples = Instrument [] [] samples Nothing flat 0 1 0
+sampled samples = Instrument [] [] samples Nothing flat 0 1 0 Poly
 
 loadLines :: FilePath -> [String] -> IO (Either LoadError Instrument)
 loadLines directory file = do
@@ -613,7 +613,7 @@ spec = do
                 write directory ["a.wav", "b.wav", "c.wav"]
                 let expected = Instrument [Oscillator Saw 16 0 0.2 0] [Noise Pink 0.1]
                         [Sample 60 True 0.75 [-0.5, 0.25] [recorded 1, recorded 2], Sample 0 False 1 [0] [recorded 3]]
-                        Nothing (Envelope 1 0 1 5) 0.2 0.9 0.1
+                        Nothing (Envelope 1 0 1 5) 0.2 0.9 0.1 Poly
                 result <- loadLines directory
                     [ "drive = 0.2", "level = 0.9", "pan = 0.1", "[[oscillator]]", "waveform = 'saw'", "footage = 16", "level = 0.2"
                     , "[[noise]]", "color = 'pink'", "level = 0.1"
