@@ -51,15 +51,15 @@ executable stand-ins
     import: language
     hs-source-dirs: stand-ins, first-listen
     main-is: Main.hs
-    other-modules: StandIn
+    other-modules: Placing, StandIn
     build-depends: base >=4.22 && <4.23, akous, bytestring, directory, filepath, vector
 
 test-suite akous-test
     import: language
     type: exitcode-stdio-1.0
-    hs-source-dirs: test, first-listen, command
+    hs-source-dirs: test, first-listen, command, stand-ins
     main-is: Main.hs
-    other-modules: Chokes, Controls, FirstListen, Formants, InstrumentFiles, Kits, Loops, Mono, Portfolio, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Tracks
+    other-modules: Chokes, Controls, FirstListen, Formants, InstrumentFiles, Kits, Loops, Mono, Placing, Portfolio, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Tracks
     ghc-options: -threaded
     c-sources: test/moving.c, test/reading.c, test/ringing.c
     include-dirs: cbits

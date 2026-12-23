@@ -3,19 +3,18 @@
 module Main (main) where
 
 import Akous (Recording (..))
-import Control.Exception (IOException, bracketOnError, try)
+import Control.Exception (IOException, try)
 import Control.Monad (forM_, unless)
 import qualified Data.ByteString.Builder as Builder
 import Data.Bits (shiftR)
 import Data.Int (Int32)
 import qualified Data.Vector.Storable as Vector
+import Placing (provide)
 import StandIn (chordTake)
-import System.Directory
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist)
 import System.Environment (getArgs)
 import System.Exit (die)
 import System.FilePath ((</>))
-import System.IO (hClose, openBinaryTempFileWithDefaultPermissions)
-import System.IO.Error (catchIOError, isDoesNotExistError)
 
 main :: IO ()
 main = getArgs >>= \arguments -> case arguments of
@@ -54,27 +53,13 @@ standIns replace = do
         createDirectoryIfMissing False folder
         forM_ recordings $ \(name, seed, keys) -> do
             let path = folder </> name
-            taken <- if replace then pure False else occupied path
-            unless taken $ writeWhole path (chordTake (fromIntegral seed) (map frequency keys) seconds seconds)
-            putStrLn ((if taken then "left " else "wrote ") ++ path)
+            written <- provide replace path
+                (pure (wav (chordTake (fromIntegral seed) (map frequency keys) seconds seconds)))
+            putStrLn ((if written then "wrote " else "left ") ++ path)
     either (\problem -> die ("stand-ins: " ++ show (problem :: IOException))) pure result
   where
     frequency key = 440 * 2 ** ((fromIntegral key - 69) / 12)
     seconds = 8
-
--- | Whether anything has a path, a link that leads nowhere included.
-occupied :: FilePath -> IO Bool
-occupied path = (True <$ pathIsSymbolicLink path) `catchIOError` \problem ->
-    if isDoesNotExistError problem then pure False else ioError problem
-
--- | Write a recording all at once, so that one cut short is never taken for whole.
-writeWhole :: FilePath -> Recording -> IO ()
-writeWhole path recording =
-    bracketOnError (openBinaryTempFileWithDefaultPermissions folder "stand-in.tmp")
-        (\(temporary, file) -> hClose file >> removeFile temporary) $ \(temporary, file) -> do
-            Builder.hPutBuilder file (wav recording)
-            hClose file
-            renameFile temporary path
 
 -- | A mono WAV file of 24 bits.
 wav :: Recording -> Builder.Builder

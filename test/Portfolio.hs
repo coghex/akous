@@ -2,11 +2,15 @@
 module Portfolio (spec) where
 
 import Akous
+import Control.Concurrent (forkOn, getNumCapabilities, newEmptyMVar, putMVar, setNumCapabilities, takeMVar)
+import Control.Exception (IOException, bracket, throw, try)
 import Control.Monad (filterM, forM, forM_)
 import qualified Data.ByteString as Bytes
+import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Char8 as Text
 import Data.List (find, isPrefixOf, nub, sort)
 import qualified Data.Vector.Storable as Vector
+import qualified Placing
 import System.Directory
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
@@ -80,6 +84,9 @@ climbs controller line = foldr join [] [(seconds frame, value) | Event frame _ (
   where
     join change (run@((_, next) : _) : rest) | next > snd change && next <= snd change + 4 = (change : run) : rest
     join change runs = [change] : runs
+
+standIn :: Builder.Builder
+standIn = Builder.string7 "a stand-in"
 
 spec :: Spec
 spec = do
@@ -208,6 +215,48 @@ spec = do
             after' <- contents
             map fst after' `shouldBe` sort ("notes.txt" : names)
             [name | (name, bytes) <- after', lookup name (("notes.txt", own) : original) /= Just bytes] `shouldBe` []
+
+        it "leaves what has taken the name while a file was made" $ do
+            let own = Text.pack "a recording of the owner's"
+                recording path = Bytes.writeFile path own
+                link path = createFileLink (path ++ ".away") path
+                stays path = Bytes.readFile path >>= (`shouldBe` own)
+                stillLeads path = do
+                    getSymbolicLinkTarget path >>= (`shouldBe` (path ++ ".away"))
+                    doesPathExist (path ++ ".away") >>= (`shouldBe` False)
+                -- By itself, and after the first look has found nothing.
+                ways = [ \path takes -> takes >> Placing.place False path standIn, \path takes -> Placing.provide False path (standIn <$ takes) ]
+            forM_ ways $ \way -> forM_ [(recording, stays), (link, stillLeads), (createDirectory, \path -> listDirectory path >>= (`shouldBe` []))] $
+                \(takes, check) -> inTemporaryDirectory $ \folder -> do
+                    way (folder </> "a.wav") (takes (folder </> "a.wav")) >>= (`shouldBe` False)
+                    check (folder </> "a.wav")
+                    -- And with the name taken from the start, nothing is made.
+                    Placing.provide False (folder </> "a.wav") (fail "made") >>= (`shouldBe` False)
+                    listDirectory folder >>= (`shouldBe` ["a.wav"])
+
+        -- At the same moment, so on several processors.
+        it "lets only one of several files take a name" $ inTemporaryDirectory $ \folder -> bracket getNumCapabilities setNumCapabilities $ \_ -> do
+            setNumCapabilities 4
+            forM_ [1 .. 100 :: Int] $ \n -> do
+                let path = folder </> show n
+                dones <- forM [1 .. 8 :: Int] $ \writer -> do
+                    done <- newEmptyMVar
+                    _ <- forkOn writer (try (Placing.place False path (Builder.intDec writer)) >>= putMVar done)
+                    pure done
+                results <- mapM takeMVar dones
+                winners <- forM (zip [1 :: Int ..] results) $ \(writer, result) -> case result of
+                    Left problem -> fail (show (problem :: IOException))
+                    Right placed -> pure [writer | placed]
+                contents <- Bytes.readFile path
+                map (Text.pack . show) (concat winners) `shouldBe` [contents]
+                length <$> listDirectory folder >>= (`shouldBe` n)
+
+        it "leaves nothing behind when it fails" $ inTemporaryDirectory $ \folder ->
+            forM_ [False, True] $ \replace ->
+                -- A name that is too long, and a file that is cut short.
+                forM_ [(replicate 300 'a', standIn), ("a.wav", standIn <> throw (userError "cut short"))] $ \(name, contents) -> do
+                    Placing.place replace (folder </> name) contents `shouldThrow` (const True :: Selector IOException)
+                    listDirectory folder >>= (`shouldBe` [])
 
         it "is needed before the piece can be rendered" $ withPiece $ \directory -> do
             (code, output, problems) <- readCreateProcessWithExitCode
