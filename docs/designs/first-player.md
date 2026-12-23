@@ -571,7 +571,8 @@ at once. A prepared track can be played any number of times.
   its ceiling, moves over 50 ms and stays for the tracks that follow.
 - `status` says whether music is stopped, playing, paused or finished, where it is and how
   long it is. A track is finished once its tail has ended.
-- A request is either accepted or, when the queue is full, refused without any effect.
+- A request is either accepted or refused without any effect. It is refused when the queue is
+  full, when there is no memory for it, and after `withAkous` has ended.
 
 `Placement` holds level and pan for now and is where spatial audio will go.
 Without a sound card, `withAkous` still runs, every call works silently, music keeps its
