@@ -35,6 +35,8 @@ import System.IO.Error (isDoesNotExistError)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, readProcessWithExitCode, waitForProcess)
 import Temporary (inTemporaryDirectory)
 import Test.Hspec
+import qualified Titles
+import qualified TrackLists
 import qualified Tracks
 
 settings :: RenderSettings
@@ -315,6 +317,8 @@ main = hspec $ do
     describe "sample files" SampleFiles.spec
 
     describe "tracks" Tracks.spec
+    describe "the title of a track and the text about it" Titles.spec
+    describe "the list of the tracks in a folder" TrackLists.spec
 
     describe "the portfolio" Portfolio.spec
 

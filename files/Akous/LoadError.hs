@@ -3,6 +3,7 @@ module Akous.LoadError
     ( LoadError (..)
     , loadError
     , unreadable
+    , unlisted
     , isOrdinaryFile
     , readOrdinary
     ) where
@@ -49,8 +50,14 @@ loadError :: FilePath -> String -> LoadError
 loadError file = LoadError file Nothing Nothing Nothing Nothing
 
 unreadable :: FilePath -> IOException -> LoadError
-unreadable file err =
-    loadError file ("cannot be read: " ++ show err {ioe_location = "", ioe_filename = Nothing})
+unreadable = failed "cannot be read"
+
+-- | The same for a folder whose files cannot be listed.
+unlisted :: FilePath -> IOException -> LoadError
+unlisted = failed "cannot be listed"
+
+failed :: String -> FilePath -> IOException -> LoadError
+failed problem file err = loadError file (problem ++ ": " ++ show err {ioe_location = "", ioe_filename = Nothing})
 
 -- | Whether a path leads to an ordinary file, which it finds without opening it.
 -- Throws an 'IOError' if the path leads nowhere.
