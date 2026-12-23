@@ -1,3 +1,5 @@
+/* For what POSIX adds to C11. */
+#define _DEFAULT_SOURCE
 #include "akous_engine.h"
 #include "orchestra.h"
 
@@ -317,7 +319,7 @@ static int model_frame(Rig *rig, float *output)
         ++count;
     }
     for (int side = 0; side < 2; ++side) {
-        output[side] = exact && count == 1 ? last[side]
+        output[side] = !count ? 0.0f : exact && count == 1 ? last[side]
             : (float)(within(sum[side], ceiling) * level);
         rig->highest = fmax(rig->highest, fabs(output[side]));
         EXPECT(fabs(output[side]) <= ceiling, "the model is above the ceiling");

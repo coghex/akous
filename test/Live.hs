@@ -75,13 +75,15 @@ data Hooks = Hooks
     { making :: IORef (IO Bool)
     -- ^ Done before a performance is made. Whether there is memory for it.
     , collecting :: IORef (IO ())
+    , between :: IORef (IO ())
+    -- ^ Done once, by the next that reads the report and then the queue.
     , madeCount, freedCount :: IORef Int
     }
 
 -- | All performances must be freed when this returns, however it does.
 counting :: (Output -> IO Driver) -> Settings -> (Hooks -> Akous -> IO a) -> IO a
 counting open settings action = do
-    hooks <- Hooks <$> newIORef (pure True) <*> newIORef (pure ()) <*> newIORef 0 <*> newIORef 0
+    hooks <- Hooks <$> newIORef (pure True) <*> newIORef (pure ()) <*> newIORef (pure ()) <*> newIORef 0 <*> newIORef 0
     let means = Means
             { openDriver = open
             , makePerformance = \material number place -> do
@@ -91,6 +93,7 @@ counting open settings action = do
                     createPerformance material number place
             , freePerformance = \performance -> count (freedCount hooks) >> destroyPerformance performance
             , beforeCollecting = join (readIORef (collecting hooks))
+            , betweenReads = join (atomicModifyIORef' (between hooks) (\act -> (pure (), act)))
             }
         count counter = atomicModifyIORef' counter (\n -> (n + 1, ()))
     result <- try (withAkousBy means settings (action hooks))
@@ -320,6 +323,52 @@ spec = around withTracks $ do
             expected <- drop 802 <$> alone file 0 1401
             maximum (zipWith (\a b -> abs (a - 0.75 * b)) actual expected) `shouldSatisfy` (< 1e-6)
 
+        it "is one that there was, whatever is carried out while it is made" $ \Tracks' {first} -> withDesk 8000 $ \desk -> do
+            let akous = deskAkous desk
+                memory = writeIORef (making (deskHooks desk)) . pure
+                -- What is asked for and carried out between the two things that status reads.
+                during requests = do
+                    -- The second time takes what the first has carried out from the queue.
+                    writeIORef (between (deskHooks desk)) (forM_ requests (ask desk) >> settle desk >> settle desk)
+                    found <- status akous
+                    -- The settling did not take the place of the status.
+                    status akous `shouldReturn` found
+                    pure (statusMusic found, statusPosition found, statusLevel found, length (statusProblems found))
+            file <- prepared akous first
+            during [(`setMusicLevel` 0.5), (`play` file)] `shouldReturn` (Playing, 0, 0.5, 0)
+            during [(`seek` 1), pause, (`setMusicLevel` 0.25)] `shouldReturn` (Paused, 1, 0.25, 0)
+            during [stop, (`setMusicLevel` 1)] `shouldReturn` (Stopped, 0, 1, 0)
+            memory False >> ask desk (`play` file)
+            eventually "without memory" (not . null . statusProblems <$> status akous)
+            void (advance desk 401)
+            memory True
+            during [(`play` file), (`seek` 2)] `shouldReturn` (Playing, 2, 1, 0)
+
+        it "is one that there was, while another thread keeps asking" $ \Tracks' {minute} -> withDesk 8000 $ \desk -> do
+            let akous = deskAkous desk
+            file <- prepared akous minute
+            ask desk (`play` file) >> ask desk stop >> settle desk
+            over <- newIORef False
+            ended <- newEmptyMVar
+            let repeating act = void (forkFinally act (putMVar ended))
+                until' act = readIORef over >>= \done -> unless done (act >> yield >> until' act)
+                -- A time and then a level that belongs to it, which only one thread asks for.
+                insist wanted = wanted akous >>= \done -> when (done == Refused) (readIORef over >>= \late -> unless late (yield >> insist wanted))
+                asking n = readIORef over >>= \done -> unless done $ do
+                    insist (`seek` fromIntegral n)
+                    insist (`setMusicLevel` (fromIntegral n / 64))
+                    asking ((n + 1) `mod` 50 :: Int)
+            insist (`setMusicLevel` (49 / 64))
+            insist (`seek` 49)
+            (do repeating (until' (void (advance desk 1)))
+                repeating (asking 0)
+                found <- replicateM 20000 (status akous <* yield)
+                let belongs now = level == time || (level + 1) `mod` 50 == time
+                      where (time, level) = (round (statusPosition now), round (64 * statusLevel now)) :: (Int, Int)
+                take 3 (filter (not . belongs) found) `shouldBe` []
+                length (filter ((> 5) . statusPosition) found) `shouldSatisfy` (> 0))
+                `finally` (writeIORef over True >> replicateM_ 2 (takeMVar ended))
+
     describe "after a stop" $ do
         it "seeks in silence, and plays from there" $ \Tracks' {first} -> withDesk 48000 $ \desk -> do
             file <- prepared (deskAkous desk) first
@@ -423,6 +472,22 @@ spec = around withTracks $ do
             status akous `shouldReturn` before
             ask desk resume >> settle desk
             playsFrom desk file 8000
+
+        it "is not refused for what has been carried out since it looked" $ \_ -> withDesk 8000 $ \desk -> do
+            let akous = deskAkous desk
+                hooks = deskHooks desk
+            replicateM_ 63 (ask desk (`setMusicLevel` 1))
+            gate <- newEmptyMVar
+            -- Two find 63 that wait. Then these are carried out, and both join. The worker is held
+            -- up, for it would tidy the queue.
+            writeIORef (between hooks) $ do
+                writeIORef (between hooks) $ do
+                    eventually "carried out" (advance desk 0 >> (== 63) . fst <$> report (deskEngine desk))
+                    writeIORef (collecting hooks) (readMVar gate)
+                ask desk stop
+            stop akous `shouldReturn` Accepted
+            writeIORef (collecting hooks) (pure ()) >> putMVar gate ()
+            eventually "both" (advance desk 0 >> (== 65) . fst <$> report (deskEngine desk))
 
         it "is refused while 64 wait behind one that waits for a fade" $ \Tracks' {first} -> withDesk 8000 $ \desk -> do
             let akous = deskAkous desk

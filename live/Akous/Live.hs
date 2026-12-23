@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 -- | Music through the sound card. The functions that a game calls put requests in a queue,
 -- a worker makes the performances that they need and hands them on, and the engine in C
 -- carries them out.
@@ -33,7 +34,7 @@ import Akous.Request
 import Control.Concurrent (forkIOWithUnmask, killThread, threadDelay)
 import Control.Concurrent.MVar
 import Control.Exception
-import Control.Monad (forM_, unless, void, when)
+import Control.Monad (forM_, unless, void)
 import Data.Foldable (find)
 import Data.IORef
 import qualified Data.Map.Strict as Map
@@ -83,6 +84,7 @@ data Akous = Akous
     , akousState :: !(IORef State)
     , akousWake :: !(MVar ())
     -- ^ Filled when there is something for the worker to do.
+    , akousBetween :: !(IO ())
     }
 
 data State
@@ -99,12 +101,18 @@ data Link = Link
 -- | What has been asked for.
 data Queue = Queue
     { waiting :: !(Seq (Word64, Request))
-    -- ^ Accepted, numbered and not known to be carried out.
+    -- ^ Accepted, numbered and not carried out by the report below.
+    , known :: !Report
+    -- ^ The latest that something was taken out by. Whoever finds that the engine's own
+    -- report is older than this must use this one, or requests would be missing.
     , lastNumber :: !Word64
     , askedLevel :: !Double
     , noMemory :: !Bool
     -- ^ For the last performance that was needed.
     }
+
+-- | The number of the last request that was carried out, and what the music was then.
+type Report = (Word64, Now)
 
 requestLimit :: Int
 requestLimit = 64
@@ -136,6 +144,9 @@ data Means = Means
     , freePerformance :: Ptr Performance -> IO ()
     , beforeCollecting :: IO ()
     -- ^ The worker does this each time before it frees what the engine gave back.
+    , betweenReads :: IO ()
+    -- ^ A request and 'status' do this after they have read the engine's report, and before
+    -- they read the queue.
     }
 
 -- | What asks the engine for frames, at a rate that does not change. After it is closed, it
@@ -153,6 +164,7 @@ usualMeans = Means
     , makePerformance = createPerformance
     , freePerformance = destroyPerformance
     , beforeCollecting = pure ()
+    , betweenReads = pure ()
     }
 
 outputDriver :: Bool -> Ptr Cards -> IO Driver
@@ -180,9 +192,9 @@ withAkousBy means settings action = do
     flip finally discardAll $ bracket (openDriver means (settingsOutput settings)) closeDriver $ \driver -> do
         engine <- newEngine (driverRate driver)
         name <- newUnique
-        state <- newIORef (Open (Link engine (driverProblem driver)) (Queue Seq.empty 0 1 False))
+        state <- newIORef (Open (Link engine (driverProblem driver)) (Queue Seq.empty (0, NoTrack) 0 1 False))
         wake <- newEmptyMVar
-        let akous = Akous name (driverRate driver) (settingsVoices settings) (settingsSeed settings) state wake
+        let akous = Akous name (driverRate driver) (settingsVoices settings) (settingsSeed settings) state wake (betweenReads means)
         -- The engine must stay until the driver is closed.
         withForeignPtr engine $ \running -> flip finally (closeDriver driver) $
             withWorker (work means akous running alive discard) $
@@ -219,11 +231,11 @@ work means akous engine alive discard = do
                 Just (number, wanted) -> handOn number wanted current >>= go number
 
         nextAfter done = do
-            (carried, _) <- report engine
+            latest <- report engine
             atomicModifyIORef' (akousState akous) $ \state -> case state of
                 -- What has been carried out goes, or it would keep its track.
-                Open link queue -> let left = uncarried carried queue
-                                   in (Open link queue {waiting = left}, find ((> done) . fst) left)
+                Open link queue -> let left = without latest queue
+                                   in (Open link left, find ((> done) . fst) (waiting left))
                 Closed _ -> (state, Nothing)
 
         -- The audio thread cannot call when it gives something back, so look now and then
@@ -283,32 +295,45 @@ work means akous engine alive discard = do
     go 0 None
 
 -- | Join the queue.
+--
+-- With a report that is out of date the queue can look full when it is not. So it is only
+-- full if nothing has been carried out since the report. Otherwise this tries again, which
+-- takes another block of the audio thread each time. Other threads cannot keep it here.
 request :: Akous -> Request -> IO Accepted
-request akous !wanted = mask_ $ do
-    state <- readIORef (akousState akous)
-    case state of
-        Closed _ -> pure Refused
-        Open link _ -> do
-            (carried, _) <- withForeignPtr (linkEngine link) report
-            accepted <- atomicModifyIORef' (akousState akous) (joining carried)
-            when (accepted == Accepted) $ void (tryPutMVar (akousWake akous) ())
-            pure accepted
+request akous !wanted = mask_ $ readIORef (akousState akous) >>= \case
+    Closed _ -> pure Refused
+    Open link _ -> withForeignPtr (linkEngine link) report >>= joinWith link
   where
-    joining carried state = case state of
-        Open link queue | left <- uncarried carried queue, Seq.length left < requestLimit ->
-            let number = lastNumber queue + 1
-            in (Open link queue
-                { waiting = left |> (number, wanted)
+    joinWith link latest = do
+        akousBetween akous
+        joined <- atomicModifyIORef' (akousState akous) (joining latest)
+        case joined of
+            Just Accepted -> Accepted <$ tryPutMVar (akousWake akous) ()
+            Just Refused -> pure Refused
+            Nothing -> do
+                now <- withForeignPtr (linkEngine link) report
+                if fst now == fst latest then pure Refused else joinWith link now
+    -- Nothing if it looks full.
+    joining latest state = case state of
+        Closed _ -> (state, Just Refused)
+        Open link queue
+            | Seq.length (waiting left) >= requestLimit -> (Open link left, Nothing)
+            | otherwise -> (Open link left
+                { waiting = waiting left |> (number, wanted)
                 , lastNumber = number
                 , askedLevel = case wanted of
                     SetLevel level -> level
-                    _ -> askedLevel queue
-                }, Accepted)
-        _ -> (state, Refused)
+                    _ -> askedLevel left
+                }, Just Accepted)
+          where
+            left = without latest queue
+            number = lastNumber left + 1
 
--- | The requests that wait, given the number of the last that was carried out.
-uncarried :: Word64 -> Queue -> Seq (Word64, Request)
-uncarried carried = Seq.dropWhileL ((<= carried) . fst) . waiting
+-- | The queue without the requests that a report has carried out.
+without :: Report -> Queue -> Queue
+without latest queue
+    | fst latest <= fst (known queue) = queue
+    | otherwise = queue {waiting = Seq.dropWhileL ((<= fst latest) . fst) (waiting queue), known = latest}
 
 -- | Play a track from its beginning, in place of any other. That one fades out over 50 ms
 -- while the new one starts. Throws a 'RenderError' if another 'Akous' prepared the track.
@@ -360,20 +385,28 @@ data Status = Status
     } deriving (Eq, Show)
 
 status :: Akous -> IO Status
-status akous = do
-    -- As a write too, so that the report read next is no older than the queue.
-    state <- atomicModifyIORef' (akousState akous) (\state -> (state, state))
-    case state of
-        Closed level -> pure (Status Stopped 0 0 level [])
-        Open link queue -> do
-            (carried, reported) <- withForeignPtr (linkEngine link) report
-            card <- linkProblem link
-            let now = foldl' (\music -> after music . snd) reported (uncarried carried queue)
-                problems = maybeToList card ++ ["there was no memory for the last play, seek or resume" | noMemory queue]
-                seconds frames = fromIntegral frames / fromIntegral (akousRate akous)
-            pure $! case now of
-                NoTrack -> Status Stopped 0 0 (askedLevel queue) problems
-                Now music position total -> Status music (seconds position) (seconds total) (askedLevel queue) problems
+status akous = readIORef (akousState akous) >>= \case
+    Closed level -> pure (closedAt level)
+    Open link _ -> do
+        -- In this order. Every request that the report has carried out is in the queue that is
+        -- read after it, or was taken out by a report that is there too and that is later.
+        latest <- withForeignPtr (linkEngine link) report
+        akousBetween akous
+        -- As a write too, so that it is really read after the report.
+        atomicModifyIORef' (akousState akous) (\state -> (state, state)) >>= \case
+            Closed level -> pure (closedAt level)
+            Open _ queue -> do
+                -- This does not depend on any request.
+                card <- linkProblem link
+                let (carried, reported) = if fst latest >= fst (known queue) then latest else known queue
+                    pending = Seq.dropWhileL ((<= carried) . fst) (waiting queue)
+                    problems = maybeToList card ++ ["there was no memory for the last play, seek or resume" | noMemory queue]
+                    seconds frames = fromIntegral frames / fromIntegral (akousRate akous)
+                pure $! case foldl' (\music -> after music . snd) reported pending of
+                    NoTrack -> Status Stopped 0 0 (askedLevel queue) problems
+                    Now music position total -> Status music (seconds position) (seconds total) (askedLevel queue) problems
+  where
+    closedAt level = Status Stopped 0 0 level []
 
 -- | Prepare a track, given how to do it at a rate, with a number of voices and a seed.
 prepareWith :: Akous -> (Int -> Int -> Word64 -> IO (Either RenderError (ForeignPtr Material, Word64)))
