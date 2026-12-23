@@ -14,7 +14,7 @@ int test_settings(unsigned rate, double cutoff, double level,
     AkousCore *core = akous_create(rate, 0, 1, 1, 1, 0, 0, 0, 0, changes);
     if (!core)
         return 0;
-    int ready = akous_instrument(core, 0, 0, 0, 0, 0, 0.0, level, 0.0);
+    int ready = akous_instrument(core, 0, 0, 0, 0, 0, 0, 0.0, level, 0.0);
     akous_envelope(core, 0, 0, 0.0, 0.0, 1.0, 0.0);
     akous_filter(core, 0, cutoff, 0.0, 0.0, 0.0);
     for (size_t i = 0; i < changes; ++i)

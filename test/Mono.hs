@@ -49,7 +49,7 @@ flat :: Envelope
 flat = Envelope 0 0 1 0
 
 tone, hiss :: Instrument
-tone = Instrument [Oscillator Sine 8 0 0.3 (-0.4)] [] [] Nothing flat 0 1 0 Poly []
+tone = Instrument [Oscillator Sine 8 0 0.3 (-0.4)] [] [] Nothing flat 0 1 0 Poly [] []
 hiss = tone {oscillators = [], noises = [Noise White 0.2, Noise Pink 0.1]}
 
 mono, poly :: Instrument -> Instrument

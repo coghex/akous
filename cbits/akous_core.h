@@ -23,7 +23,7 @@ void akous_destroy(AkousCore *core);
  * zero. A group is one more than the index of an instrument in it, and music and
  * effects cannot share one. */
 int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
-                     size_t noises, size_t samples, size_t cut_group,
+                     size_t noises, size_t samples, size_t formants, size_t cut_group,
                      double drive, double level, double pan);
 /* Once an instrument of the music is set, a level and pan that apply after its own. */
 void akous_place(AkousCore *core, size_t instrument, double level, double pan);
@@ -46,6 +46,10 @@ void akous_lane(AkousCore *core, size_t instrument, size_t sample, size_t index,
 int akous_take(AkousCore *core, size_t instrument, size_t sample, size_t index,
                unsigned rate, const float *audio, size_t length,
                size_t loop_start, size_t loop_end, size_t loop_crossfade);
+/* Formants filter the sum of a note's sources, side by side, and what they give is added.
+ * The frequency is below half the rate. */
+void akous_formant(AkousCore *core, size_t instrument, size_t index,
+                   double hz, double q, double gain);
 /* Envelope, compressor and hold times are in frames. */
 void akous_envelope(AkousCore *core, size_t instrument, int filter,
                     double attack, double decay, double sustain, double release);
