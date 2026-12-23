@@ -586,8 +586,11 @@ each one to the audio thread.
   music starts at the same time.
 - `setMusicLevel` is the volume of the music, from 0 to 1. It comes after the music bus and
   its ceiling, moves over 50 ms and stays for the tracks that follow.
-- `status` says whether music is stopped, playing, paused or finished, where it is and how
-  long it is. A track is finished once its tail has ended.
+- `status` says which prepared track is the current one, whether music is stopped, playing,
+  paused or finished, where it is and how long it is. A track is finished once its tail has
+  ended. Two prepared tracks are equal only if they come from the same call of `prepareTrack`.
+- `preparedSeconds` gives the length of a prepared track before it is played, and
+  `trackInstruments` the instrument files and kits that a track's channels name.
 - A request is either accepted or refused without any effect. It is refused when the queue is
   full, and after `withAkous` has ended.
 
@@ -633,7 +636,10 @@ Space Play/Pause   s Stop   r/F −/+10s   p Restart   R Repeat
 
 - `Enter` reads the track's files again, so an edited instrument is heard at once. What is
   playing goes on until the new performance is ready.
-- An error in a track's files is shown in the player, and what is playing goes on.
+- An error in a track's files is shown in the player, and what is playing goes on. A long
+  one wraps over as many lines as it needs, and the panes give up rows for it, down to 5.
+- With Details in use and a text taller than the pane, up and down move through the text
+  first, and then on to the next detail.
 - A level lasts for the session and belongs to its track. Unlike in Alternatim it is heard
   while it is changed.
 - The list has the tracks directly in the folder that was opened, and the folders directly

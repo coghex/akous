@@ -5,8 +5,9 @@ to perform MIDI scores live on synthesized and sampled instruments, with
 effects mixed into the same output.
 
 **Status:** early. The library loads tracks, instruments and MIDI scores from
-files, and plays a track live through the sound card, with pause, seek and volume. It
-also renders music and effects to memory or a WAV file. Effects do not play live yet.
+files, and plays a track live through the sound card, with pause, seek and volume. A
+player in the terminal does the same for a folder of tracks. Akous also renders music and
+effects to memory or a WAV file. Effects do not play live yet.
 
 The [vision](docs/vision.md) describes where it is going:
 
@@ -25,6 +26,41 @@ Requires GHC 9.14.1 and Cabal 3.18.1.0.
 ```sh
 cabal build
 ```
+
+The player's screen needs the development files of ncurses, which macOS has. On Debian and
+Ubuntu they are in `libncurses-dev`. A project that uses only the library does not need them.
+
+## Play tracks in the terminal
+
+From the root of the repository, the first command writes stand-ins for the recordings of
+the piece in `portfolio`, and the second opens the player on that folder:
+
+```sh
+cabal run stand-ins
+cabal run exe:akous -- play
+```
+
+For other tracks, name their folder: `cabal run exe:akous -- play FOLDER`. With `--silent`
+before the folder it uses no sound card and makes no sound.
+
+| Key | Action |
+| --- | --- |
+| `j` `k`, `↓` `↑` | Move down or up in the pane in use |
+| `l`, `→` | Open a folder, or go to a track's details |
+| `h`, `←` | Close a folder, or go back to the tracks |
+| `Esc` | Go back to the tracks |
+| `Enter` | Open or close a folder, or play a track |
+| `Space` | Pause or go on |
+| `s` | Stop, and go back to the beginning |
+| `r`, `F` | Go back or forward 10 seconds |
+| `p` | Play the current track from its beginning |
+| `R` | Repeat the track when it finishes, or not |
+| `-`, `+` | In the details, with Level highlighted, change the track's level |
+| `q`, `Ctrl-C` | Quit |
+
+`Enter` reads the track's files again, so a change to them is heard at once. An error in
+them is shown, and what is playing goes on. Without a current track, `Space` and `p` play the
+highlighted one.
 
 ## Render a track
 
