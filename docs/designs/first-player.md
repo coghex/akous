@@ -53,8 +53,28 @@ Each time is worked out exactly from the start of the score, and then rounded to
 the nearest frame. Events at the same tick follow the order of the tracks. An
 instrument responds only to the controllers that its `[controls]` name (section 3).
 
-To seek, Haskell works out which notes are held and where every controller
-stands at the new position, and starts the core from there.
+### Playing from any place
+
+What the core plays is in two parts. The **material** is everything prepared from a
+track: its events, instruments and recordings. It never changes, and several
+performances can share it. A **performance** is one playing of it: the voices, the
+settings that controls move, the takes that come next, and the state of every
+compressor, filter and reverb.
+
+A performance can start at any frame. It is made off the audio thread, and then nothing
+heard before that frame sounds in it. Every setting is where it would be there, also
+within a move, and every note from there on has the takes that it would have had.
+
+- **Pause** releases the notes that are held and stops the score. What is already sounding
+  dies away, reverb included, and no setting moves.
+- **Resume** goes on from the same frame. The notes that are held there start again from
+  their beginning, in the order in which they first started. Then the score goes on.
+- **A performance that starts within the score** does the same with the notes held there,
+  so a seek and a pause at one place bring back the same notes.
+
+A note comes back if it started before that frame and the score still holds it after that
+frame, unless another note has cut it or its recordings have all run out. It plays the
+takes that its key played last, and does not move them on.
 
 ## 2. The signal path
 
@@ -523,25 +543,87 @@ Variation uses a seeded sequence, so a render can be repeated exactly.
 ## 5. What a game sees
 
 ```haskell
-withAkous   ∷ Settings → (Akous → IO a) → IO a
-loadTrack   ∷ FilePath → IO (Either LoadError Track)
-loadEffect  ∷ Akous → FilePath → IO (Either LoadError Effect)
+withAkous     ∷ Settings → (Akous → IO a) → IO a
+loadTrack     ∷ FilePath → IO (Either LoadError Track)
+prepareTrack  ∷ Akous → Track → IO (Either RenderError Prepared)
+loadEffect    ∷ Akous → FilePath → IO (Either LoadError Effect)
 
-play        ∷ Akous → Track → IO Accepted
-pause       ∷ Akous → IO Accepted
-resume      ∷ Akous → IO Accepted
-stop        ∷ Akous → IO Accepted
-seek        ∷ Akous → Seconds → IO Accepted
-trigger     ∷ Akous → Effect → Placement → IO Accepted
-status      ∷ Akous → IO Status
+play          ∷ Akous → Prepared → IO Accepted
+pause         ∷ Akous → IO Accepted
+resume        ∷ Akous → IO Accepted
+stop          ∷ Akous → IO Accepted
+seek          ∷ Akous → Double → IO Accepted
+setMusicLevel ∷ Akous → Double → IO Accepted
+trigger       ∷ Akous → Effect → Placement → IO Accepted
+status        ∷ Akous → IO Status
 ```
 
-`loadTrack` exists today and needs no player, so it takes no `Akous`. `play` will
-take the `Track` that it gives.
+Of these, `loadTrack` exists today.
+
+`prepareTrack` does the slow work, at the rate of the sound card, so that `play` can start
+at once. A prepared track can be played any number of times.
+
+- `play` starts a track from its beginning, in place of what is playing. `seek` goes to a
+  time in seconds and keeps playing, or stays paused. `stop` ends the music.
+- Music that is stopped, or that `play` or `seek` replaces, fades out over 50 ms. The new
+  music starts at the same time.
+- `setMusicLevel` is the volume of the music, from 0 to 1. It comes after the music bus and
+  its ceiling, moves over 50 ms and stays for the tracks that follow.
+- `status` says whether music is stopped, playing, paused or finished, where it is and how
+  long it is. A track is finished once its tail has ended.
+- A request is either accepted or, when the queue is full, refused without any effect.
 
 `Placement` holds level and pan for now and is where spatial audio will go.
-Without a sound card, `withAkous` still runs, every call works silently, and
-`status` says why. Load errors name the file and the field.
+Without a sound card, `withAkous` still runs, every call works silently, music keeps its
+time, and `status` says why. A game can also ask for silence, as its own tests should.
+Load errors name the file and the field.
+
+### The command-line player
+
+`akous play [FOLDER]` opens a player in the terminal, for the tracks in a folder, or in
+`portfolio` if none is given. It follows Alternatim's player, which the owner likes: the
+same panes, the same keys and the same behaviour.
+
+```text
+╭Tracks──────────────────╮╭Track details─────────────────────────╮
+│› First wall            ││› Title  First wall                   │
+│  ▶ Caves               ││  Level  100%                         │
+│                        ││  Length  2:05                        │
+│                        ││  File  first-wall/first-wall.toml    │
+╰────────────────────────╯╰──────────────────────────────────────╯
+Playing · First wall  ·  Repeat off
+0:42   ██████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   −1:24
+↑↓/j/k Move   ←/h Back   →/l Open   Esc Tracks   Enter Toggle/Play
+Space Play/Pause   s Stop   r/F −/+10s   p Restart   R Repeat
+−/+ Level   q Quit
+```
+
+| Key | Action |
+| --- | --- |
+| `j` `k`, `↓` `↑` | Move down or up in the pane in use |
+| `l`, `→` | Open a folder, or go to a track's details |
+| `h`, `←` | Close a folder, or go back to the tracks |
+| `Esc` | Go back to the tracks |
+| `Enter` | Open or close a folder, or play a track |
+| `Space` | Pause or resume. With nothing playing, play the current or highlighted track |
+| `s` | Stop |
+| `r`, `F` | Go back or forward 10 seconds |
+| `p` | Play the current track from its beginning |
+| `R` | Repeat the track when it finishes, or not |
+| `-`, `+` | In the details, with Level highlighted, change it by 5 percentage points |
+| `q`, `Ctrl-C` | Quit |
+
+- `Enter` reads the track's files again, so an edited instrument is heard at once. What is
+  playing goes on until the new performance is ready.
+- An error in a track's files is shown in the player, and what is playing goes on.
+- A level lasts for the session and belongs to its track. Unlike in Alternatim it is heard
+  while it is changed.
+- The list has the tracks directly in the folder that was opened, and the folders directly
+  in it that hold tracks at any depth. A folder with several tracks is a heading that opens
+  to show them, and one with a single track is shown as that track.
+- A track file can have a `title`, and an `about` text for its details. Without a title its
+  file name is used.
+- The effects panel comes with effects, in step 4.
 
 ## 6. Recordings
 
@@ -558,8 +640,7 @@ Without a sound card, `withAkous` still runs, every call works silently, and
    both buses. Render one WAV: the wall, with a sharp pick strike over it. This
    tests the central idea of V-8 before anything else is built on it.
 2. **Files and scores.** Instrument, kit and track files, and MIDI.
-3. **The player.** Live output and the command-line tool with play, pause, stop
-   and seek.
+3. **The player.** Live output, and the command-line player of section 5.
 4. **Effects.** Effect files, variations and limits, triggered over live music.
 
 A two-minute portfolio piece grows alongside: drone, sequence, slow drums, then
