@@ -1,17 +1,16 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Reading a track from a TOML file, with the files that it names.
-module Akous.TrackFile (Track (..), loadTrack) where
+module Akous.TrackFile (Track (..), Patch (..), Drum (..), loadTrack) where
 
 import Akous.Fault (range)
-import Akous.Instrument (Instrument)
-import Akous.InstrumentFile (loadInstrumentFiles)
+import Akous.KitFile
 import Akous.LoadError
 import Akous.Mix
-import Akous.Score (Score, loadScore, playedChannels)
+import Akous.Score (Score, loadScore, playedKeys)
 import Akous.TomlFile
 import Control.Applicative ((<|>))
-import Control.Exception (displayException, throwIO, try)
+import Control.Exception (throwIO, try)
 import Control.Monad (forM_, when)
 import Data.Containers.ListUtils (nubOrd)
 import qualified Data.Map.Strict as Map
@@ -29,27 +28,28 @@ import Toml.Syntax (Position)
 data Track = Track
     { trackScore :: Score
     , trackTailSeconds :: Double
-    , trackChannels :: Map.Map Int (Instrument, Maybe Int)
+    , trackChannels :: Map.Map Int (Patch, Maybe Int)
     -- ^ By MIDI channel, each with the number of its group.
     , trackGroups :: [Group]
     , trackBus :: MusicBus
     , trackFiles :: [FilePath]
     -- ^ Every file that the track was loaded from, each path once: the track, the
-    -- score, the instruments and their recordings. A relative path starts where the
-    -- one given to 'loadTrack' does.
+    -- score, the kits, the instruments and their recordings. A relative path starts
+    -- where the one given to 'loadTrack' does.
     }
 
--- | Read a track file, and the score and instruments that it names by paths
--- relative to it. A field that is not known, a value that 'render' would refuse at
--- every sample rate, a group that is not in the file, and a note on a channel that
--- the track does not list are errors. So is a file that is not an ordinary one, such
--- as a pipe or a device, which is not opened.
+-- | Read a track file, and the score, instruments and drum kits that it names by
+-- paths relative to it. A field that is not known, a value that 'render' would refuse
+-- at every sample rate, a group that is not in the file, and a note on a channel that
+-- the track does not list or a key that its kit does not are errors. So is a file that
+-- is not an ordinary one, such as a pipe or a device, which is not opened.
 --
 -- An error in a file that the track names is an error in the track, at the field
 -- that names it, and its problem is the whole message for that file.
 --
--- Channels that give the same instrument path, written the same way, share its
--- recordings. The file is read once.
+-- Channels that give the same path, written the same way, share the instrument or
+-- kit, which is read once. So do the entries of kits, whose paths start from the
+-- folder of the kit, as the track writes it.
 loadTrack :: FilePath -> IO (Either LoadError Track)
 loadTrack path = readToml path trackFrom >>= either (pure . Left) (try . addFiles path)
 
@@ -62,35 +62,34 @@ data Unread = Unread
     , unreadBus :: MusicBus
     }
 
--- | A path as it is written, and its field.
-type Named = (String, FilePath)
-
 -- | Read the files, once the track file is known to be right. Throws a 'LoadError'.
 addFiles :: FilePath -> Unread -> IO Track
 addFiles path unread = do
-    score <- named ("score", unreadScore unread) loadScore
-    forM_ (Set.lookupMin (playedChannels score `Set.difference` Map.keysSet (unreadChannels unread))) $ \channel ->
+    score <- inside path ("score", unreadScore unread) loadScore
+    let played = playedKeys score
+    forM_ (Set.lookupMin (Map.keysSet played `Set.difference` Map.keysSet (unreadChannels unread))) $ \channel ->
         throwIO (wrong Nothing (Just "channels")
             ("must list channel " ++ show channel ++ ", because the score has notes on it") path)
-    (loaded, channels) <- mapAccumM addInstrument Map.empty (unreadChannels unread)
-    let instruments = Map.toList loaded
+    (found, channels) <- mapAccumM addPatch nothingFound (unreadChannels unread)
+    forM_ (Map.toList (Map.intersectionWith (,) played channels)) $ \(channel, (keys, (patch, _))) ->
+        forM_ (missing keys patch) $ \key -> inside path (fst (unreadChannels unread Map.! channel)) $ \kit ->
+            pure (Left (wrong Nothing (Just "keys") ("must list key " ++ show key ++ " (" ++ noteName key
+                ++ "), because the score plays it on channel " ++ show channel) kit))
     pure Track
         { trackScore = score
         , trackTailSeconds = unreadTail unread
         , trackChannels = channels
         , trackGroups = unreadGroups unread
         , trackBus = unreadBus unread
-        , trackFiles = nubOrd (path : map beside (unreadScore unread : map fst instruments)
-            ++ concatMap (snd . snd) instruments)
+        , trackFiles = nubOrd (path : replaceFileName path (unreadScore unread) : foundFiles found)
         }
   where
-    beside = replaceFileName path
-    named :: Named -> (FilePath -> IO (Either LoadError a)) -> IO a
-    named (field, name) load = load (beside name) >>= either (throwIO . inside) pure
-      where inside err = wrong Nothing (Just field) (displayException err) path
-    addInstrument known (file@(_, name), number') = do
-        found <- maybe (named file loadInstrumentFiles) pure (Map.lookup name known)
-        pure (Map.insert name found known, (fst found, number'))
+    addPatch known (file, number') = fmap (\patch -> (patch, number')) <$> findPatch path known file
+    missing keys patch = case patch of
+        Single _ -> Nothing
+        Kit drums -> Set.lookupMin (keys `Set.difference` Map.keysSet drums)
+    noteName key = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] !! (key `mod` 12)
+        ++ show (key `div` 12 - 2)
 
 trackFrom :: Table' Position -> Load Unread
 trackFrom contents = do

@@ -1,22 +1,26 @@
 module Mono
     ( spec, settings, perform, played, struck, near, tone, hiss, mono, sampled, grit, constant, on, off, mixed
-    , randoms, pairs, sidesFrom, blocksOf
+    , randoms, pairs, sidesFrom, blocksOf, seat, cutsChannels, noEffects
     ) where
 
 import Akous
 import Control.Monad (forM, forM_)
 import Data.Bits (shiftR, xor)
-import Data.List (sortOn, zipWith4)
+import Data.List (sortOn)
 import Data.Maybe (listToMaybe)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import Test.Hspec hiding (before)
 
+-- A channel that only adds an instrument to a group, if any.
+seat :: Instrument -> Maybe Int -> Channel
+seat patch group = Channel patch group 1 0 Nothing
+
 settings :: Int -> RenderSettings
 settings rate = RenderSettings rate 64 64 5
 
 music :: [Instrument] -> [Event] -> Music
-music patches events = Music [Channel patch Nothing | patch <- patches] [] events (MusicBus Nothing Nothing Nothing 1 1)
+music patches events = Music [seat patch Nothing | patch <- patches] [] events (MusicBus Nothing Nothing Nothing 1 1)
 
 noEffects :: Effects
 noEffects = Effects [] [] 1
@@ -77,20 +81,27 @@ cutLine rate cut =
 
 -- Every note of a list by itself, in a poly instrument, times the line of its
 -- first cut. The other notes are silent but still there, so that each has its own
--- noise and takes. Given for each note: its start, its instrument and whether that
--- has a source for its key.
-data Part = Part { partStart :: Word64, partInstrument :: Int, partSounds :: Bool }
+-- noise and takes. Given for each note: its start, what it cuts, if anything, and
+-- whether its instrument has a source for its key.
+data Part = Part { partStart :: Word64, partCuts :: Maybe Cuts, partSounds :: Bool }
 
-cutParts :: Int -> [Instrument] -> [Part] -> [[Float]] -> [[Float]]
-cutParts rate patches parts = zipWith4 cut [1 ..] parts (repeat ())
+-- The notes of one instrument, or those with one choke number.
+data Cuts = Own Int | Choke Int deriving Eq
+
+cutsOf :: Int -> Channel -> Maybe Cuts
+cutsOf place channel = case channelChoke channel of
+    Just number -> Just (Choke number)
+    Nothing | instrumentMode (channelInstrument channel) == Mono -> Just (Own place)
+            | otherwise -> Nothing
+
+cutParts :: Int -> [Part] -> [[Float]] -> [[Float]]
+cutParts rate parts = zipWith3 cut [1 ..] parts
   where
-    cut n part () wave
-        | instrumentMode (patches !! (partInstrument part - 1)) == Poly = wave
-        | otherwise = case listToMaybe [ partStart later | later <- drop n parts
-                                       , partInstrument later == partInstrument part, partSounds later ] of
-            Nothing -> wave
-            Just frame | frame == partStart part -> map (const 0) wave
-                       | otherwise -> zipWith (*) wave (cutLine rate frame)
+    cut n part wave = case listToMaybe [ partStart later | Just _ <- [partCuts part], later <- drop n parts
+                                       , partCuts later == partCuts part, partSounds later ] of
+        Nothing -> wave
+        Just frame | frame == partStart part -> map (const 0) wave
+                   | otherwise -> zipWith (*) wave (cutLine rate frame)
 
 mixed :: Int -> [[Float]] -> [Float]
 mixed frames = foldl (zipWith (+)) (replicate (2 * frames) 0)
@@ -101,14 +112,19 @@ sounds patch key = not (null (oscillators patch) && null (noises patch))
 
 -- Music renders as the sum of its notes, each cut as it should be.
 cutsMusic :: Int -> [Instrument] -> [Event] -> Int -> Expectation
-cutsMusic rate patches events frames = do
-    actual <- played (settings rate) patches events frames
-    waves <- forM notes $ \(n, _) -> played (settings rate) (map poly patches) (map (only n) numbered) frames
-    actual `near` mixed frames (cutParts rate patches [part | (_, part) <- notes] waves)
+cutsMusic rate patches = cutsChannels rate [seat patch Nothing | patch <- patches]
+
+cutsChannels :: Int -> [Channel] -> [Event] -> Int -> Expectation
+cutsChannels rate channels events frames = do
+    actual <- playing channels events
+    waves <- forM notes $ \(n, _) -> playing uncut (map (only n) numbered)
+    actual `near` mixed frames (cutParts rate [part | (_, part) <- notes] waves)
   where
+    playing seats scene = fst <$> perform (settings rate) (music [] scene) {musicChannels = seats} noEffects [frames]
+    uncut = [channel {channelInstrument = poly (channelInstrument channel), channelChoke = Nothing} | channel <- channels]
     numbered = zip [0 :: Int ..] events
-    notes = [ (n, Part frame channel (sounds (patches !! (channel - 1)) key))
-            | (n, Event frame channel (NoteOn key _)) <- numbered ]
+    notes = [ (n, Part frame (cutsOf place channel) (sounds (channelInstrument channel) key))
+            | (n, Event frame place (NoteOn key _)) <- numbered, let channel = channels !! (place - 1) ]
     only n (i, event) = case eventAction event of
         NoteOn key _ | i /= n -> event {eventAction = NoteOn key 0}
         _ -> event
@@ -119,8 +135,9 @@ cutsEffects rate patches triggers frames = do
     skipped `shouldBe` 0
     waves <- forM [0 .. length triggers - 1] $ \n -> fst <$> struck (settings rate) (map poly patches)
         [if i == n then t else t {triggerVelocity = 0} | (i, t) <- zip [0 ..] triggers] frames
-    actual `near` mixed frames (cutParts rate patches
-        [Part (triggerFrame t) (triggerInstrument t) (sounds (patches !! (triggerInstrument t - 1)) (triggerKey t)) | t <- triggers] waves)
+    actual `near` mixed frames (cutParts rate
+        [ Part (triggerFrame t) (cutsOf (triggerInstrument t) (seat patch Nothing)) (sounds patch (triggerKey t))
+        | t <- triggers, let patch = patches !! (triggerInstrument t - 1) ] waves)
 
 -- Numbers that depend only on a seed.
 randoms :: Int -> [Int]
@@ -376,7 +393,7 @@ spec = do
             events = sortOn eventFrame (concat [ [on (97 * n) c 69 (60 + n' `mod` 60), off (97 * n + 130) c 69]
                                                | n <- [0 .. 80], let n' = fromIntegral n, let c = 1 + n' `mod` 3 ])
             score = (music [swept, recorded, hiss] events)
-                {musicChannels = [Channel swept (Just 1), Channel recorded (Just 1), Channel hiss Nothing], musicGroups = [group], musicBus = defaultMusicBus}
+                {musicChannels = [seat swept (Just 1), seat recorded (Just 1), seat hiss Nothing], musicGroups = [group], musicBus = defaultMusicBus}
             effects = Effects [recorded, swept] [Trigger (71 * n) (1 + fromIntegral n `mod` 2) 69 100 0.2 0 4 | n <- [0 .. 110]] 1
             run voices = perform (settings 48000) {voiceCount = voices, effectVoiceCount = 3} score effects
         forM_ [3, 20] $ \voices -> do

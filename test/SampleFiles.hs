@@ -13,6 +13,7 @@ import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32, castWord32ToFloat)
 import Loops (endless)
+import Mono (seat)
 import System.Directory
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), SeekMode (AbsoluteSeek), hSeek, hSetFileSize, withBinaryFile)
@@ -195,7 +196,7 @@ shared a b = fst (Vector.unsafeToForeignPtr0 (stored a)) == fst (Vector.unsafeTo
 
 play :: Instrument -> [Event] -> Int -> IO (Either RenderError [Float])
 play patch events frames =
-    render (RenderSettings 48000 8 1 7) (Music [Channel patch Nothing] [] events (MusicBus Nothing Nothing Nothing 1 1))
+    render (RenderSettings 48000 8 1 7) (Music [seat patch Nothing] [] events (MusicBus Nothing Nothing Nothing 1 1))
         (Effects [] [] 1) [frames] >>= traverse (audioSamples . renderedAudio)
 
 -- A fixed sequence of numbers that look random.

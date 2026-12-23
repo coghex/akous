@@ -225,7 +225,7 @@ spec = do
             plays loop n points = do
                 output <- played (settings 32000) [playing [following (Just loop) [audio n]]] [on 0 1 60 127] 1000
                 output `shouldBe` concat [[x, 0] | x <- Vector.toList (endless 1000 points (recordingAudio (audio n)))]
-            refused loop n = render (settings 32000) (Music [Channel (playing [following (Just loop) [audio n]]) Nothing] [] [] defaultMusicBus) (Effects [] [] 1) [1]
+            refused loop n = render (settings 32000) (Music [seat (playing [following (Just loop) [audio n]]) Nothing] [] [] defaultMusicBus) (Effects [] [] 1) [1]
                 >>= either (`shouldBe` RenderError "loopEndMs") (const (expectationFailure (show loop)))
 
         it "to the nearest sample, and half a sample to the later one" $ do
@@ -252,7 +252,7 @@ spec = do
             refused (Loop 0 (up (at 100.5)) 0) 100
             forM_ [(rate, n) | rate <- [44100, 48000, 96000, 22050], n <- [1, 7, 100, 12345]] $ \(rate, n) -> do
                 let nearest = fromRational (toRational n * 1000 / fromIntegral rate) :: Double
-                    run end = render (settings rate) (Music [Channel (playing [following (Just (Loop 0 end 0)) [grit rate n]]) Nothing] [] [on 0 1 60 127] (MusicBus Nothing Nothing Nothing 1 1))
+                    run end = render (settings rate) (Music [seat (playing [following (Just (Loop 0 end 0)) [grit rate n]]) Nothing] [] [on 0 1 60 127] (MusicBus Nothing Nothing Nothing 1 1))
                         (Effects [] [] 1) [3 * n]
                 forM_ [down nearest, nearest, up nearest] $ \end -> do
                     output <- run end >>= either (fail . show) (audioSamples . renderedAudio)
@@ -326,13 +326,30 @@ spec = do
             hits `near` expected
             skipped `shouldBe` skipped'
 
+    it "are cut by a choke on another channel, while held and in their release" $
+        forM_ [44100, 48000] $ \rate -> do
+            let sample = following (Just (loopAt rate (200, 300, 20))) [grit rate 300]
+                bell part = (playing [part]) {amplitudeEnvelope = Envelope 0 0 1 100, instrumentLevel = 0.7}
+                channels part = [(seat (bell part) Nothing) {channelChoke = Just 1}, (seat tone Nothing) {channelChoke = Just 1, channelPan = 1}]
+                run part events = fst <$> perform (settings rate) (Music (channels part) [] events (MusicBus Nothing Nothing Nothing 1 1)) noEffects [2600]
+                gone = 2000 + rate `div` 200 + 1
+            forM_ [[], [off 1700 1 60]] $ \release -> do
+                -- The recording has gone round many times by the cut.
+                let events = [on 0 1 60 127] ++ release ++ [on 2000 2 60 127]
+                output <- run sample events
+                cutsChannels rate (channels sample) events 2600
+                run (written rate 2600 0 sample) events >>= (output `close`)
+                -- The loop is on the left, and what cuts it is on the right.
+                any (/= 0) (take 200 (drop 2000 (lefts output))) `shouldBe` True
+                all (== 0) (drop gone (lefts output)) `shouldBe` True
+
     it "render the same at any block size" $ do
         let parts = [ Sample 60 True (0, 127) (0, 127) 0.4 [-0.7, 0.7] (Just (loopAt 48000 (400, 731, 200))) [grit 48000 900, grit 44100 700, grit 96000 1700]
                     , Sample 60 False (0, 127) (0, 127) 0.3 [0] (Just (loopAt 48000 (5, 8, 1))) [grit 48000 10] ]
             patch = (playing parts) {amplitudeEnvelope = Envelope 1 40 0.5 20, instrumentDrive = 0.2, instrumentLevel = 0.3}
             score = sortOn eventFrame (concat [[on (150 * n) 1 key 100, off (150 * n + 3000) 1 key] | (n, key) <- zip [0 ..] [60, 60, 67, 84, 40, 120, 60, 61]])
             effects = Effects [patch] [Trigger (333 * n) 1 key 90 0.5 0 40 | (n, key) <- zip [0 ..] [60, 72, 53, 60]] 1
-            run = perform (settings 48000) {voiceCount = 5, effectVoiceCount = 2} (Music [Channel patch Nothing] [] score defaultMusicBus) effects
+            run = perform (settings 48000) {voiceCount = 5, effectVoiceCount = 2} (Music [seat patch Nothing] [] score defaultMusicBus) effects
         whole <- run [6000]
         fst whole `shouldSatisfy` any (/= 0)
         forM_ [1, 7, 64, 4096] $ \size -> run (blocksOf size 6000) >>= \split -> (split == whole) `shouldBe` True
@@ -342,7 +359,7 @@ spec = do
             second = grit 48000 480
             tried loop takes = forM [(1 :: Int), 2] $ \place -> do
                 let patch = playing [following Nothing [recording], following (Just loop) takes]
-                    (channels, others) = if place == 1 then ([Channel patch Nothing], []) else ([], [patch])
+                    (channels, others) = if place == 1 then ([seat patch Nothing], []) else ([], [patch])
                 render (settings 48000) (Music channels [] [] defaultMusicBus) (Effects others [] 1) [1]
             accepts loop = tried loop [recording] >>= mapM_ (either (expectationFailure . show . (,) loop) (const (pure ())))
             refuses field loop takes = tried loop takes >>= mapM_ (either (`shouldBe` RenderError field) (const (expectationFailure (show loop))))

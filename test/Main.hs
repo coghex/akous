@@ -1,6 +1,7 @@
 module Main (main) where
 
 import Akous
+import qualified Chokes
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (bracket)
 import Control.Monad (forM, forM_, forever)
@@ -16,8 +17,10 @@ import FirstListen
 import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32)
 import qualified InstrumentFiles
+import qualified Kits
 import qualified Loops
 import qualified Mono
+import Mono (seat)
 import qualified Ranges
 import Report (report)
 import qualified SampleFiles
@@ -48,7 +51,7 @@ plainBus :: MusicBus
 plainBus = MusicBus Nothing Nothing Nothing 1 1
 
 plain :: [Instrument] -> [Event] -> Music
-plain instruments events = Music [Channel patch Nothing | patch <- instruments] [] events plainBus
+plain instruments events = Music [seat patch Nothing | patch <- instruments] [] events plainBus
 
 silence :: Music
 silence = plain [] []
@@ -234,12 +237,12 @@ partitions total =
 -- One instrument alone in a group.
 grouping :: Group -> Instrument -> [Event] -> Music
 grouping group patch events =
-    (plain [patch] events) {musicChannels = [Channel patch (Just 1)], musicGroups = [group]}
+    (plain [patch] events) {musicChannels = [seat patch (Just 1)], musicGroups = [group]}
 
 -- Loud, dense music that uses every processor, with one instrument in no group.
 wall :: Music
 wall = Music
-    { musicChannels = [Channel drone (Just 1), Channel drone {instrumentPan = 0.4} (Just 1), Channel sine Nothing]
+    { musicChannels = [seat drone (Just 1), seat drone {instrumentPan = 0.4} (Just 1), seat sine Nothing]
     , musicGroups = [Group (Just 0.4) (Just (Compressor (-24) 4 5 250)) (Just (Reverb 0.35 1.5))]
     , musicEvents = [ on 0 45 127, on 63 52 127, Event 64 2 (NoteOn 57 127), Event 65 3 (NoteOn 33 127)
                     , off 3000 45, Event 4001 2 (NoteOff 57) ]
@@ -309,6 +312,8 @@ main = hspec $ do
     describe "sample files" SampleFiles.spec
 
     describe "tracks" Tracks.spec
+
+    describe "drum kits" Kits.spec
 
     describe "synthesized voices" $ do
         it "plays a sine at the expected pitch, footage and detune within one cent" $
@@ -455,6 +460,8 @@ main = hspec $ do
                         (take (256 - shift) later == drop shift earlier) `shouldBe` False
 
     describe "mono instruments" Mono.spec
+
+    describe "channels with a place and a choke" Chokes.spec
 
     describe "samples with ranges" Ranges.spec
 
@@ -1024,7 +1031,7 @@ main = hspec $ do
                     { oscillators = [Oscillator Saw 8 3 0.3 0], amplitudeEnvelope = Envelope 2 5 0.7 8, instrumentDrive = 0.2
                     , ladderFilter = Just (LadderFilter 2000 0.3 (Envelope 1 9 0.5 5) 1 1), instrumentLevel = 0.3 }
                 bare = (following (sampled lanes takes)) {instrumentLevel = 0.1}
-                music = wall { musicChannels = [Channel patch (Just 1), Channel bare Nothing]
+                music = wall { musicChannels = [seat patch (Just 1), seat bare Nothing]
                              , musicEvents = [ on 0 69 127, on 63 50 90, Event 64 2 (NoteOn 90 127), off 700 69, on 1021 69 80
                                              , Event 1022 2 (NoteOn 69 127), off 1500 50, on 2000 69 127 ] }
                 effects = Effects [bare, patch] [Trigger 5 1 69 127 1 0.3 30, Trigger 1021 2 72 100 1 (-0.3) 5, Trigger 1022 1 69 127 1 0 90] 0.5
@@ -1225,7 +1232,7 @@ main = hspec $ do
                 quiet = sine {instrumentLevel = 0.3}
                 driven = Group (Just 0.6) Nothing Nothing
                 grouped members = (plain [quiet, quiet] events)
-                    {musicChannels = [Channel quiet group | group <- members], musicGroups = [driven, driven]}
+                    {musicChannels = [seat quiet group | group <- members], musicGroups = [driven, driven]}
                 run members = heard <$> perform settings (grouped members) noEffects [2000]
                 only event member = heard <$> perform settings
                     (grouped member) {musicEvents = [event]} noEffects [2000]
@@ -1243,7 +1250,7 @@ main = hspec $ do
                 quiet = sine {instrumentLevel = 0.4}
                 run music = heard <$> perform settings music noEffects [9600]
             both <- run (plain [quiet, quiet] [on 0 57 127, Event 0 2 (NoteOn 76 127), off 4800 57])
-                { musicChannels = [Channel quiet (Just 1), Channel quiet (Just 2)]
+                { musicChannels = [seat quiet (Just 1), seat quiet (Just 2)]
                 , musicGroups = [dense, light] }
             first <- run (grouping dense quiet [on 0 57 127, off 4800 57])
             second <- run (grouping light quiet [on 0 76 127])
@@ -1253,7 +1260,7 @@ main = hspec $ do
             let events = [on 0 57 127, off 1000 57]
                 patch = sine {instrumentDrive = 0.4, instrumentPan = 0.3}
                 grouped = (plain [patch] events)
-                    {musicChannels = [Channel patch (Just 1)], musicGroups = [Group Nothing Nothing Nothing]}
+                    {musicChannels = [seat patch (Just 1)], musicGroups = [Group Nothing Nothing Nothing]}
             bare <- perform settings (plain [patch] events) noEffects [2000]
             perform settings grouped noEffects [2000] >>= (`sameResult` bare)
             perform settings grouped { musicGroups = [Group (Just 0) Nothing Nothing]
@@ -1441,7 +1448,7 @@ main = hspec $ do
             let quiet = sine {instrumentLevel = 0.6}
                 run membership = heard <$> perform settings
                     (plain [quiet, quiet] [on 0 57 127, Event 0 2 (NoteOn 76 127)])
-                        { musicChannels = map (Channel quiet) membership
+                        { musicChannels = map (seat quiet) membership
                         , musicGroups = [Group Nothing Nothing Nothing], musicBus = defaultMusicBus }
                     noEffects [4800]
             neither <- run [Nothing, Nothing]
@@ -1661,8 +1668,8 @@ main = hspec $ do
                     , (echoing (Reverb nan 1), "reverbAmount")
                     , (echoing (Reverb 0.5 0), "reverbDecaySeconds")
                     , (echoing (Reverb 0.5 61), "reverbDecaySeconds")
-                    , ((plain [sine] []) {musicChannels = [Channel sine (Just 1)]}, "channelGroup")
-                    , ((group (Group Nothing Nothing Nothing)) {musicChannels = [Channel sine (Just 0)]}, "channelGroup")
+                    , ((plain [sine] []) {musicChannels = [seat sine (Just 1)]}, "channelGroup")
+                    , ((group (Group Nothing Nothing Nothing)) {musicChannels = [seat sine (Just 0)]}, "channelGroup")
                     , (bus plainBus {musicCompressor = Just compressor {thresholdDb = -101}}, "musicCompressor.thresholdDb")
                     , (bus plainBus {musicCompressor = Just compressor {ratio = nan}}, "musicCompressor.ratio")
                     , (bus plainBus {musicCompressor = Just compressor {compressorAttackMs = nan}}, "musicCompressor.compressorAttackMs")

@@ -1,7 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Reading an instrument from a TOML file.
-module Akous.InstrumentFile (loadInstrument, loadInstrumentFiles) where
+module Akous.InstrumentFile
+    ( loadInstrument
+    , UnreadInstrument
+    , instrument
+    , addRecordings
+    , noteKey
+    , keyNames
+    ) where
 
 import Akous.Fault (Fault (..))
 import Akous.Instrument
@@ -31,16 +38,18 @@ import Toml.Syntax (Position)
 -- 384000 Hz, and have at most 2^26 samples. A file named more than once is read
 -- and held once.
 loadInstrument :: FilePath -> IO (Either LoadError Instrument)
-loadInstrument path = fmap fst <$> loadInstrumentFiles path
+loadInstrument path = readToml path instrument >>= either (pure . Left) (fmap (fmap fst) . addRecordings path)
 
--- | An instrument, and the path of each take in the order that they are written.
-loadInstrumentFiles :: FilePath -> IO (Either LoadError (Instrument, [FilePath]))
-loadInstrumentFiles path = readToml path instrument >>= either (pure . Left) (try . addSamples)
-  where
-    addSamples (patch, unread) = do
-        let found = [(sample', [(field, takeDirectory path </> name) | (field, name) <- names]) | (sample', names) <- unread]
-        samples <- readSamples path found
-        pure (patch {instrumentSamples = samples}, concatMap (map snd . snd) found)
+-- | An instrument without its samples, and those without their takes.
+type UnreadInstrument = (Instrument, [Unread])
+
+-- | An instrument whose file has the given path, and the path of each take in the
+-- order that they are written.
+addRecordings :: FilePath -> UnreadInstrument -> IO (Either LoadError (Instrument, [FilePath]))
+addRecordings path (patch, unread) = try $ do
+    let found = [(sample', [(field, takeDirectory path </> name) | (field, name) <- names]) | (sample', names) <- unread]
+    samples <- readSamples path found
+    pure (patch {instrumentSamples = samples}, concatMap (map snd . snd) found)
 
 -- | A sample without its takes, and the field and path of each.
 type Unread = (Sample, [(String, FilePath)])
@@ -71,7 +80,7 @@ readSamples path unread = snd <$> mapAccumM addTakes Map.empty (zip [1 :: Int ..
             Left (at, problem) -> throwIO (wrong Nothing (Just at) (file ++ ": " ++ problem) path)
             Right (whole, recording) -> pure (Map.insert whole recording known, recording)
 
-instrument :: Table' Position -> Load (Instrument, [Unread])
+instrument :: Table' Position -> Load UnreadInstrument
 instrument contents = do
     top <- section "" ["mode", "oscillator", "noise", "sample", "filter", "envelope", "drive", "level", "pan"] contents
     sources <- entries top "oscillator" oscillator

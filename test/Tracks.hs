@@ -1,4 +1,4 @@
-module Tracks (spec) where
+module Tracks (spec, put, putBytes, steady, tone, toneValue, loaded, musicAt, refusal, failsWith, everything) where
 
 import Akous
 import Control.Concurrent (forkIO, newEmptyMVar, isEmptyMVar, putMVar, takeMVar, tryTakeMVar)
@@ -13,6 +13,7 @@ import qualified Data.Set as Set
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64, Word8)
 import InstrumentFiles (above, below, decimal, largest, notFinite)
+import Mono (seat)
 import Report (report)
 import SampleFiles (le, pcm16, sampleLines, shared, wav)
 import Scores (at, endAt, midi, tempo, track)
@@ -160,7 +161,7 @@ renderAt :: Int -> Music -> [Int] -> IO (Either RenderError Rendering)
 renderAt rate music = render (RenderSettings rate 64 1 1) music (Effects [] [] 1)
 
 expected :: Mix -> Music
-expected (Mix _ group bus) = Music [Channel toneValue (Just 1)] [group]
+expected (Mix _ group bus) = Music [seat toneValue (Just 1)] [group]
     [Event 0 1 (NoteOn 69 100), Event 12000 1 (NoteOff 69)] bus
 
 accepted, refusedByBoth :: Setting -> Double -> Expectation
@@ -265,7 +266,7 @@ spec = do
                         (Just (LadderFilter 240 0.35 (Envelope 0 0 1 0) 0 0)) (Envelope 40 0 1 90) 0 1 0 Poly
                     chord = Instrument [] [] [Sample 45 False (45, 45) (0, 127) 1 [-1, 0.2, 1] Nothing (map (recorded . fst) takes)] Nothing (Envelope 0 0 1 400) 0 1 0 Poly
                     bass = Instrument [Oscillator Square 16 0 0.8 0] [] [] Nothing (Envelope 0 0 1 0) 0.2 1 0 Poly
-                    wanted = Music [Channel drone (Just 1), Channel chord (Just 1), Channel bass Nothing]
+                    wanted = Music [seat drone (Just 1), seat chord (Just 1), seat bass Nothing]
                         [Group (Just 0.3) (Just (Compressor (-24) 4 5 250)) (Just (Reverb 0.35 4.5))]
                         [ Event 0 1 (NoteOn 45 100), Event 10000 2 (NoteOn 45 110), Event 15000 3 (NoteOn 33 90), Event 15500 1 (NoteOff 45)
                         , Event 15500 3 (NoteOn 36 70), Event 20000 2 (NoteOff 45), Event 22000 3 (NoteOff 33), Event 22000 3 (NoteOff 36) ]
@@ -282,7 +283,7 @@ spec = do
             end `shouldBe` 24000 + 168000
 
         it "has a default for each setting that can be left out" $ do
-            let bare = (expected full) {musicChannels = [Channel toneValue Nothing], musicGroups = [], musicBus = defaultMusicBus}
+            let bare = (expected full) {musicChannels = [seat toneValue Nothing], musicGroups = [], musicBus = defaultMusicBus}
                 grouped' fields = take 2 smallest ++ ["1 = { instrument = 'tone.toml', group = 'wall' }", "[groups.wall]"] ++ fields
                 nothing = Group Nothing Nothing Nothing
             musicOf smallest >>= (`shouldBe` (bare, 24000 + 480000))
@@ -291,7 +292,7 @@ spec = do
                   , (["compress = { threshold_db = -9, ratio = 2, attack_ms = 3, release_ms = 4 }"], nothing {groupCompressor = Just (Compressor (-9) 2 3 4)})
                   , (["reverb = { amount = 1, decay_seconds = 2 }"], nothing {groupReverb = Just (Reverb 1 2)}) ] $ \(fields, group) -> do
                 (music, _) <- musicOf (grouped' fields)
-                music `shouldBe` bare {musicChannels = [Channel toneValue (Just 1)], musicGroups = [group]}
+                music `shouldBe` bare {musicChannels = [seat toneValue (Just 1)], musicGroups = [group]}
 
         it "changes only its own setting of the music with each field" $
             forM_ [ ("compress = { threshold_db = -9, ratio = 2, attack_ms = 3, release_ms = 4 }", defaultMusicBus {musicCompressor = Just (Compressor (-9) 2 3 4)})
@@ -449,7 +450,7 @@ spec = do
                 [at 0 [0x90, 45, 100], at 0 [0x91, 57, 100], at 240 [0x90, 52, 100], at 240 [0x80, 45, 0], at 0 [0x80, 52, 0], at 0 [0x81, 57, 0], endAt 0]])
             let load = loadLines directory (take 2 smallest ++ ["1 = { instrument = 'bass.toml' }", "2 = { instrument = 'bass.toml' }"]) >>= loaded >>= musicAt 48000
                 playing music = renderAt 48000 music [24000] >>= either (fail . show) (audioSamples . renderedAudio)
-                built mode = [Channel toneValue {instrumentMode = mode} Nothing | _ <- [1, 2 :: Int]]
+                built mode = [seat toneValue {instrumentMode = mode} Nothing | _ <- [1, 2 :: Int]]
             put (directory </> "bass.toml") ("mode = 'mono'" : tone)
             (mono, _) <- load
             put (directory </> "bass.toml") tone
