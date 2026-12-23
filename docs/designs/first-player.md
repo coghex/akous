@@ -488,7 +488,9 @@ These can be read today:
 
 | Table | Field | Value | When absent |
 | --- | --- | --- | --- |
-| top level | `score` | path of a MIDI file | required |
+| top level | `title` | text on one line, not only spaces | no title |
+| | `about` | text on any number of lines, not only spaces | no text |
+| | `score` | path of a MIDI file | required |
 | | `tail_seconds` | 0 to 600 | 10 |
 | `[channels]` | a MIDI channel, `1` to `16` | a table with `instrument` and `group` | at least one channel |
 | a channel | `instrument` | path of an instrument file or a drum kit | required |
@@ -502,6 +504,9 @@ These can be read today:
 | | `level` | 0 to 4 | 1 |
 | | `ceiling` | 0 to 1 | 0.5 |
 
+- `title` and `about` are for people to read, and change nothing about the sound. Neither
+  can contain a control character, U+2028 or U+2029, except that the lines of `about` end
+  in line feeds. A carriage return just before a line feed is dropped there.
 - A compressor is `{ threshold_db, ratio, attack_ms, release_ms }`, all required:
   -100 to 0, at least 1, and two times of zero or more. A reverb needs both of its
   fields: 0 to 1, and 0.1 to 60.
