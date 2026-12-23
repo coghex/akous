@@ -3,7 +3,7 @@
 module Main (main) where
 
 import Akous
-import Akous.Engine (Engine, renderEngine, report)
+import Akous.Engine (Engine, Report (..), renderEngine, report)
 import Akous.Live (Driver (..), Means (..), usualMeans, withAkousBy)
 import Control.Concurrent (newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (displayException)
@@ -65,7 +65,7 @@ rehearse akous engine track output = do
         settle target = do
             number <- readIORef asked
             renderEngine engine 0 target
-            carried <- fst <$> report engine
+            carried <- reportCarried <$> report engine
             unless (carried >= number) (threadDelay 100 >> settle target)
         at target wanted = request wanted >> settle target
         -- The processor time of each block, in microseconds.

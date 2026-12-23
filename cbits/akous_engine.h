@@ -45,6 +45,8 @@ typedef struct {
     uint64_t state;
     /* In frames, and both zero while there is no track. */
     uint64_t position, length;
+    /* That of the report itself, which rises with every block. */
+    uint64_t number;
 } AkousReport;
 
 size_t akous_engine_size(void);

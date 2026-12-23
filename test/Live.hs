@@ -3,7 +3,7 @@
 module Live (spec) where
 
 import Akous
-import Akous.Engine (Cards, Engine, Performance, createPerformance, destroyPerformance, renderEngine, report)
+import Akous.Engine (Cards, Engine, Performance, Report (..), createPerformance, destroyPerformance, renderEngine, report)
 import Akous.Live (Driver (..), Means (..), outputDriver, prepareWith, usualMeans, withAkousBy)
 import Akous.Request (Prepared (..))
 import Control.Concurrent
@@ -75,15 +75,16 @@ data Hooks = Hooks
     { making :: IORef (IO Bool)
     -- ^ Done before a performance is made. Whether there is memory for it.
     , collecting :: IORef (IO ())
-    , between :: IORef (IO ())
-    -- ^ Done once, by the next that reads the report and then the queue.
+    , between :: IORef [IO ()]
+    -- ^ The first is done at the next gap between two reads of what other threads change, the
+    -- second at the one after that, and so on.
     , madeCount, freedCount :: IORef Int
     }
 
 -- | All performances must be freed when this returns, however it does.
 counting :: (Output -> IO Driver) -> Settings -> (Hooks -> Akous -> IO a) -> IO a
 counting open settings action = do
-    hooks <- Hooks <$> newIORef (pure True) <*> newIORef (pure ()) <*> newIORef (pure ()) <*> newIORef 0 <*> newIORef 0
+    hooks <- Hooks <$> newIORef (pure True) <*> newIORef (pure ()) <*> newIORef [] <*> newIORef 0 <*> newIORef 0
     let means = Means
             { openDriver = open
             , makePerformance = \material number place -> do
@@ -93,7 +94,7 @@ counting open settings action = do
                     createPerformance material number place
             , freePerformance = \performance -> count (freedCount hooks) >> destroyPerformance performance
             , beforeCollecting = join (readIORef (collecting hooks))
-            , betweenReads = join (atomicModifyIORef' (between hooks) (\act -> (pure (), act)))
+            , betweenReads = join (atomicModifyIORef' (between hooks) (\acts -> (drop 1 acts, sequence_ (take 1 acts))))
             }
         count counter = atomicModifyIORef' counter (\n -> (n + 1, ()))
     result <- try (withAkousBy means settings (action hooks))
@@ -108,6 +109,8 @@ data Desk = Desk
     , deskEngine :: Ptr Engine
     , deskRate :: Int
     , deskAccepted :: IORef Word64
+    , deskProblem :: IORef (Maybe String)
+    -- ^ That of the sound card.
     }
 
 voices :: Int
@@ -116,10 +119,12 @@ voices = 8
 withDesk :: Int -> (Desk -> IO a) -> IO a
 withDesk rate action = do
     started <- newEmptyMVar
-    let driver = Driver rate (putMVar started) (pure ()) (pure Nothing)
+    card <- newIORef Nothing
+    let driver = Driver rate (putMVar started) (pure ()) (readIORef card)
     counting (const (pure driver)) (Settings Silence voices 5) $ \hooks akous -> do
         engine <- takeMVar started
-        newIORef 0 >>= action . Desk akous hooks engine rate
+        accepted <- newIORef 0
+        action (Desk akous hooks engine rate accepted card)
 
 -- | Make a request that must be accepted.
 ask :: Desk -> (Akous -> IO Accepted) -> IO ()
@@ -142,7 +147,7 @@ settle desk = do
     number <- readIORef (deskAccepted desk)
     eventually "all requests carried out" $ do
         void (advance desk 0)
-        (>= number) . fst <$> report (deskEngine desk)
+        (>= number) . reportCarried <$> report (deskEngine desk)
 
 -- | The next frames, interleaved.
 advance :: Desk -> Int -> IO [Float]
@@ -247,8 +252,8 @@ spec = around withTracks $ do
                             engine <- takeMVar started
                             file <- prepared akous first
                             play akous file `shouldReturn` Accepted
-                            let desk = Desk akous undefined engine 8000 undefined
-                            eventually "played" (advance desk 0 >> (== 1) . fst <$> report engine)
+                            let desk = Desk akous undefined engine 8000 undefined undefined
+                            eventually "played" (advance desk 0 >> (== 1) . reportCarried <$> report engine)
                             advance desk 6000
             usual <- start 8 5
             (== usual) <$> start 8 5 `shouldReturn` True
@@ -329,7 +334,7 @@ spec = around withTracks $ do
                 -- What is asked for and carried out between the two things that status reads.
                 during requests = do
                     -- The second time takes what the first has carried out from the queue.
-                    writeIORef (between (deskHooks desk)) (forM_ requests (ask desk) >> settle desk >> settle desk)
+                    writeIORef (between (deskHooks desk)) [forM_ requests (ask desk) >> settle desk >> settle desk]
                     found <- status akous
                     -- The settling did not take the place of the status.
                     status akous `shouldReturn` found
@@ -343,6 +348,56 @@ spec = around withTracks $ do
             void (advance desk 401)
             memory True
             during [(`play` file), (`seek` 2)] `shouldReturn` (Playing, 2, 1, 0)
+
+        it "is one that there was when the track ends by itself while it is made" $ \Tracks' {first} -> withDesk 8000 $ \desk -> do
+            let akous = deskAkous desk
+            file <- prepared akous first
+            let total = fromIntegral (preparedFrames file) / 8000
+            forM_ [([pause], (Finished, total)), ([pause, (`seek` 1)], (Playing, 1)), ([stop], (Stopped, 0)), ([], (Finished, total))] $ \(requests, expected) -> do
+                ask desk (`play` file) >> ask desk (`seek` (total - 0.01)) >> settle desk
+                writeIORef (between (deskHooks desk)) [advance desk 100 >> forM_ requests (ask desk)]
+                found <- status akous
+                (statusMusic found, statusPosition found) `shouldBe` expected
+                settle desk
+                (\(state, position, _) -> (state, position)) <$> music desk `shouldReturn` expected
+                void (advance desk 401)
+
+        -- Everything that status combines, and everything that changes any of it.
+        it "is one that there was, whichever two things happen in whichever gap of it" $ \Tracks' {first, second} -> do
+            let events =
+                    [ ("pause", \desk _ -> ask desk pause)
+                    , ("seek", \desk _ -> ask desk (`seek` 1))
+                    , ("stop", \desk _ -> ask desk stop)
+                    , ("resume", \desk _ -> ask desk resume)
+                    , ("play", \desk file -> ask desk (`play` file))
+                    , ("level", \desk _ -> ask desk (`setMusicLevel` 0.5))
+                    , ("carried out", \desk _ -> settle desk >> settle desk)
+                    , ("the end of the track or some time", \desk _ -> void (advance desk 100))
+                    , ("no memory", \desk file -> do
+                        writeIORef (making (deskHooks desk)) (pure False)
+                        ask desk (`play` file)
+                        eventually "without memory" (any ("memory" `isInfixOf`) . statusProblems <$> status (deskAkous desk))
+                        writeIORef (making (deskHooks desk)) (pure True))
+                    , ("the card", \desk _ -> writeIORef (deskProblem desk) (Just "gone"))
+                    ]
+            wrong <- fmap concat $ forM [0, 1 :: Int] $ \gap -> fmap concat $ forM events $ \(name1, event1) -> forM events $ \(name2, event2) ->
+                withDesk 8000 $ \desk -> do
+                    let akous = deskAkous desk
+                    file <- prepared akous first
+                    other <- prepared akous second
+                    ask desk (`play` file) >> settle desk >> void (advance desk 401)
+                    ask desk (`seek` (fromIntegral (preparedFrames file) / 8000 - 0.01)) >> settle desk
+                    -- What a status is while nothing else happens. This is the only thread that
+                    -- does anything, and it is not in the middle of one.
+                    start <- status akous
+                    history <- newIORef [start]
+                    let happen event = event desk other >> status akous >>= \now -> modifyIORef' history (now :)
+                    writeIORef (between (deskHooks desk)) (replicate gap (pure ()) ++ [happen event1 >> happen event2])
+                    found <- status akous
+                    all' <- readIORef history
+                    length all' `shouldBe` 3
+                    pure [(gap, name1, name2, found) | found `notElem` all']
+            take 5 (concat wrong) `shouldBe` []
 
         it "is one that there was, while another thread keeps asking" $ \Tracks' {minute} -> withDesk 8000 $ \desk -> do
             let akous = deskAkous desk
@@ -468,7 +523,7 @@ spec = around withTracks $ do
             forM_ (kinds file) $ \wanted -> wanted akous `shouldReturn` Refused
             status akous `shouldReturn` before
             statusMusic before `shouldBe` Paused
-            eventually "carried out" (advance desk 0 >> (== 66) . fst <$> report (deskEngine desk))
+            eventually "carried out" (advance desk 0 >> (== 66) . reportCarried <$> report (deskEngine desk))
             status akous `shouldReturn` before
             ask desk resume >> settle desk
             playsFrom desk file 8000
@@ -480,18 +535,59 @@ spec = around withTracks $ do
             gate <- newEmptyMVar
             -- Two find 63 that wait. Then these are carried out, and both join. The worker is held
             -- up, for it would tidy the queue.
-            writeIORef (between hooks) $ do
-                writeIORef (between hooks) $ do
-                    eventually "carried out" (advance desk 0 >> (== 63) . fst <$> report (deskEngine desk))
+            let carry = do
+                    eventually "carried out" (advance desk 0 >> (== 63) . reportCarried <$> report (deskEngine desk))
                     writeIORef (collecting hooks) (readMVar gate)
-                ask desk stop
+            writeIORef (between hooks) [writeIORef (between hooks) [carry] >> ask desk stop]
             stop akous `shouldReturn` Accepted
             writeIORef (collecting hooks) (pure ()) >> putMVar gate ()
-            eventually "both" (advance desk 0 >> (== 65) . fst <$> report (deskEngine desk))
+            eventually "both" (advance desk 0 >> (== 65) . reportCarried <$> report (deskEngine desk))
+
+        it "is accepted or refused as at some moment while it was made, whichever two things happen then" $ \Tracks' {first} -> do
+            -- The first that waits is a play whose performance is still being made. Each says how
+            -- many wait after it, and 64 is the most.
+            let events =
+                    [ ("another request", \desk _ number -> do
+                        done <- setMusicLevel (deskAkous desk) 1
+                        done `shouldBe` (if number < 64 then Accepted else Refused)
+                        pure (min 64 (number + 1)))
+                    , ("no memory", \desk release number -> do
+                        tried <- release False
+                        if not tried then pure number else do
+                            eventually "given up" (not . null . statusProblems <$> status (deskAkous desk))
+                            pure (number - 1))
+                    , ("all carried out", \desk release _ -> do
+                        void (release True)
+                        -- Nothing tidies the queue here but the worker, and not always.
+                        last' <- readIORef (deskAccepted desk)
+                        eventually "carried out" (advance desk 0 >> (>= last') . reportCarried <$> report (deskEngine desk))
+                        pure (0 :: Int))
+                    ]
+            wrong <- fmap concat $ forM [0, 1 :: Int] $ \gap -> fmap concat $ forM [62, 63, 64] $ \before' ->
+                fmap concat $ forM events $ \(name1, event1) -> forM events $ \(name2, event2) -> withDesk 8000 $ \desk -> do
+                    let akous = deskAkous desk
+                        hooks = deskHooks desk
+                    file <- prepared akous first
+                    gate <- newEmptyMVar
+                    writeIORef (making hooks) (readMVar gate)
+                    ask desk (`play` file)
+                    replicateM_ (before' - 1) (ask desk (`setMusicLevel` 1))
+                    history <- newIORef [before']
+                    let happen event = do
+                            number <- sum . take 1 <$> readIORef history
+                            now <- event desk (tryPutMVar gate) number
+                            modifyIORef' history (now :)
+                    writeIORef (between hooks) (replicate gap (pure ()) ++ [happen event1 >> happen event2])
+                    found <- stop akous
+                    all' <- readIORef history
+                    void (tryPutMVar gate True)
+                    pure [ (gap, before', name1, name2, found)
+                         | if found == Accepted then all (>= 64) all' else all (< 64) all' ]
+            take 5 (concat wrong) `shouldBe` []
 
         it "is refused while 64 wait behind one that waits for a fade" $ \Tracks' {first} -> withDesk 8000 $ \desk -> do
             let akous = deskAkous desk
-                carried = fst <$> report (deskEngine desk)
+                carried = reportCarried <$> report (deskEngine desk)
             file <- prepared akous first
             ask desk (`play` file) >> settle desk >> void (advance desk 100)
             -- Four fade and one is current, so the next one has to wait.
@@ -517,7 +613,7 @@ spec = around withTracks $ do
             eventually "made" ((== 8) <$> made)
             threadDelay 50000
             made `shouldReturn` 8
-            eventually "all played" (advance desk 101 >> (== 60) . fst <$> report (deskEngine desk))
+            eventually "all played" (advance desk 101 >> (== 60) . reportCarried <$> report (deskEngine desk))
             made `shouldReturn` 60
 
         it "returns while a performance is still being made, and is carried out in order" $ \Tracks' {first, second} -> withDesk 8000 $ \desk -> do
@@ -533,9 +629,9 @@ spec = around withTracks $ do
             let expected = (Paused, 0.5, fromIntegral (preparedFrames two) / 8000)
             music desk `shouldReturn` expected
             void (advance desk 500)
-            fst <$> report (deskEngine desk) `shouldReturn` 0
+            reportCarried <$> report (deskEngine desk) `shouldReturn` 0
             putMVar gate ()
-            eventually "carried out" (advance desk 401 >> (== 11) . fst <$> report (deskEngine desk))
+            eventually "carried out" (advance desk 401 >> (== 11) . reportCarried <$> report (deskEngine desk))
             music desk `shouldReturn` expected
             statusLevel <$> status akous `shouldReturn` 0.5
 
@@ -613,7 +709,7 @@ spec = around withTracks $ do
             held $ \_ _ _ -> pure ()
             held $ \desk file release -> do
                 release
-                eventually "carried out" (readIORef (deskAccepted desk) >>= \number -> advance desk 0 >> (== number) . fst <$> report (deskEngine desk))
+                eventually "carried out" (readIORef (deskAccepted desk) >>= \number -> advance desk 0 >> (== number) . reportCarried <$> report (deskEngine desk))
                 ask desk (`play` file) >> settle desk
                 playsFrom desk file 0
                 eventually "freed" ((== 4) <$> readIORef (freedCount (deskHooks desk)))
@@ -636,24 +732,48 @@ spec = around withTracks $ do
             Left (RenderError problem) <- prepareTrack akous first
             problem `shouldContain` "closed"
 
-        it "gives an error to a preparation that is running when it ends, without waiting for it" $ \Tracks' {first} -> do
+        it "gives an error to a preparation that is running when it ends, whether it works or fails, without waiting for it" $ \Tracks' {first} ->
+            forM_ [True, False] $ \works -> do
+                gate <- newEmptyMVar
+                result <- newEmptyMVar
+                freed <- newIORef 0
+                withAkous (Settings Silence 8 1) $ \akous -> do
+                    file <- prepared akous first
+                    countMaterial freed file
+                    running <- newEmptyMVar
+                    void $ forkIO $ do
+                        done <- prepareWith akous $ \_ _ _ -> do
+                            putMVar running ()
+                            takeMVar gate
+                            pure (if works then Right (preparedMaterial file, preparedFrames file) else Left (RenderError "its own"))
+                        putMVar result (either show (const "prepared") done)
+                    takeMVar running
+                putMVar gate ()
+                takeMVar result `shouldReturn` show (RenderError "the Akous is closed")
+                when works $ readIORef freed `shouldReturn` (1 :: Int)
+
+        it "can end in any gap of a status or a request" $ \Tracks' {first} -> forM_ [0, 1] $ \gap -> do
+            at' <- newEmptyMVar
             gate <- newEmptyMVar
-            result <- newEmptyMVar
-            freed <- newIORef 0
-            withAkous (Settings Silence 8 1) $ \akous -> do
+            answers <- newEmptyMVar
+            withDesk 8000 $ \desk -> do
+                let akous = deskAkous desk
+                    inGap act = do
+                        writeIORef (between (deskHooks desk)) (replicate gap (pure ()) ++ [putMVar at' () >> readMVar gate])
+                        void (forkIO (act >>= putMVar answers))
+                        takeMVar at'
                 file <- prepared akous first
-                countMaterial freed file
-                running <- newEmptyMVar
-                void $ forkIO $ do
-                    done <- prepareWith akous $ \_ _ _ -> do
-                        putMVar running ()
-                        takeMVar gate
-                        pure (Right (preparedMaterial file, preparedFrames file))
-                    putMVar result (either show (const "prepared") done)
-                takeMVar running
+                ask desk (`play` file) >> settle desk >> ask desk pause
+                inGap (Left <$> status akous)
+                when (gap == 1) $ do
+                    -- Only a request that finds the queue full has a second gap.
+                    replicateM_ 63 (ask desk (`setMusicLevel` 1))
+                inGap (Right <$> resume akous)
             putMVar gate ()
-            takeMVar result >>= (`shouldContain` "closed")
-            readIORef freed `shouldReturn` (1 :: Int)
+            found <- replicateM 2 (takeMVar answers)
+            [accepted | Right accepted <- found] `shouldBe` [Refused]
+            [(statusMusic now, statusPosition now, null (statusProblems now)) | Left now <- found]
+                `shouldBe` [(if gap == 0 then Stopped else Paused, 0, True)]
 
         it "throws for a track that another Akous prepared, before anything else" $ \Tracks' {first} -> withDesk 8000 $ \desk -> do
             own <- prepared (deskAkous desk) first

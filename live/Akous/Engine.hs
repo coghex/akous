@@ -13,6 +13,7 @@ module Akous.Engine
     , collect
     , MusicState (..)
     , Now (..)
+    , Report (..)
     , report
     , renderEngine
     , Output
@@ -95,15 +96,22 @@ data MusicState = Stopped | Playing | Paused | Finished
 data Now = NoTrack | Now !MusicState !Word64 !Word64
     deriving (Eq, Show)
 
--- | What the audio thread has come to, and the number of the last request that it has
--- carried out.
-report :: Ptr Engine -> IO (Word64, Now)
-report engine = allocaArray 4 $ \values -> do
+-- | What the audio thread has come to at the end of a block.
+data Report = Report
+    { reportCarried :: !Word64
+    -- ^ The number of the last request that it has carried out.
+    , reportNow :: !Now
+    , reportNumber :: !Word64
+    -- ^ This rises with every block.
+    } deriving (Eq, Show)
+
+report :: Ptr Engine -> IO Report
+report engine = allocaArray 5 $ \values -> do
     cReport engine values
     carried <- peekElemOff values 0
     state <- peekElemOff values 1
     now <- Now (toEnum (max 0 (fromIntegral state - 1))) <$> peekElemOff values 2 <*> peekElemOff values 3
-    pure (carried, if state == 0 then NoTrack else now)
+    Report carried (if state == 0 then NoTrack else now) <$> peekElemOff values 4
 
 -- | Carry out what is in the queue and write the next frames. Only the audio thread does.
 renderEngine :: Ptr Engine -> Int -> Ptr CFloat -> IO ()

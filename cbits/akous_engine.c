@@ -129,8 +129,10 @@ void akous_engine_report(const AkousEngine *engine, AkousReport *found)
         found->position = atomic_load_explicit(&entry->position, memory_order_acquire);
         found->length = atomic_load_explicit(&entry->length, memory_order_acquire);
         uint64_t latest = atomic_load_explicit(&engine->reported, memory_order_acquire);
-        if (latest - number < REPORTS - 1)
+        if (latest - number < REPORTS - 1) {
+            found->number = number;
             return;
+        }
         number = latest;
     }
 }
