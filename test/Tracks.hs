@@ -3,9 +3,10 @@ module Tracks (spec) where
 import Akous
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, tryTakeMVar)
 import Control.Exception (bracket_, displayException)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (filterM, forM, forM_, unless, when)
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
+import Data.Char (toUpper)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort, stripPrefix)
 import Data.Ratio (denominator, (%))
 import qualified Data.Set as Set
@@ -18,7 +19,8 @@ import Scores (at, endAt, midi, tempo, track)
 import System.Directory
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
-import System.FilePath (takeFileName, (</>))
+import System.FilePath (dropExtension, takeFileName, (</>))
+import System.Info (os)
 import System.IO (IOMode (ReadWriteMode), withBinaryFile)
 import System.Process (callProcess, readProcess, readProcessWithExitCode)
 import System.Timeout (timeout)
@@ -212,6 +214,18 @@ running program arguments = timeout 30000000 (readProcessWithExitCode program ar
 failsWith :: FilePath -> [String] -> String -> Expectation
 failsWith directory arguments message =
     unchanged directory (akous arguments) >>= (`shouldBe` (ExitFailure 1, "", message ++ "\n"))
+
+-- Other paths to a folder, which links do not explain. macOS has two: one through
+-- the volume that holds every user's files, and one by the folder's number. Linux
+-- has none that a test can make, since a bind mount needs the superuser. The
+-- nearest is a path through a link that the system makes for each process.
+otherPaths :: FilePath -> IO [FilePath]
+otherPaths directory = do
+    whole <- canonicalizePath directory
+    paths <- if os == "darwin"
+        then (\number -> ["/System/Volumes/Data" ++ whole, "/.vol/" ++ filter (/= '\n') number]) <$> readProcess "stat" ["-f", "%d/%i", directory] ""
+        else pure ["/proc/self/root" ++ whole]
+    paths <$ (mapM doesDirectoryExist paths >>= (`shouldBe` map (const True) paths))
 
 usage :: String
 usage = "Usage: akous render TRACK OUTPUT.wav\n\n\
@@ -728,16 +742,86 @@ spec = do
             same <- doesFileExist (directory </> "TAKE.wav")
             when same $ refusing (directory </> "TAKE.wav")
 
-        it "can replace a hard link to a recording, and leaves the recording as it was" $ withFiles $ \directory -> do
-            let recording = wav pcm16 (Bytes.concat (replicate 500 (le 2 5000)))
-            Bytes.writeFile (directory </> "take.wav") recording
-            put (directory </> "chord.toml") (sampleLines ["take.wav"])
-            put (directory </> "track.toml") ("tail_seconds = 0" : take 2 smallest ++ ["1 = { instrument = 'chord.toml' }"])
-            callProcess "ln" [directory </> "take.wav", directory </> "out.wav"]
-            (code, _, problems) <- akous ("render" : rendered directory)
-            (code, problems) `shouldBe` (ExitSuccess, "")
-            [kept, new] <- mapM (Bytes.readFile . (directory </>)) ["take.wav", "out.wav"]
-            (kept == recording, Bytes.length new) `shouldBe` (True, 44 + 6 * 24000)
+        it "refuses to write over an input through another path to its folder" $ withFiles $ \directory -> do
+            createDirectory (directory </> "folder")
+            let names = ["track.wav", "score.wav", "tone.wav", "chord.wav", "take.wav", "folder/other.wav", "k\xe9.wav"]
+                refused = "akous: OUTPUT is one of the files that the track was loaded from"
+                write from takes = do
+                    put (directory </> "track.wav") ["score = '" ++ from </> "score.wav'", "[channels]"
+                        , "1 = { instrument = '" ++ from </> "tone.wav' }", "2 = { instrument = '" ++ from </> "chord.wav' }"]
+                    put (directory </> "chord.wav") (["[[sample]]", "key = 60", "takes = ["] ++ ["'" ++ from </> name ++ "'," | name <- takes] ++ ["]"] ++ steady)
+                shouted name = map toUpper (dropExtension name) ++ ".wav"
+            putBytes (directory </> "score.wav") halfSecond
+            put (directory </> "tone.wav") tone
+            forM_ (zip [5 ..] (drop 4 names)) $ \(n, name) -> Bytes.writeFile (directory </> name) (wav pcm16 (le 2 n))
+            createFileLink "take.wav" (directory </> "link.wav")
+            -- A link to a folder, whose parent is not the one that the link is in.
+            createDirectory (directory </> "folder" </> "inner")
+            createDirectoryLink "folder/inner" (directory </> "shortcut")
+            others <- otherPaths directory
+            forM_ others $ \other -> do
+                -- A recording named through a link, and then the recording itself.
+                forM_ [("link.wav", "take.wav"), ("take.wav", "link.wav"), ("link.wav", "link.wav"), ("shortcut/../other.wav", "folder/other.wav"), ("folder/other.wav", "shortcut/../other.wav")] $ \(one, two) ->
+                    forM_ [(other, directory), (directory, other), (other, other)] $ \(from, to) -> do
+                        write directory [one]
+                        when (from /= directory) $ put (directory </> "chord.wav") (sampleLines [from </> one])
+                        failsWith directory ["render", directory </> "track.wav", to </> two] refused
+                write "." (drop 4 names)
+                -- The last is the same name with its accent as a character of its own.
+                -- Whether that and another case name the same file depends on the disk.
+                spelled <- filterM (doesFileExist . (directory </>)) (map shouted names ++ ["ke\x301.wav"])
+                when (os == "darwin") $ length spelled `shouldBe` length names + 1
+                forM_ (names ++ spelled ++ ["link.wav"]) $ \name ->
+                    failsWith directory ["render", directory </> "track.wav", other </> name] refused
+                forM_ (names ++ spelled) $ \name ->
+                    failsWith directory ["render", other </> "track.wav", directory </> name] refused
+                -- And where the files themselves name each other that way.
+                write other (filter (`notElem` ["ke\x301.wav"]) (if length spelled > 1 then map shouted (drop 4 names) else drop 4 names))
+                forM_ names $ \name ->
+                    failsWith directory ["render", directory </> "track.wav", directory </> name] refused
+
+        it "can replace a hard link to a recording, in its folder or another, and leaves the recording as it was" $
+            withFiles $ \directory -> do
+                let recording = wav pcm16 (Bytes.concat (replicate 500 (le 2 5000)))
+                createDirectory (directory </> "folder")
+                Bytes.writeFile (directory </> "take.wav") recording
+                put (directory </> "chord.toml") (sampleLines ["take.wav"])
+                put (directory </> "track.toml") ("tail_seconds = 0" : take 2 smallest ++ ["1 = { instrument = 'chord.toml' }"])
+                others <- otherPaths directory
+                forM_ [(path, name) | path <- directory : others, name <- ["out.wav", "folder/take.wav"]] $ \(path, name) -> do
+                    callProcess "ln" [directory </> "take.wav", directory </> name]
+                    (code, _, problems) <- akous ["render", directory </> "track.toml", path </> name]
+                    (code, problems) `shouldBe` (ExitSuccess, "")
+                    [kept, new] <- mapM (Bytes.readFile . (directory </>)) ["take.wav", name]
+                    (kept == recording, Bytes.length new) `shouldBe` (True, 44 + 6 * 24000)
+                    removeFile (directory </> name)
+                -- Unless the track names that one too, whichever comes first.
+                callProcess "ln" [directory </> "take.wav", directory </> "out.wav"]
+                forM_ [["take.wav", "out.wav"], ["out.wav", "take.wav"]] $ \takes -> do
+                    put (directory </> "chord.toml") (sampleLines takes)
+                    forM_ [path </> name | path <- directory : others, name <- takes] $ \output ->
+                        failsWith directory ["render", directory </> "track.toml", output] "akous: OUTPUT is one of the files that the track was loaded from"
+
+        it "fails before it renders if it cannot examine the folder or the file" $ withFiles $ \directory -> do
+            -- Only render finds what is wrong with this track.
+            put (directory </> "track.toml") (smallest ++ ["[music]", "compress = { threshold_db = 0, ratio = 1, attack_ms = 1.7e308, release_ms = 0 }"])
+            createDirectory (directory </> "locked")
+            Bytes.writeFile (directory </> "locked" </> "out.wav") (Text.pack "old")
+            let failing name = failsWith directory ["render", directory </> "track.toml", directory </> name] . ("akous: cannot write OUTPUT: " ++)
+            failing "none/out.wav" "does not exist (No such file or directory)"
+            failing "tone.toml/out.wav" "inappropriate type (Not a directory)"
+            original <- getPermissions (directory </> "locked")
+            (code, output, problems) <- bracket_ (setPermissions (directory </> "locked") emptyPermissions) (setPermissions (directory </> "locked") original) $ do
+                -- The superuser can examine it all the same.
+                canRead <- readable <$> getPermissions (directory </> "locked")
+                if canRead then pure (ExitFailure 1, "", "akous: cannot write OUTPUT: permission denied (Permission denied)\n")
+                    else akous ["render", directory </> "track.toml", directory </> "locked" </> "out.wav"]
+            (code, output, problems) `shouldBe` (ExitFailure 1, "", "akous: cannot write OUTPUT: permission denied (Permission denied)\n")
+            Bytes.readFile (directory </> "locked" </> "out.wav") >>= (`shouldBe` Text.pack "old")
+            -- A link that leads nowhere is no input, so nothing stands in the way of it.
+            createFileLink "loop.wav" (directory </> "loop.wav")
+            failsWith directory ["render", directory </> "track.toml", directory </> "loop.wav"]
+                "akous: cannot render the track: musicCompressor.compressorAttackMs"
 
         it "replaces a link and not the file it leads to, and gives the file the usual permissions" $ withFiles $ \directory -> do
             put (directory </> "track.toml") ("tail_seconds = 0" : smallest)

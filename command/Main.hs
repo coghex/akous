@@ -7,7 +7,8 @@ import Control.Monad (when)
 import Data.List (isSuffixOf)
 import GHC.IO.Exception (IOException (..))
 import Report (report)
-import System.Directory (canonicalizePath, removeFile, renameFile)
+import Replacing (replacesOneOf)
+import System.Directory (removeFile, renameFile)
 import System.Environment (getArgs)
 import System.Exit (die)
 import System.FilePath (takeDirectory)
@@ -43,9 +44,8 @@ settings = RenderSettings {sampleRate = 48000, voiceCount = 64, effectVoiceCount
 renderTrack :: FilePath -> FilePath -> IO String
 renderTrack path output = do
     track <- loadTrack path >>= either (failure . displayException) pure
-    target <- canonicalizePath output
-    inputs <- mapM canonicalizePath (trackFiles track)
-    when (target `elem` inputs) $ failure "akous: OUTPUT is one of the files that the track was loaded from"
+    replaced <- writing (output `replacesOneOf` trackFiles track)
+    when replaced $ failure "akous: OUTPUT is one of the files that the track was loaded from"
     (music, frames) <- rendered (trackMusic (sampleRate settings) track)
     when (frames > 3600 * second) $ failure "akous: the track is longer than one hour, with its tail"
     let (seconds, rest) = fromIntegral frames `divMod` second
@@ -61,13 +61,17 @@ renderTrack path output = do
 -- | Put a WAV file in place of whatever has the path now, all at once, or change
 -- nothing.
 replaceWav :: FilePath -> Audio -> IO ()
-replaceWav output audio = try replace >>= either (failure . problem) pure
+replaceWav output audio = writing $ bracketOnError create removeFile $ \temporary -> do
+    writeWav temporary audio
+    renameFile temporary output
   where
-    replace = bracketOnError create removeFile $ \temporary -> do
-        writeWav temporary audio
-        renameFile temporary output
     -- With the permissions that any new file has, and a name that OUTPUT cannot be.
     create = do
         (temporary, file) <- openBinaryTempFileWithDefaultPermissions (takeDirectory output) "akous.tmp"
         temporary <$ hClose file
+
+-- | Do something that OUTPUT needs, and say so if it fails.
+writing :: IO a -> IO a
+writing action = try action >>= either (failure . problem) pure
+  where
     problem err = "akous: cannot write OUTPUT: " ++ show (err :: IOException) {ioe_handle = Nothing, ioe_location = "", ioe_filename = Nothing}
