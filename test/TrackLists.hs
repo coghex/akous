@@ -42,10 +42,14 @@ gives entries problems = do
   where
     placed (Track track) = Track (inside track)
     placed (Heading name path tracks) = Heading name ("music" </> path) (map inside tracks)
-    inside (Listed name path) = Listed name ("music" </> path)
+    inside track = track {listedPath = "music" </> listedPath track}
 
 one :: String -> FilePath -> Entry
-one name path = Track (Listed name path)
+one name path = Track (listed name path)
+
+-- One without a text about itself.
+listed :: String -> FilePath -> Listed
+listed name path = Listed name path Nothing
 
 nowhere, locked :: String
 nowhere = "does not exist (No such file or directory)"
@@ -75,7 +79,7 @@ spec = do
                 gives
                     [ one "Alone" "single/x.toml", one "Caves" "caves.toml", one "Far off" "far/down/there/far-off.toml"
                     , Heading "Old songs" "old_songs"
-                        [Listed "First" "old_songs/one/two/c.toml", Listed "Second" "old_songs/b.toml", Listed "Third" "old_songs/one/a.toml"]
+                        [listed "First" "old_songs/one/two/c.toml", listed "Second" "old_songs/b.toml", listed "Third" "old_songs/one/a.toml"]
                     , one "Zero" "ash.toml" ] []
 
         it "have the path that opens the track, from the folder as it was given" $
@@ -111,7 +115,7 @@ spec = do
 
         it "include a folder whose name ends as a track's does" $
             withFiles [("one.toml/a.toml", plain), ("the-wall.toml/a.toml", plain), ("the-wall.toml/b.toml", plain), ("none.toml/a.txt", "")] $
-                gives [one "A" "one.toml/a.toml", Heading "The wall" "the-wall.toml" [Listed "A" "the-wall.toml/a.toml", Listed "B" "the-wall.toml/b.toml"]] []
+                gives [one "A" "one.toml/a.toml", Heading "The wall" "the-wall.toml" [listed "A" "the-wall.toml/a.toml", listed "B" "the-wall.toml/b.toml"]] []
 
     describe "links and pipes" $ do
         it "counts a link to a file as that file, and follows none to a folder" $
@@ -126,7 +130,7 @@ spec = do
                 createDirectoryLink ".." "music/a/up"
                 createDirectoryLink ".." "music/a/up.toml"
                 createDirectoryLink "." "music/a/self"
-                gives [Heading "B" "b" [Listed "Wall" "b/link.toml", Listed "Y link" "b/y-link.toml"], one "Wall" "a/x.toml"] []
+                gives [Heading "B" "b" [listed "Wall" "b/link.toml", listed "Y link" "b/y-link.toml"], one "Wall" "a/x.toml"] []
 
         it "reports a link that leads nowhere, if it could be a track" $ withFiles [("a.toml", plain)] $ do
             createFileLink "away.toml" "music/b.toml"
@@ -152,9 +156,20 @@ spec = do
             nameOf "a\xdcff.toml" `shouldBe` "A?"
             let bad = "a\nb\ESC[31m\x2028"
             withFiles [(bad ++ ".toml", plain), (bad ++ "/a.toml", plain), (bad ++ "/b.toml", plain)] $ do
-                gives [Heading "A?b?[31m?" bad [Listed "A" (bad ++ "/a.toml"), Listed "B" (bad ++ "/b.toml")], one "A?b?[31m?" (bad ++ ".toml")] []
+                gives [Heading "A?b?[31m?" bad [listed "A" (bad ++ "/a.toml"), listed "B" (bad ++ "/b.toml")], one "A?b?[31m?" (bad ++ ".toml")] []
                 (entries, _) <- listTracks "music"
-                mapM doesFileExist [path | Track (Listed _ path) <- entries] >>= (`shouldBe` [True])
+                mapM doesFileExist [path | Track (Listed _ path _) <- entries] >>= (`shouldBe` [True])
+
+    describe "the text about a track" $ do
+        it "is beside its name, and is none if it has none that is valid" $ do
+            let about value = "about = " ++ value ++ "\n" ++ plain
+                with name path text = Listed name path (Just text)
+            withFiles
+                [ ("a.toml", about "'Slow and dense.'"), ("b.toml", plain), ("c.toml", about "\"One\\r\\n\\ntwo\""), ("d.toml", about "1"), ("e.toml", about "''")
+                , ("f.toml", about "\"a\\u001B[31m\""), ("g.toml", "title = 1\n" ++ about "'Good'"), ("h.toml", "about = 'Not a track'\n")
+                , ("k/one.toml", about "'First'"), ("k/two.toml", about "'Second'") ] $
+                gives [ Track (with "A" "a.toml" "Slow and dense."), one "B" "b.toml", Track (with "C" "c.toml" "One\n\ntwo"), one "D" "d.toml", one "E" "e.toml"
+                      , one "F" "f.toml", Track (with "G" "g.toml" "Good"), Heading "K" "k" [with "One" "k/one.toml" "First", with "Two" "k/two.toml" "Second"] ] []
 
     describe "the order" $ do
         it "is that of the names shown, whatever their case, and then of the paths" $
@@ -162,7 +177,7 @@ spec = do
                 [ ("9.toml", titled "beta"), ("8.toml", titled "Alpha"), ("7.toml", titled "GAMMA"), ("6.toml", titled "alpha"), ("5.toml", titled "ALPHA"), ("4.toml", titled "Ärger"), ("3.toml", titled "ähnlich")
                 , ("beta/2.toml", titled "same"), ("beta/1.toml", titled "Same"), ("beta/0.toml", titled "z"), ("beta/x/1.toml", titled "SAME") ] $
                 gives [ one "ALPHA" "5.toml", one "alpha" "6.toml", one "Alpha" "8.toml", one "beta" "9.toml"
-                      , Heading "Beta" "beta" [Listed "Same" "beta/1.toml", Listed "same" "beta/2.toml", Listed "SAME" "beta/x/1.toml", Listed "z" "beta/0.toml"]
+                      , Heading "Beta" "beta" [listed "Same" "beta/1.toml", listed "same" "beta/2.toml", listed "SAME" "beta/x/1.toml", listed "z" "beta/0.toml"]
                       , one "GAMMA" "7.toml", one "ähnlich" "3.toml", one "Ärger" "4.toml" ] []
 
         it "is not that in which the system lists files" $ do
@@ -172,7 +187,7 @@ spec = do
                 broken = [("e/" ++ name ++ ".toml", "=") | name <- shuffled]
             withFiles (files ++ broken) $ do
                 (entries, problems) <- listTracks "music"
-                [path | Track (Listed _ path) <- entries] `shouldBe` ["music/" ++ name ++ ".toml" | name <- names]
+                [path | Track (Listed _ path _) <- entries] `shouldBe` ["music/" ++ name ++ ".toml" | name <- names]
                 [map listedPath tracks | Heading _ _ tracks <- entries] `shouldBe` [["music/d/" ++ name ++ ".toml" | name <- names]]
                 map loadErrorFile problems `shouldBe` ["music/e/" ++ name ++ ".toml" | name <- names]
 
@@ -212,7 +227,10 @@ spec = do
 
     it "finds the portfolio piece" $ do
         (entries, problems) <- listTracks "portfolio"
-        (entries, problems) `shouldBe` ([one "First wall" "portfolio/first-wall/first-wall.toml"], [])
+        ([Track track {listedAbout = Nothing} | Track track <- entries], length entries, problems)
+            `shouldBe` ([one "First wall" "portfolio/first-wall/first-wall.toml"], 1, [])
+        [text | Track (Listed _ _ (Just text)) <- entries] `shouldSatisfy` all ("A drone, with a sequence" `isPrefixOf`)
+        length [() | Track (Listed _ _ (Just _)) <- entries] `shouldBe` 1
         -- By its title, and not only by the name of its file.
         written <- readFile "portfolio/first-wall/first-wall.toml"
         filter ("title" `isPrefixOf`) (lines written) `shouldBe` ["title = \"First wall\""]

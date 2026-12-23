@@ -9,6 +9,7 @@ module Akous.Live
     , defaultSettings
     , withAkous
     , Prepared
+    , preparedSeconds
     , prepareWith
     , Accepted (..)
     , play
@@ -103,6 +104,8 @@ data Queue = Queue
     { waiting :: !(Seq (Word64, Request))
     -- ^ Accepted, numbered and not in any report that the worker has seen. The last of them may
     -- have been carried out, by a block that is not at its end.
+    , playedBefore :: !(Maybe Prepared)
+    -- ^ The current track as it was before all that wait.
     , lastNumber :: !Word64
     , askedLevel :: !Double
     , noMemory :: !Bool
@@ -189,7 +192,7 @@ withAkousBy means settings action = do
     flip finally discardAll $ bracket (openDriver means (settingsOutput settings)) closeDriver $ \driver -> do
         engine <- newEngine (driverRate driver)
         name <- newUnique
-        state <- newIORef (Open (Link engine (driverProblem driver)) (Queue Seq.empty 0 1 False))
+        state <- newIORef (Open (Link engine (driverProblem driver)) (Queue Seq.empty Nothing 0 1 False))
         wake <- newEmptyMVar
         let akous = Akous name (driverRate driver) (settingsVoices settings) (settingsSeed settings) state wake (betweenReads means)
         -- The engine must stay until the driver is closed.
@@ -222,24 +225,25 @@ work means akous engine alive discard = do
     limit <- performanceLimit
     let go done current = do
             collectAll
-            next <- nextAfter done
+            (next, idle) <- nextAfter done
             case next of
-                Nothing -> rest >> go done current
+                Nothing -> rest idle >> go done current
                 Just (number, wanted) -> handOn number wanted current >>= go number
 
         nextAfter done = do
             carried <- reportCarried <$> report engine
             atomicModifyIORef' (akousState akous) $ \state -> case state of
                 -- What has been carried out goes, or it would keep its track.
-                Open link queue -> let left = uncarried carried queue
-                                   in (Open link queue {waiting = left}, find ((> done) . fst) left)
-                Closed _ -> (state, Nothing)
+                Open link queue -> let (gone, left) = Seq.spanl ((<= carried) . fst) (waiting queue)
+                                   in ( Open link queue {waiting = left, playedBefore = lastPlayed gone (playedBefore queue)}
+                                      , (find ((> done) . fst) left, null left) )
+                Closed _ -> (state, (Nothing, True))
 
-        -- The audio thread cannot call when it gives something back, so look now and then
-        -- while there is something that it could.
-        rest = do
+        -- The audio thread cannot call when it gives something back or has carried something
+        -- out, so look now and then while it could.
+        rest idle = do
             none <- Map.null <$> readIORef alive
-            if none then takeMVar (akousWake akous) else void (timeout 20000 (takeMVar (akousWake akous)))
+            if none && idle then takeMVar (akousWake akous) else void (timeout 20000 (takeMVar (akousWake akous)))
 
         collectAll = beforeCollecting means >> collecting
         collecting = do
@@ -328,6 +332,12 @@ request akous !wanted = mask_ $ readIORef (akousState akous) >>= \case
           where
             number = lastNumber queue + 1
 
+-- | The last track that some requests play, if they do, or else the one before them.
+lastPlayed :: Seq (Word64, Request) -> Maybe Prepared -> Maybe Prepared
+lastPlayed requests before = foldl' (\track (_, wanted) -> case wanted of
+    Play new -> Just new
+    _ -> track) before requests
+
 -- | The requests that wait, given the number of the last that was carried out.
 uncarried :: Word64 -> Queue -> Seq (Word64, Request)
 uncarried carried = Seq.dropWhileL ((<= carried) . fst) . waiting
@@ -369,7 +379,11 @@ setMusicLevel akous level = request akous (levelTo level)
 -- | What the music does, as it will be once every request that was accepted has been
 -- carried out.
 data Status = Status
-    { statusMusic :: !MusicState
+    { statusTrack :: !(Maybe Prepared)
+    -- ^ The current track, also while it is stopped or finished. There is none before the first
+    -- 'play' and once the 'Akous' is closed. If there was no memory for a 'play', it is the
+    -- track before that one again.
+    , statusMusic :: !MusicState
     , statusPosition :: !Double
     -- ^ In the current track, in seconds from its beginning.
     , statusLength :: !Double
@@ -401,12 +415,14 @@ status akous = readIORef (akousState akous) >>= \case
                 if later == earlier then pure $! statusOf later queue else readWith link later
     statusOf (latest, card) queue =
         case foldl' (\music -> after music . snd) (reportNow latest) (uncarried (reportCarried latest) queue) of
-            NoTrack -> Status Stopped 0 0 (askedLevel queue) problems
-            Now music position total -> Status music (seconds position) (seconds total) (askedLevel queue) problems
+            NoTrack -> Status Nothing Stopped 0 0 (askedLevel queue) problems
+            Now music position total -> Status track music (seconds position) (seconds total) (askedLevel queue) problems
       where
+        -- A play that waits here has not failed, whether it has been carried out or not.
+        track = lastPlayed (waiting queue) (playedBefore queue)
         problems = maybeToList card ++ ["there was no memory for the last play, seek or resume" | noMemory queue]
     seconds frames = fromIntegral frames / fromIntegral (akousRate akous)
-    closedAt level = Status Stopped 0 0 level []
+    closedAt level = Status Nothing Stopped 0 0 level []
 
 -- | Prepare a track, given how to do it at a rate, with a number of voices and a seed.
 prepareWith :: Akous -> (Int -> Int -> Word64 -> IO (Either RenderError (ForeignPtr Material, Word64)))
@@ -414,9 +430,10 @@ prepareWith :: Akous -> (Int -> Int -> Word64 -> IO (Either RenderError (Foreign
 prepareWith akous prepare = do
     openBefore <- isOpen
     result <- if openBefore then prepare (akousRate akous) (akousVoices akous) (akousSeed akous) else pure closed
+    name <- newUnique
     openStill <- isOpen
     case result of
-        _ | openStill -> pure (uncurry (Prepared (identity akous)) <$> result)
+        _ | openStill -> pure (uncurry (Prepared name (identity akous) (akousRate akous)) <$> result)
         Right (material, _) -> closed <$ finalizeForeignPtr material
         Left _ -> pure closed
   where

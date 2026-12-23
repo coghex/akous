@@ -7,7 +7,7 @@ import Control.Monad (forM, forM_, unless, when)
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
 import Data.Char (toUpper)
-import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort, stripPrefix)
+import Data.List (isInfixOf, isPrefixOf, isSuffixOf, nub, sort, sortOn, stripPrefix)
 import Data.Ratio (denominator, (%))
 import qualified Data.Set as Set
 import qualified Data.Vector.Storable as Vector
@@ -233,8 +233,11 @@ otherPaths directory = do
     paths <$ (mapM doesDirectoryExist paths >>= (`shouldBe` map (const True) paths))
 
 usage :: String
-usage = "Usage: akous render TRACK OUTPUT.wav\n\n\
-    \Render a track file to a 48 kHz, 24-bit stereo WAV file. No sound is played."
+usage = "Usage: akous play [--silent] [FOLDER]\n\
+    \       akous render TRACK OUTPUT.wav\n\n\
+    \play opens a player in the terminal, on the tracks in a folder, or in portfolio.\n\
+    \With --silent it uses no sound card and makes no sound.\n\n\
+    \render writes a track file to a 48 kHz, 24-bit stereo WAV file. No sound is played."
 
 spec :: Spec
 spec = do
@@ -490,6 +493,20 @@ spec = do
                     sort (trackFiles found) `shouldBe` sort
                         ([path, directory </> "patches/tone.toml"] ++ map (up ++) ["score.mid", "patches/chord.toml", "patches/tone.toml", "patches/samples/b.wav", "patches/a.wav"])
                     mapM doesFileExist (trackFiles found) >>= (`shouldBe` replicate 7 True)
+                    trackInstruments found `shouldBe` [up ++ "patches/chord.toml", up ++ "patches/tone.toml", directory </> "patches/tone.toml"]
+
+        it "have the instruments of the channels in their order, whatever that of the file" $ withFiles $ \directory -> do
+            forM_ ["a", "b", "c"] $ \name -> put (directory </> name ++ ".toml") tone
+            put (directory </> "kit.toml") ["[keys]", "C1 = { instrument = 'b.toml' }", "D1 = { instrument = 'tone.toml' }"]
+            let named channels = do
+                    put (directory </> "named.toml") ("score = 'score.mid'" : "[channels]" : [show n ++ " = { instrument = '" ++ name ++ ".toml' }" | (n, name) <- channels])
+                    found <- loadTrack (directory </> "named.toml") >>= loaded
+                    trackInstruments found `shouldBe` nub [directory </> name ++ ".toml" | (_, name) <- sortOn fst channels]
+                    filter (`notElem` trackFiles found) (trackInstruments found) `shouldBe` []
+            -- One path on two channels, and a kit without what it names.
+            named [(10 :: Int, "kit"), (2, "c"), (16, "a"), (1, "c"), (3, "tone")]
+            named [(1, "tone")]
+            named [(n, name) | (n, name) <- zip [16, 15 .. 1] (cycle ["a", "kit", "c", "tone", "a"])]
 
         it "report an error in the track, the score, an instrument or a recording in one whole line" $ withFiles $ \directory ->
             withCurrentDirectory directory $ do

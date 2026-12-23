@@ -29,6 +29,7 @@ module Akous
     , Track
     , loadTrack
     , trackFiles
+    , trackInstruments
     , trackTitle
     , trackAbout
     , trackMusic
@@ -60,6 +61,7 @@ module Akous
     , defaultSettings
     , prepareTrack
     , Prepared
+    , preparedSeconds
     , play
     , pause
     , resume

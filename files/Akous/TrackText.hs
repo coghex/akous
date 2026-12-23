@@ -16,6 +16,7 @@ import Data.Char (isControl, isSpace)
 import Data.Foldable (forM_)
 import Data.List (find)
 import qualified Data.Map.Strict as Map
+import qualified Data.Text as Text
 import Toml.Semantics (Table' (..))
 
 -- | Text on one line, not only spaces.
@@ -41,14 +42,16 @@ textWithout refused change field value = do
 unprintable :: Char -> Bool
 unprintable char = isControl char || char `elem` ['\x2028', '\x2029']
 
--- | A track file, with its title if it has a valid one.
-data Titled = Titled !(Maybe String) deriving (Eq, Show)
+-- | A track file, with its title and the text about it, each if it has a valid one.
+data Titled = Titled !(Maybe String) !(Maybe String) deriving (Eq, Show)
 
--- | Read only what a track file is called. A file is one if it is valid TOML with a
+-- | Read only what a track file says about itself. A file is one if it is valid TOML with a
 -- @score@ at its top level, whatever else is wrong with it.
 readTitle :: FilePath -> IO (Either LoadError (Maybe Titled))
 readTitle path = readToml path $ \(MkTable fields) ->
     -- Strict, so that the rest of the file is not kept.
     if Map.member "score" fields
-        then Right $! Just $! Titled (either (const Nothing) Just . title "title" . snd =<< Map.lookup "title" fields)
+        then Right $! Just $! Titled (valid title "title" fields) (valid about "about" fields)
         else Right Nothing
+  where
+    valid reader field fields = either (const Nothing) Just . reader (Text.unpack field) . snd =<< Map.lookup field fields

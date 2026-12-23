@@ -1,6 +1,7 @@
 -- | What the requests are, and what each one does to the music.
 module Akous.Request
     ( Prepared (..)
+    , preparedSeconds
     , Request (..)
     , seekTo
     , levelTo
@@ -13,12 +14,27 @@ import Data.Word (Word64)
 import Foreign.ForeignPtr (ForeignPtr)
 
 -- | A track that is ready to be played, any number of times, by the 'Akous.Akous' that
--- prepared it.
+-- prepared it. Two are equal only if they come from the same call of 'Akous.prepareTrack'.
 data Prepared = Prepared
-    { preparedBy :: !Unique
+    { preparedName :: !Unique
+    -- ^ No other has it.
+    , preparedBy :: !Unique
+    , preparedRate :: !Int
     , preparedMaterial :: !(ForeignPtr Material)
     , preparedFrames :: !Word64
     }
+
+instance Eq Prepared where
+    a == b = preparedName a == preparedName b
+
+-- | Only for people to read, since equal lengths do not mean equal tracks.
+instance Show Prepared where
+    show track = "<a prepared track of " ++ show (preparedSeconds track) ++ " s>"
+
+-- | How long a track lasts, with its tail, in seconds. It is the length that 'Akous.status'
+-- gives while the track is the current one.
+preparedSeconds :: Prepared -> Double
+preparedSeconds track = fromIntegral (preparedFrames track) / fromIntegral (preparedRate track)
 
 -- | Places are in frames.
 data Request
