@@ -10,7 +10,6 @@ module Akous.Instrument
     , Recording (..)
     , Envelope (..)
     , LadderFilter (..)
-    , Fault (..)
     , checkOscillator
     , checkNoise
     , checkSample
@@ -18,12 +17,9 @@ module Akous.Instrument
     , checkEnvelope
     , checkFilter
     , checkOutput
-    , validTime
-    , within
-    , finite
-    , framesIn
     ) where
 
+import Akous.Fault
 import Control.Monad (forM_, unless, when)
 import qualified Data.Vector.Storable as Vector
 
@@ -111,17 +107,6 @@ data Instrument = Instrument
 -- the effects' instruments, cuts only its own notes.
 data Mode = Poly | Mono deriving (Eq, Show)
 
--- | A setting that breaks a rule: its field in Haskell, its field in a file, and
--- what is wrong with it.
-data Fault = Fault
-    { faultField :: String
-    , faultKey :: String
-    , faultProblem :: String
-    }
-
--- Each check takes the sample rate if there is one. Without it, only what is
--- wrong at every rate is a fault.
-
 checkOscillator :: Maybe Int -> Oscillator -> Either Fault ()
 checkOscillator rate osc = do
     number "footage" "footage" "must be finite and above zero" (\x -> finite x && x > 0) (footage osc)
@@ -177,32 +162,3 @@ checkOutput instrument = do
     range "instrumentDrive" "drive" 0 1 (instrumentDrive instrument)
     range "instrumentLevel" "level" 0 1 (instrumentLevel instrument)
     range "instrumentPan" "pan" (-1) 1 (instrumentPan instrument)
-
-range :: String -> String -> Int -> Int -> Double -> Either Fault ()
-range field key lo hi = number field key ("must be from " ++ show lo ++ " to " ++ show hi)
-    (within (fromIntegral lo) (fromIntegral hi))
-
-number :: String -> String -> String -> (Double -> Bool) -> Double -> Either Fault ()
-number field key rule valid value =
-    unless (valid value) (Left (Fault field key (rule ++ " (found " ++ show value ++ ")")))
-
--- | A time in milliseconds is finite, in frames too, and not negative.
-validTime :: Maybe Int -> Double -> Bool
-validTime rate ms = finite ms && ms >= 0 && maybe True (\r -> finite (framesIn r ms)) rate
-
-within :: Double -> Double -> Double -> Bool
-within lo hi value = value >= lo && value <= hi
-
-finite :: Double -> Bool
-finite x = not (isNaN x || isInfinite x)
-
--- | Convert milliseconds to frames. Few whole numbers of frames are an exact
--- 'Double' in milliseconds, so a result as near to a whole number as the
--- rounding of the time can bring it is taken as that number.
-framesIn :: Int -> Double -> Double
-framesIn rate ms
-    | abs (frames - fromInteger whole) * 2 ^ (51 :: Int) <= frames = fromInteger whole
-    | otherwise = fromRational frames
-  where
-    frames = toRational ms * fromIntegral rate / 1000
-    whole = round frames :: Integer

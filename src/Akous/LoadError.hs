@@ -3,12 +3,16 @@ module Akous.LoadError
     ( LoadError (..)
     , loadError
     , unreadable
+    , isOrdinaryFile
+    , readOrdinary
     ) where
 
-import Control.Exception (Exception (..))
+import Control.Exception (Exception (..), try)
 import Data.Char (GeneralCategory (..), generalCategory)
 import Data.List (intercalate)
+import GHC.IO.Device (IODeviceType (RegularFile))
 import GHC.IO.Exception (IOException (..))
+import System.Posix.Internals (fileType)
 
 -- | Why a file could not be loaded. 'displayException' gives it as one readable
 -- line.
@@ -47,3 +51,17 @@ loadError file = LoadError file Nothing Nothing Nothing Nothing
 unreadable :: FilePath -> IOException -> LoadError
 unreadable file err =
     loadError file ("cannot be read: " ++ show err {ioe_location = "", ioe_filename = Nothing})
+
+-- | Whether a path leads to an ordinary file, which it finds without opening it.
+-- Throws an 'IOError' if the path leads nowhere.
+isOrdinaryFile :: FilePath -> IO Bool
+isOrdinaryFile path = (== RegularFile) <$> fileType path
+
+-- | Read a file if it is an ordinary one. Opening a pipe or a device can wait or
+-- have effects of its own, and reading it may never end.
+readOrdinary :: (FilePath -> IO a) -> FilePath -> IO (Either LoadError a)
+readOrdinary reader path = either (Left . unreadable path) id <$> try (isOrdinaryFile path >>= contents)
+  where
+    contents ordinary
+        | ordinary = Right <$> reader path
+        | otherwise = pure (Left (loadError path "is not an ordinary file"))

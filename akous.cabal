@@ -25,7 +25,7 @@ library
     import: language
     hs-source-dirs: src
     exposed-modules: Akous
-    other-modules: Akous.Audio, Akous.Instrument, Akous.InstrumentFile, Akous.LoadError, Akous.Score, Akous.WavFile
+    other-modules: Akous.Audio, Akous.Fault, Akous.Instrument, Akous.InstrumentFile, Akous.LoadError, Akous.Mix, Akous.Score, Akous.TomlFile, Akous.TrackFile, Akous.WavFile
     build-depends: base >=4.22 && <4.23, bytestring, containers, directory, filepath, text, toml-parser ^>=2.0.2, vector
     c-sources: cbits/akous_core.c, cbits/akous_mix.c, cbits/akous_sample.c
     include-dirs: cbits
@@ -33,19 +33,26 @@ library
     cc-options: -std=c11 -Wall -Wextra -Wpedantic
     extra-libraries: m
 
+executable akous
+    import: language
+    hs-source-dirs: command
+    main-is: Main.hs
+    other-modules: Replacing, Report
+    build-depends: base >=4.22 && <4.23, akous, directory, filepath
+
 executable first-listen
     import: language
-    hs-source-dirs: first-listen
+    hs-source-dirs: first-listen, command
     main-is: Main.hs
-    other-modules: FirstListen, StandIn
+    other-modules: FirstListen, Report, StandIn
     build-depends: base >=4.22 && <4.23, akous, vector
 
 test-suite akous-test
     import: language
     type: exitcode-stdio-1.0
-    hs-source-dirs: test, first-listen
+    hs-source-dirs: test, first-listen, command
     main-is: Main.hs
-    other-modules: FirstListen, InstrumentFiles, Mono, SampleFiles, Scores, StandIn, Temporary
+    other-modules: FirstListen, InstrumentFiles, Mono, Report, SampleFiles, Scores, StandIn, Temporary, Tracks
     ghc-options: -threaded
-    build-tool-depends: akous:first-listen
-    build-depends: base >=4.22 && <4.23, akous, bytestring, directory, filepath, hspec, process, vector
+    build-tool-depends: akous:akous, akous:first-listen
+    build-depends: base >=4.22 && <4.23, akous, bytestring, containers, directory, filepath, hspec, process, vector
