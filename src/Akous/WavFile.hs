@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Reading a recording from a WAV file.
-module Akous.WavFile (readWav) where
+module Akous.WavFile (isOrdinaryFile, readWav) where
 
 import Akous.Instrument (Recording (..))
 import Control.Exception (Exception, throwIO, try)
@@ -31,15 +31,18 @@ data Encoding = Int16 | Int24 | Float32
 width :: Encoding -> Int
 width encoding = case encoding of Int16 -> 2; Int24 -> 3; Float32 -> 4
 
+-- | Whether a path leads to an ordinary file, which it finds without opening it.
+-- Throws an 'IOError' if the path leads nowhere.
+isOrdinaryFile :: FilePath -> IO Bool
+isOrdinaryFile path = (== RegularFile) <$> fileType path
+
 -- | Read a mono WAV file, or say what is wrong with it. Throws an 'IOError' if
 -- it cannot be read. Other threads run while it works.
 --
--- Only an ordinary file is opened, since opening a pipe or a device can wait or
--- have effects of its own.
+-- It must be an ordinary file, since opening a pipe or a device can wait or have
+-- effects of its own.
 readWav :: FilePath -> IO (Either String Recording)
-readWav path = fmap (either (\(Problem problem) -> Left problem) Right) . try $ do
-    kind <- fileType path
-    when (kind /= RegularFile) $ refuse "is not an ordinary file"
+readWav path = fmap (either (\(Problem problem) -> Left problem) Right) . try $
     withBinaryFile path ReadMode $ \file -> do
         size <- hFileSize file
         start <- Bytes.hGet file 12

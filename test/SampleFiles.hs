@@ -561,6 +561,32 @@ spec = do
             -- Two files are read here and one above.
             bytes `shouldSatisfy` (< 3 * small)
 
+        it "judges each path as it is written, whatever other paths name the same file" $ inTemporaryDirectory $ \directory -> do
+            createDirectory (directory </> "folder")
+            Bytes.writeFile (directory </> "a.wav") (wav pcm16 two16)
+            forM_ [("gone.wav", "nowhere.wav"), ("bent.wav", "missing/../a.wav"), ("slash.wav", "a.wav/"), ("good.wav", "a.wav")] $ \(name, target) ->
+                createFileLink target (directory </> name)
+            let entry names = ["[[sample]]", "key = 1", "takes = " ++ show names]
+                -- In one sample and across two, and the field of each path.
+                layouts x y =
+                    [ (entry [x, y] ++ steady, "sample 1: takes 1", "sample 1: takes 2")
+                    , (entry [x] ++ entry [y] ++ steady, "sample 1: takes 1", "sample 2: takes 1") ]
+            forM_ [ "a.wav/", "a.wav//", "./a.wav/", "a.wav/.", "a.wav/../a.wav", "missing/../a.wav", "folder/missing/../../a.wav"
+                  , directory </> "a.wav/", "gone.wav", "bent.wav", "slash.wav", "good.wav/", "folder", "folder/../a.wav/" ] $ \bad -> do
+                alone <- loadTake directory bad
+                problem <- either (pure . loadErrorProblem) (const (fail ("Loaded " ++ bad))) alone
+                forM_ (layouts "a.wav" bad) $ \(file, _, field) -> do
+                    result <- loadLines directory file
+                    either (\err -> (loadErrorField err, loadErrorProblem err)) (const (Nothing, "loaded " ++ bad)) result `shouldBe` (Just field, problem)
+                forM_ (layouts bad "a.wav") $ \(file, field, _) -> do
+                    result <- loadLines directory file
+                    either (\err -> (loadErrorField err, loadErrorProblem err)) (const (Nothing, "loaded " ++ bad)) result `shouldBe` (Just field, problem)
+            forM_ ["a.wav", "./a.wav", "folder/../a.wav", ".//a.wav", directory </> "a.wav", "good.wav"] $ \good ->
+                forM_ (layouts "a.wav" good ++ layouts good "a.wav") $ \(file, _, _) ->
+                    loadLines directory file >>= either (expectationFailure . displayException) (\patch -> case takesOf patch of
+                        [one, two] -> shared one two `shouldBe` True
+                        takes -> length takes `shouldBe` 2)
+
     describe "samples in an instrument file" $ do
         let write directory names = zipWithM_ (\n name -> do
                 Bytes.writeFile (directory </> name) (wav pcm24 (Bytes.concat (map (le 3) (performance n))))) [1 ..] names

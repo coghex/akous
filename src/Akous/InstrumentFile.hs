@@ -5,7 +5,7 @@ module Akous.InstrumentFile (loadInstrument) where
 
 import Akous.Instrument
 import Akous.LoadError
-import Akous.WavFile (readWav)
+import Akous.WavFile (isOrdinaryFile, readWav)
 import Control.Exception (evaluate, throwIO, try)
 import Control.Monad (forM_, unless, when, zipWithM)
 import Data.Bifunctor (first)
@@ -54,8 +54,14 @@ addSamples path (patch, unread) = do
     addTake known (field, name) = do
         let file = takeDirectory path </> name
         result <- try $ do
+            -- Another path to a file already read can still be wrong itself.
+            ordinary <- isOrdinaryFile file
             whole <- canonicalizePath file
-            fmap ((,) whole) <$> maybe (readWav file) (pure . Right) (Map.lookup whole known)
+            recording <- case Map.lookup whole known of
+                _ | not ordinary -> pure (Left "is not an ordinary file")
+                Just found -> pure (Right found)
+                Nothing -> readWav file
+            pure ((,) whole <$> recording)
         case either (Left . loadErrorProblem . unreadable file) id result of
             Left problem -> throwIO (wrong Nothing (Just field) (file ++ ": " ++ problem) path)
             Right (whole, recording) -> pure (Map.insert whole recording known, recording)
