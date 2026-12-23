@@ -1,7 +1,7 @@
 -- | MIDI files built as bytes, and what comes of reading them.
 module Scores (scoreTests, eventsOf, midi, track, at, tempo, endAt) where
 
-import Akous
+import Akous hiding (status)
 import Control.Exception (displayException, evaluate)
 import Control.Monad (forM, forM_)
 import Data.Bits (shiftR, (.&.), (.|.))

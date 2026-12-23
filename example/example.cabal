@@ -1,0 +1,21 @@
+cabal-version: 3.8
+name: example
+version: 0.1.0.0
+synopsis: The smallest program that plays a track with Akous
+license: GPL-3.0-only
+build-type: Simple
+
+common example
+    default-language: GHC2024
+    build-depends: base >=4.22 && <4.23, akous
+    ghc-options: -Wall -Werror
+
+executable example
+    import: example
+    main-is: Main.hs
+    ghc-options: -threaded
+
+-- With the runtime that Akous advises against.
+executable example-unthreaded
+    import: example
+    main-is: Main.hs

@@ -31,6 +31,16 @@ jobs:
       - run: cabal update
       - run: cabal build all
       - run: cabal test all
+      # Silent like the tests. It also prints how long the engine's blocks take.
+      - name: Play the portfolio piece through the engine
+        run: |
+          cabal run stand-ins
+          cabal run rehearsal -- portfolio/first-wall/first-wall.toml rehearsal.wav
+      - name: Build and run a project that has only the library, with both runtimes
+        working-directory: example
+        run: |
+          cabal run example -- ../portfolio/first-wall/first-wall.toml
+          cabal run example-unthreaded -- ../portfolio/first-wall/first-wall.toml
 
   build-test:
     needs: platform

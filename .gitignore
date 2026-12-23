@@ -1,4 +1,4 @@
-/dist-newstyle/
+dist-newstyle/
 /cabal.project.local*
 .DS_Store
 /*.wav

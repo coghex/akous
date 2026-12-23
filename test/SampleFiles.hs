@@ -1,6 +1,6 @@
 module SampleFiles (spec, wav, pcm16, le, sparse, sampleLines, shared) where
 
-import Akous
+import Akous hiding (play)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (displayException, evaluate)
 import Control.Monad (forM, forM_, when, zipWithM_)
