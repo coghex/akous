@@ -1,8 +1,8 @@
 # The first player: C core and instrument files
 
-Status: proposed, 22 December 2026, and partly built. Section 3 says which
-instrument fields can be read today. The other field names are a starting point
-and will change as real patches are written.
+Status: proposed, 22 December 2026, and partly built. Sections 3 and 4 say which
+instrument and track fields can be read today. The other field names are a
+starting point and will change as real patches are written.
 
 This covers how Akous turns a score, some instruments and a burst of effects
 into sound. It serves the first milestone in the [vision](../vision.md): one
@@ -325,6 +325,49 @@ compress = { threshold_db = -24, ratio = 4, attack_ms = 5, release_ms = 250 }
 reverb = { amount = 0.35, decay_seconds = 4.5 }
 ```
 
+These can be read today:
+
+| Table | Field | Value | When absent |
+| --- | --- | --- | --- |
+| top level | `score` | path of a MIDI file | required |
+| | `tail_seconds` | 0 to 600 | 10 |
+| `[channels]` | a MIDI channel, `1` to `16` | a table with `instrument` and `group` | at least one channel |
+| a channel | `instrument` | path of an instrument file | required |
+| | `group` | the name of a group in this file | no group |
+| `[groups.NAME]` | `drive` | 0 to 1 | no drive |
+| | `compress` | a compressor | no compression |
+| | `reverb` | `{ amount, decay_seconds }` | no reverb |
+| `[music]` | `compress` | a compressor | -18 dB, 4 to 1, 10 ms, 250 ms |
+| | `saturation` | 0 to 1 | 0.3 |
+| | `top_hz` | 20 to 20000 | 6000 |
+| | `level` | 0 to 4 | 1 |
+| | `ceiling` | 0 to 1 | 0.5 |
+
+- A compressor is `{ threshold_db, ratio, attack_ms, release_ms }`, all required:
+  -100 to 0, at least 1, and two times of zero or more. A reverb needs both of its
+  fields: 0 to 1, and 0.1 to 60.
+- `tail_seconds` is how long the track goes on after its score ends, so that the
+  last notes and the reverb can fade.
+- `[music]` is the music bus of section 2. Its defaults are to be settled by
+  listening (section 8).
+- Paths are relative to the track file. Channels that give the same instrument path,
+  written the same way, share its recordings.
+- A channel is written in its plain form, so `01` is an unknown field.
+- A note on a channel that the track does not list is an error, so that no part goes
+  missing silently. Controller changes on such a channel are dropped.
+- A `group` must be in the file. A group that no channel uses is allowed.
+- Files are read as strictly as instrument files. An error in a file that the track
+  names gives the field and then that file's whole message:
+  `wall.toml: channels.3.instrument: bass.toml: oscillator 2: waveform: is required`.
+
+Drum kits, like the one on channel 10 above, are still to come, and so are effect
+files.
+
+`akous render TRACK OUTPUT` writes a track to a WAV file, at 48 kHz and without
+effects. The same files give the same bytes each time. A track of more than an hour,
+with its tail, is refused. The output is replaced only once it is complete, and it
+cannot be one of the files that the track was loaded from.
+
 An effect plays an instrument once, with small variations:
 
 ```toml
@@ -341,7 +384,7 @@ Variation uses a seeded sequence, so a render can be repeated exactly.
 
 ```haskell
 withAkous   ∷ Settings → (Akous → IO a) → IO a
-loadTrack   ∷ Akous → FilePath → IO (Either LoadError Track)
+loadTrack   ∷ FilePath → IO (Either LoadError Track)
 loadEffect  ∷ Akous → FilePath → IO (Either LoadError Effect)
 
 play        ∷ Akous → Track → IO Accepted
@@ -352,6 +395,9 @@ seek        ∷ Akous → Seconds → IO Accepted
 trigger     ∷ Akous → Effect → Placement → IO Accepted
 status      ∷ Akous → IO Status
 ```
+
+`loadTrack` exists today and needs no player, so it takes no `Akous`. `play` will
+take the `Track` that it gives.
 
 `Placement` holds level and pan for now and is where spatial audio will go.
 Without a sound card, `withAkous` still runs, every call works silently, and
