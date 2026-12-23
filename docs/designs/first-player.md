@@ -46,8 +46,8 @@ What is read from a Standard MIDI File:
 | | |
 | --- | --- |
 | Read | Formats 0 and 1, timed in ticks per quarter note. Notes and controller changes on channels 1 to 16. Tempo changes, which apply to every track whichever one holds them. The end of each track, the last of which is the length of the score. |
-| Skipped | Program changes, pitch bend and aftertouch. System exclusive events. Every other meta event, such as names, lyrics, markers, and time and key signatures. Chunks of an unknown type. |
-| Refused | Format 2, SMPTE timing and malformed files. The error gives the byte and the track. |
+| Skipped | Program changes, pitch bend and aftertouch. System exclusive events. Every other meta event, such as names, lyrics, markers, and time and key signatures. Chunks of an unknown type. What these hold is not checked, only that it fits. Extra bytes in the header, a tempo or an end of track are skipped too. |
+| Refused | Format 2, SMPTE timing and malformed files. A file is malformed if its header, chunks, delta times, events or meta events break the structure that the standard gives them, or a chunk type is not four printable ASCII characters. The error gives the byte and the track. |
 
 Each time is worked out exactly from the start of the score, and then rounded to
 the nearest frame. Events at the same tick follow the order of the tracks. No
