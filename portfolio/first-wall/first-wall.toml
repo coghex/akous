@@ -1,5 +1,9 @@
 # First wall: a drone, a sequence over it, slow drums, and then the wall.
 # There is no [music] table, so the music bus has its defaults.
+title = "First wall"
+about = """
+A drone, with a sequence over it and slow drums under it, until a wall of guitars and
+a choir comes down on them. Then the drone is left alone again."""
 score = "first-wall.mid"
 tail_seconds = 9
 

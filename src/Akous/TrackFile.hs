@@ -9,6 +9,7 @@ import Akous.LoadError
 import Akous.Mix
 import Akous.Score (Score, loadScore, playedKeys)
 import Akous.TomlFile
+import Akous.TrackText (about, title)
 import Control.Applicative ((<|>))
 import Control.Exception (throwIO, try)
 import Control.Monad (forM_, when)
@@ -36,6 +37,11 @@ data Track = Track
     -- ^ Every file that the track was loaded from, each path once: the track, the
     -- score, the kits, the instruments and their recordings. A relative path starts
     -- where the one given to 'loadTrack' does.
+    , trackTitle :: Maybe String
+    -- ^ One line of text with no control characters.
+    , trackAbout :: Maybe String
+    -- ^ Text about the track, with no control characters but the line feeds between
+    -- its lines.
     }
 
 -- | Read a track file, and the score, instruments and drum kits that it names by
@@ -60,6 +66,8 @@ data Unread = Unread
     , unreadChannels :: Map.Map Int (Named, Maybe Int)
     , unreadGroups :: [Group]
     , unreadBus :: MusicBus
+    , unreadTitle :: Maybe String
+    , unreadAbout :: Maybe String
     }
 
 -- | Read the files, once the track file is known to be right. Throws a 'LoadError'.
@@ -82,6 +90,8 @@ addFiles path unread = do
         , trackGroups = unreadGroups unread
         , trackBus = unreadBus unread
         , trackFiles = nubOrd (path : replaceFileName path (unreadScore unread) : foundFiles found)
+        , trackTitle = unreadTitle unread
+        , trackAbout = unreadAbout unread
         }
   where
     addPatch known (file, number') = fmap (\patch -> (patch, number')) <$> findPatch path known file
@@ -93,14 +103,16 @@ addFiles path unread = do
 
 trackFrom :: Table' Position -> Load Unread
 trackFrom contents = do
-    top <- section "" ["score", "tail_seconds", "channels", "groups", "music"] contents
+    top <- section "" ["title", "about", "score", "tail_seconds", "channels", "groups", "music"] contents
+    name <- optional top "title" title
+    description <- optional top "about" about
     score <- required top "score" string
     tailSeconds <- numberOr 10 top "tail_seconds"
     obey top (range "trackTailSeconds" "tail_seconds" 0 600 tailSeconds)
     groups <- fromMaybe Map.empty <$> optional top "groups" (tableOf group)
     channels <- required top "channels" (channelsIn (Map.keys groups))
     bus <- fromMaybe defaultMusicBus <$> optional top "music" music
-    pure (Unread score tailSeconds channels (Map.elems groups) bus)
+    pure (Unread score tailSeconds channels (Map.elems groups) bus name description)
 
 -- | Channels by number, given the names of the groups in order.
 channelsIn :: [Text] -> Reader (Map.Map Int (Named, Maybe Int))

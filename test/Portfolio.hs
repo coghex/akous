@@ -9,6 +9,7 @@ import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Char8 as Text
 import Data.List (find, isPrefixOf, nub, sort)
+import Data.Maybe (isJust)
 import qualified Data.Vector.Storable as Vector
 import qualified Placing
 import System.Directory
@@ -95,6 +96,8 @@ spec = do
             track <- loadPiece directory
             found <- filesIn (directory </> piece)
             sort (trackFiles track) `shouldBe` sort found
+            trackTitle track `shouldBe` Just "First wall"
+            trackAbout track `shouldSatisfy` isJust
             (_, frames) <- musicAt rate track
             seconds frames `shouldSatisfy` (\x -> x >= 110 && x <= 130)
 

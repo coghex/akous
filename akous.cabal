@@ -21,12 +21,19 @@ common language
     default-extensions: UnicodeSyntax
     ghc-options: -Wall -Wcompat -Wincomplete-uni-patterns -Wincomplete-record-updates
 
+-- Reading files, for the library and for the akous command. Games do not see it.
+library files
+    import: language
+    hs-source-dirs: files
+    exposed-modules: Akous.Fault, Akous.LoadError, Akous.TomlFile, Akous.TrackText
+    build-depends: base >=4.22 && <4.23, bytestring, containers, text, toml-parser ^>=2.0.2
+
 library
     import: language
     hs-source-dirs: src
     exposed-modules: Akous
-    other-modules: Akous.Audio, Akous.Fault, Akous.Instrument, Akous.InstrumentFile, Akous.KitFile, Akous.LoadError, Akous.Mix, Akous.Score, Akous.TomlFile, Akous.TrackFile, Akous.WavFile
-    build-depends: base >=4.22 && <4.23, bytestring, containers, directory, filepath, text, toml-parser ^>=2.0.2, vector
+    other-modules: Akous.Audio, Akous.Instrument, Akous.InstrumentFile, Akous.KitFile, Akous.Mix, Akous.Score, Akous.TrackFile, Akous.WavFile
+    build-depends: base >=4.22 && <4.23, akous:files, bytestring, containers, directory, filepath, text, toml-parser ^>=2.0.2, vector
     c-sources: cbits/akous_core.c, cbits/akous_formant.c, cbits/akous_mix.c, cbits/akous_sample.c, cbits/akous_setting.c
     include-dirs: cbits
     includes: akous_core.h
@@ -37,8 +44,8 @@ executable akous
     import: language
     hs-source-dirs: command
     main-is: Main.hs
-    other-modules: Replacing, Report
-    build-depends: base >=4.22 && <4.23, akous, directory, filepath
+    other-modules: Replacing, Report, TrackList
+    build-depends: base >=4.22 && <4.23, akous, akous:files, directory, filepath
 
 executable first-listen
     import: language
@@ -59,10 +66,10 @@ test-suite akous-test
     type: exitcode-stdio-1.0
     hs-source-dirs: test, first-listen, command, stand-ins
     main-is: Main.hs
-    other-modules: Chokes, Controls, FirstListen, Formants, InstrumentFiles, Kits, Loops, Mono, Placing, Portfolio, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Tracks
+    other-modules: Chokes, Controls, FirstListen, Formants, InstrumentFiles, Kits, Loops, Mono, Placing, Portfolio, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Titles, TrackList, TrackLists, Tracks
     ghc-options: -threaded
     c-sources: test/moving.c, test/reading.c, test/ringing.c
     include-dirs: cbits
     cc-options: -std=c11 -Wall -Wextra
     build-tool-depends: akous:akous, akous:first-listen, akous:stand-ins
-    build-depends: base >=4.22 && <4.23, akous, bytestring, containers, directory, filepath, hspec, process, vector
+    build-depends: base >=4.22 && <4.23, akous, akous:files, bytestring, containers, directory, filepath, hspec, process, vector

@@ -29,6 +29,8 @@ module Akous
     , Track
     , loadTrack
     , trackFiles
+    , trackTitle
+    , trackAbout
     , trackMusic
     , LoadError (..)
     , Music (..)
