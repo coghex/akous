@@ -28,6 +28,9 @@ jobs:
           path: ~/.cabal/store
           key: ${{ runner.os }}-ghc-9.14.1-cabal-3.18.1.0-${{ hashFiles('cabal.project', '*.cabal') }}
           restore-keys: ${{ runner.os }}-ghc-9.14.1-cabal-3.18.1.0-
+      - name: Install what the player's screen is linked with
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libncurses-dev
       - run: cabal update
       - run: cabal build all
       - run: cabal test all
@@ -41,6 +44,14 @@ jobs:
         run: |
           cabal run example -- ../portfolio/first-wall/first-wall.toml
           cabal run example-unthreaded -- ../portfolio/first-wall/first-wall.toml
+      # The player's screen is only for the command. No game is to build it.
+      - name: Check that a project that has only the library needs neither brick nor vty
+        working-directory: example
+        run: |
+          jq -r '."install-plan"[]."pkg-name"' dist-newstyle/cache/plan.json | sort -u > packages.txt
+          cat packages.txt
+          grep -qx akous packages.txt
+          if grep -E '^(brick|vty)' packages.txt; then exit 1; fi
 
   build-test:
     needs: platform

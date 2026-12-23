@@ -1,4 +1,4 @@
--- | The @akous@ command. It never opens an audio device.
+-- | The @akous@ command. Only @akous play@ without @--silent@ opens an audio device.
 module Main (main) where
 
 import Akous
@@ -6,6 +6,7 @@ import Control.Exception (Exception, bracketOnError, displayException, throwIO, 
 import Control.Monad (when)
 import Data.List (isSuffixOf)
 import GHC.IO.Exception (IOException (..))
+import Playing (playFolder)
 import Report (report)
 import Replacing (obstacle)
 import System.Directory (removeFile, renameFile)
@@ -32,11 +33,21 @@ command :: [String] -> IO String
 command ["render", track, output]
     | ".wav" `isSuffixOf` output = renderTrack track output
     | otherwise = failure ("akous: OUTPUT must end in .wav\n" ++ usage)
+command ("play" : arguments) = case arguments of
+    "--silent" : rest -> playing Silence rest
+    rest -> playing SoundCard rest
+  where
+    playing output [] = playing output ["portfolio"]
+    playing output [folder] | take 1 folder /= "-" = "" <$ (playFolder output folder >>= mapM_ (failure . ("akous: " ++)))
+    playing _ _ = failure usage
 command _ = failure usage
 
 usage :: String
-usage = "Usage: akous render TRACK OUTPUT.wav\n\n\
-    \Render a track file to a 48 kHz, 24-bit stereo WAV file. No sound is played."
+usage = "Usage: akous play [--silent] [FOLDER]\n\
+    \       akous render TRACK OUTPUT.wav\n\n\
+    \play opens a player in the terminal, on the tracks in a folder, or in portfolio.\n\
+    \With --silent it uses no sound card and makes no sound.\n\n\
+    \render writes a track file to a 48 kHz, 24-bit stereo WAV file. No sound is played."
 
 settings :: RenderSettings
 settings = RenderSettings

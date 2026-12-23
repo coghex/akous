@@ -1,5 +1,5 @@
 -- | The portfolio piece, and the command that writes stand-ins for its recordings.
-module Portfolio (spec) where
+module Portfolio (spec, withStandIns) where
 
 import Akous
 import Control.Concurrent (forkOn, getNumCapabilities, newEmptyMVar, putMVar, setNumCapabilities, takeMVar)

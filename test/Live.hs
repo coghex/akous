@@ -1,6 +1,6 @@
 -- | Playing live, as a game does it. No test here opens a sound card or looks for one.
 -- Most of them are the audio thread themselves, so that they decide when it does what.
-module Live (spec) where
+module Live (spec, countMaterial, eventually) where
 
 import Akous
 import Akous.Engine (Cards, Engine, Performance, Report (..), carriedOut, createPerformance, destroyPerformance, renderEngine, report)
@@ -439,6 +439,110 @@ spec = around withTracks $ do
                 length (filter ((> 5) . statusPosition) found) `shouldSatisfy` (> 0))
                 `finally` (writeIORef over True >> replicateM_ 2 (takeMVar ended))
 
+    describe "the current track" $ do
+        let track' desk = statusTrack <$> status (deskAkous desk)
+            both desk expected = do
+                track' desk `shouldReturn` expected
+                settle desk
+                track' desk `shouldReturn` expected
+                -- Its length goes with it.
+                now <- status (deskAkous desk)
+                statusLength now `shouldBe` maybe 0 preparedSeconds (statusTrack now)
+        it "is the one that was prepared by the same call, before and after each request is carried out" $ \Tracks' {first, second, empty} -> withDesk 8000 $ \desk -> do
+            let akous = deskAkous desk
+            one <- prepared akous first
+            same <- prepared akous first
+            two <- prepared akous second
+            none <- prepared akous empty
+            [[a == b | b <- [one, same, two, none]] | a <- [one, same, two, none]]
+                `shouldBe` [[a == b | b <- [1 .. 4]] | a <- [1 .. 4 :: Int]]
+            both desk Nothing
+            forM_ (drop 1 (kinds one)) $ \wanted -> ask desk wanted >> both desk Nothing
+            forM_ [one, same, two, none, one, one, same] $ \file -> do
+                ask desk (`play` file) >> both desk (Just file)
+                forM_ (drop 1 (kinds file)) $ \wanted -> ask desk wanted >> both desk (Just file)
+                -- Also at its end, and after a stop there.
+                ask desk (`seek` 99) >> both desk (Just file)
+                void (advance desk 401)
+                both desk (Just file)
+                ask desk stop >> both desk (Just file)
+            -- With others that wait, the last one is.
+            mapM_ (ask desk) [(`play` two), pause, (`play` none), stop, (`play` one), (`seek` 1)]
+            both desk (Just one)
+
+        it "is the one before a play that gets no memory" $ \Tracks' {first, second} -> withDesk 8000 $ \desk -> do
+            one <- prepared (deskAkous desk) first
+            two <- prepared (deskAkous desk) second
+            let without wanted = do
+                    entered <- newEmptyMVar
+                    gate <- newEmptyMVar
+                    writeIORef (making (deskHooks desk)) (putMVar entered () >> takeMVar gate >> pure False)
+                    ask desk wanted
+                    takeMVar entered
+                    -- It is the new one until that is known.
+                    during <- track' desk
+                    putMVar gate ()
+                    eventually "without memory" (not . null . statusProblems <$> status (deskAkous desk))
+                    writeIORef (making (deskHooks desk)) (pure True)
+                    pure during
+            without (`play` one) `shouldReturn` Just one
+            both desk Nothing
+            ask desk (`play` one) >> both desk (Just one)
+            without (`play` two) `shouldReturn` Just two
+            both desk (Just one)
+            music desk `shouldReturn` (Playing, 0, preparedSeconds one)
+
+        it "is the last that could be made, with two plays and a stop in the queue" $ \Tracks' {first, second, minute} ->
+            forM_ [True, False] $ \bothFail -> withDesk 8000 $ \desk -> do
+                let akous = deskAkous desk
+                [a, b, c] <- mapM (prepared akous) [first, second, minute]
+                ask desk (`play` a) >> settle desk >> void (advance desk 1000)
+                gate <- newEmptyMVar
+                tries <- newIORef (0 :: Int)
+                writeIORef (making (deskHooks desk)) $ do
+                    readMVar gate
+                    number <- atomicModifyIORef' tries (\n -> (n + 1, n))
+                    pure (number == 0 && not bothFail)
+                mapM_ (ask desk) [(`play` b), (`play` c), stop]
+                track' desk `shouldReturn` Just c
+                putMVar gate ()
+                settle desk
+                let left = if bothFail then a else b
+                both desk (Just left)
+                music desk `shouldReturn` (Stopped, 0, preparedSeconds left)
+                length . statusProblems <$> status akous `shouldReturn` 1
+                -- And that is what plays then.
+                writeIORef (making (deskHooks desk)) (pure True)
+                ask desk resume >> settle desk
+                playsFrom desk left 0
+
+        it "is none once the Akous is closed, and holds nothing that was replaced" $ \Tracks' {empty} -> do
+            freed <- newIORef 0
+            akous <- withDesk 8000 $ \desk -> do
+                let akous = deskAkous desk
+                    -- Without any length, so that there is no performance that the worker waits for.
+                    new = prepared akous empty >>= \file -> file <$ countMaterial freed file
+                new >>= \file -> ask desk (`play` file) >> settle desk
+                file <- new
+                ask desk (`play` file)
+                -- For the worker to hand it on and find nothing more to do.
+                threadDelay 100000
+                eventually "carried out" (advance desk 0 >> (>= 3) . reportCarried <$> report (deskEngine desk))
+                eventually "freed" (performMajorGC >> threadDelay 1000 >> (== (1 :: Int)) <$> readIORef freed)
+                both desk (Just file)
+                pure akous
+            statusTrack <$> status akous `shouldReturn` Nothing
+            eventually "all freed" (performMajorGC >> threadDelay 1000 >> (== 2) <$> readIORef freed)
+
+        it "has its length before it is played, at the rate of its Akous" $ \Tracks' {first, minute, empty} -> forM_ [8000, 44100] $ \rate -> withDesk rate $ \desk -> do
+            files <- mapM (prepared (deskAkous desk)) [first, minute, empty]
+            frames <- mapM (fmap snd . musicAt rate) [first, minute, empty]
+            map preparedSeconds files `shouldBe` [fromIntegral n / fromIntegral rate | n <- frames]
+            drop 1 (map preparedSeconds files) `shouldBe` [60, 0]
+            forM_ files $ \file -> do
+                ask desk (`play` file)
+                statusLength <$> status (deskAkous desk) `shouldReturn` preparedSeconds file
+
     describe "after a stop" $ do
         it "seeks in silence, and plays from there" $ \Tracks' {first} -> withDesk 48000 $ \desk -> do
             file <- prepared (deskAkous desk) first
@@ -780,7 +884,7 @@ spec = around withTracks $ do
                 setMusicLevel akous 0.5 `shouldReturn` Accepted
                 pure (akous, file)
             forM_ (kinds file) $ \wanted -> wanted akous `shouldReturn` Refused
-            status akous `shouldReturn` Status Stopped 0 0 0.5 []
+            status akous `shouldReturn` Status Nothing Stopped 0 0 0.5 []
             Left (RenderError problem) <- prepareTrack akous first
             problem `shouldContain` "closed"
 

@@ -12,6 +12,13 @@ tested-with: GHC ==9.14.1
 extra-doc-files: README.md
 extra-source-files: portfolio/first-wall/*.mid, portfolio/first-wall/*.toml, cbits/*.h, cbits/miniaudio/miniaudio.h, cbits/miniaudio/LICENSE, test/*.h
 
+-- Off, so that a project that uses only the library does not get what the terminal needs into
+-- its plan. cabal.project turns it on.
+flag command
+    description: Build the akous command, which plays in the terminal.
+    default: False
+    manual: True
+
 source-repository head
     type: git
     location: https://github.com/coghex/akous.git
@@ -53,8 +60,11 @@ executable akous
     import: language
     hs-source-dirs: command
     main-is: Main.hs
-    other-modules: Replacing, Report, TrackList
-    build-depends: base >=4.22 && <4.23, akous, akous:files, directory, filepath
+    other-modules: Layout, Player, Playing, Replacing, Report, Screen, TrackList
+    ghc-options: -threaded
+    if !flag(command)
+        buildable: False
+    build-depends: base >=4.22 && <4.23, akous, akous:files, akous:live, brick ^>=2.13, containers, deepseq, directory, filepath, unix, vty ^>=6.6, vty-crossplatform ^>=0.5
 
 executable first-listen
     import: language
@@ -83,10 +93,12 @@ test-suite akous-test
     type: exitcode-stdio-1.0
     hs-source-dirs: test, first-listen, command, stand-ins
     main-is: Main.hs
-    other-modules: Chokes, Controls, Engines, FirstListen, Formants, HeldUp, InstrumentFiles, Kits, Live, Loops, Mono, Places, Placing, Portfolio, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Titles, TrackList, TrackLists, Tracks
+    other-modules: Chokes, Controls, Engines, FirstListen, Formants, HeldUp, InstrumentFiles, Kits, Layout, Live, Loadings, Loops, Mono, Places, Placing, Player, Players, Playing, Portfolio, Ranges, Report, SampleFiles, Scores, Screen, Screens, StandIn, Temporary, Terminals, Titles, TrackList, TrackLists, Tracks
     ghc-options: -threaded
     c-sources: test/card.c, test/engine.c, test/moving.c, test/orchestra.c, test/places.c, test/reading.c, test/ringing.c
     include-dirs: cbits, test
     cc-options: -std=c11 -Wall -Wextra
+    if !flag(command)
+        buildable: False
     build-tool-depends: akous:akous, akous:first-listen, akous:stand-ins
-    build-depends: base >=4.22 && <4.23, akous, akous:files, akous:live, bytestring, containers, directory, filepath, hspec, process, vector
+    build-depends: base >=4.22 && <4.23, akous, akous:files, akous:live, brick, bytestring, containers, deepseq, directory, filepath, hspec, process, text, unix, vector, vty, vty-crossplatform

@@ -37,6 +37,10 @@ data Track = Track
     -- ^ Every file that the track was loaded from, each path once: the track, the
     -- score, the kits, the instruments and their recordings. A relative path starts
     -- where the one given to 'loadTrack' does.
+    , trackInstruments :: [FilePath]
+    -- ^ The instrument files and drum kits that the channels name, in the order of the
+    -- channels and each path once. The paths are as in 'trackFiles', and the instruments of
+    -- a kit are not among them.
     , trackTitle :: Maybe String
     -- ^ One line of text with no control characters.
     , trackAbout :: Maybe String
@@ -90,6 +94,7 @@ addFiles path unread = do
         , trackGroups = unreadGroups unread
         , trackBus = unreadBus unread
         , trackFiles = nubOrd (path : replaceFileName path (unreadScore unread) : foundFiles found)
+        , trackInstruments = nubOrd [replaceFileName path file | ((_, file), _) <- Map.elems (unreadChannels unread)]
         , trackTitle = unreadTitle unread
         , trackAbout = unreadAbout unread
         }

@@ -24,6 +24,8 @@ data Listed = Listed
     { listedName :: String
     -- ^ The name to show, on one line.
     , listedPath :: FilePath
+    , listedAbout :: Maybe String
+    -- ^ Its text about itself, if it has a valid one.
     } deriving (Eq, Show)
 
 data Entry
@@ -89,7 +91,7 @@ look folder = try (listDirectory folder) >>= either (\err -> pure ([unlisted fol
         case kind of
             Left err -> pure (Left (unreadable path err))
             Right IsFolder -> pure (Right [Folder path shown])
-            Right IsToml -> fmap (\file -> [File (Listed (fromMaybe shown given) path) | Just (Titled given) <- [file]]) <$> readTitle path
+            Right IsToml -> fmap (\file -> [File (Listed (fromMaybe shown given) path about) | Just (Titled given about) <- [file]]) <$> readTitle path
             Right Neither -> pure (Right [])
 
 data Kind = IsFolder | IsToml | Neither

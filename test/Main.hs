@@ -19,21 +19,25 @@ import HeldUp (heldUp)
 import qualified InstrumentFiles
 import qualified Kits
 import qualified Live
+import qualified Loadings
 import qualified Loops
 import qualified Mono
 import Mono (seat)
 import qualified Places
+import qualified Players
 import qualified Portfolio
 import qualified Ranges
 import Report (report)
 import qualified SampleFiles
 import Scores
+import qualified Screens
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hGetContents')
 import System.IO.Error (isDoesNotExistError)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, readProcessWithExitCode, waitForProcess)
 import Temporary (inTemporaryDirectory)
+import qualified Terminals
 import Test.Hspec
 import qualified Titles
 import qualified TrackLists
@@ -303,6 +307,10 @@ main = hspec $ do
     describe "the list of the tracks in a folder" TrackLists.spec
 
     describe "the portfolio" Portfolio.spec
+    describe "what the player does" Players.spec
+    describe "the player's screen" Screens.spec
+    describe "loading for the player" Loadings.spec
+    describe "akous play" Terminals.spec
 
     describe "drum kits" Kits.spec
 
