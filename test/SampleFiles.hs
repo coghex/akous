@@ -528,6 +528,21 @@ spec = do
                 loadTake directory "locked.wav" >>= (`blames` (directory, "sample 1: takes 1", "locked.wav", "cannot be read: permission denied"))
             setPermissions (directory </> "locked.wav") original
 
+        it "keeps an error to one line when a file name has a line break in it" $ inTemporaryDirectory $ \directory -> do
+            let name = "two\nlines.wav"
+                shown problem = directory </> "patch.toml" ++ ": sample 1: takes 1: " ++ directory </> "two\\nlines.wav" ++ ": " ++ problem
+                fault = loadTake directory name >>= either pure (const (fail "Loaded"))
+            missing <- fault
+            loadErrorProblem missing `shouldSatisfy` isPrefixOf (directory </> name ++ ": cannot be read: does not exist")
+            displayException missing `shouldSatisfy` isPrefixOf (shown "cannot be read: does not exist")
+            lines (displayException missing) `shouldBe` [displayException missing]
+            Bytes.writeFile (directory </> name) two16
+            bad <- fault
+            loadErrorProblem bad `shouldBe` directory </> name ++ ": is not a WAV file"
+            displayException bad `shouldBe` shown "is not a WAV file"
+            Bytes.writeFile (directory </> name) (wav pcm16 two16)
+            loadTake directory name >>= (`gives` (48000, heard16))
+
         it "reads and holds a file once, whatever paths and samples name it" $ inTemporaryDirectory $ \directory -> do
             createDirectory (directory </> "samples")
             let file = wav pcm16 (Bytes.concat (replicate 100000 two16))

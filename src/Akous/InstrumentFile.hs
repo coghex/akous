@@ -1,14 +1,12 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Reading an instrument from a TOML file.
-module Akous.InstrumentFile
-    ( loadInstrument
-    , LoadError (..)
-    ) where
+module Akous.InstrumentFile (loadInstrument) where
 
 import Akous.Instrument
+import Akous.LoadError
 import Akous.WavFile (readWav)
-import Control.Exception (Exception (..), evaluate, throwIO, try)
+import Control.Exception (evaluate, throwIO, try)
 import Control.Monad (forM_, unless, when, zipWithM)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as Bytes
@@ -19,29 +17,12 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (decodeUtf8')
 import Data.Traversable (mapAccumM)
-import GHC.IO.Exception (IOException (..))
 import System.Directory (canonicalizePath)
 import System.FilePath (takeDirectory, (</>))
 import Toml.Pretty (prettySimpleKey)
 import Toml.Semantics (SemanticError (..), Table' (..), Value' (..), semantics)
 import Toml.Semantics.Types (valueType)
 import Toml.Syntax (Located (..), Position (..), parseRawToml)
-
--- | Why a file could not be loaded. 'displayException' gives it as one readable
--- line.
-data LoadError = LoadError
-    { loadErrorFile :: FilePath
-    , loadErrorLine :: Maybe Int
-    -- ^ Counted from one, where the file is not valid TOML.
-    , loadErrorField :: Maybe String
-    -- ^ As it is named in the file, for example @filter.cutoff_hz@. An entry in a
-    -- list is named by its position, counted from one: @oscillator 2: waveform@.
-    , loadErrorProblem :: String
-    } deriving (Eq, Show)
-
-instance Exception LoadError where
-    displayException (LoadError file line field problem) = intercalate ": " $
-        [file] ++ ["line " ++ show n | Just n <- [line]] ++ [name | Just name <- [field]] ++ [problem]
 
 -- | Read an instrument file, and the WAV files that its samples name by paths
 -- relative to it. A field that is not known, and a value that 'render' would
@@ -55,11 +36,8 @@ instance Exception LoadError where
 loadInstrument :: FilePath -> IO (Either LoadError Instrument)
 loadInstrument path = do
     contents <- try (Bytes.readFile path)
-    parsed <- evaluate (first (wrong Nothing Nothing . unreadable) contents >>= parse >>= instrument)
+    parsed <- evaluate (first (flip unreadable) contents >>= parse >>= instrument)
     either (pure . Left . ($ path)) (try . addSamples path) parsed
-
-unreadable :: IOException -> String
-unreadable err = "cannot be read: " ++ show err {ioe_location = "", ioe_filename = Nothing}
 
 -- | A sample without its takes, and the field and path of each.
 type Unread = (Sample, [(String, FilePath)])
@@ -78,7 +56,7 @@ addSamples path (patch, unread) = do
         result <- try $ do
             whole <- canonicalizePath file
             fmap ((,) whole) <$> maybe (readWav file) (pure . Right) (Map.lookup whole known)
-        case either (Left . unreadable) id result of
+        case either (Left . loadErrorProblem . unreadable file) id result of
             Left problem -> throwIO (wrong Nothing (Just field) (file ++ ": " ++ problem) path)
             Right (whole, recording) -> pure (Map.insert whole recording known, recording)
 
@@ -86,7 +64,7 @@ addSamples path (patch, unread) = do
 type Load = Either (FilePath -> LoadError)
 
 wrong :: Maybe Int -> Maybe String -> String -> FilePath -> LoadError
-wrong line field problem file = LoadError file line field problem
+wrong line field problem file = (loadError file problem) {loadErrorLine = line, loadErrorField = field}
 
 refuse :: String -> String -> Load a
 refuse field = Left . wrong Nothing (Just field)

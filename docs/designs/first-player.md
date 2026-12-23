@@ -31,9 +31,9 @@ Rules for that function:
   them.
 - The result does not depend on the block size.
 
-[miniaudio](https://miniaud.io) opens the device and decodes files. Akous does
-its own mixing, because groups, shared distortion and exact event timing are
-the heart of the project.
+[miniaudio](https://miniaud.io) opens the device. Akous reads WAV files itself,
+and does its own mixing, because groups, shared distortion and exact event timing
+are the heart of the project.
 
 ### Scores and seeking
 
@@ -46,8 +46,8 @@ What is read from a Standard MIDI File:
 | | |
 | --- | --- |
 | Read | Formats 0 and 1, timed in ticks per quarter note. Notes and controller changes on channels 1 to 16. Tempo changes, which apply to every track whichever one holds them. The end of each track, the last of which is the length of the score. |
-| Skipped | Program changes, pitch bend and aftertouch. System exclusive events. Every other meta event, such as names, lyrics, markers, and time and key signatures. Chunks of an unknown type. |
-| Refused | Format 2, SMPTE timing and malformed files. The error gives the byte and the track. |
+| Skipped | Program changes, pitch bend and aftertouch. System exclusive events. Every other meta event, such as names, lyrics, markers, and time and key signatures. Chunks of an unknown type. What these hold is not checked, only that it fits. Extra bytes in the header are skipped too. |
+| Refused | Format 2, SMPTE timing and malformed files. A file is malformed if its header, chunks, delta times, events or meta events break the structure that the standard gives them, or a chunk type is not four printable ASCII characters. The error gives the byte and the track. |
 
 Each time is worked out exactly from the start of the score, and then rounded to
 the nearest frame. Events at the same tick follow the order of the tracks. No
@@ -112,6 +112,11 @@ These can be read today:
 | | `pan` | -1 to 1 | 0 |
 | `[[noise]]` | `color` | `"white"` or `"pink"` | required |
 | | `level` | 0 to 1 | 1 |
+| `[[sample]]` | `key` | a note name, or a whole number from 0 to 127 | required |
+| | `takes` | a list of WAV files | required |
+| | `follow_pitch` | `true` or `false` | `false` |
+| | `lanes` | a list of pan positions, -1 to 1 | `[0.0]` |
+| | `level` | 0 to 1 | 1 |
 | `[filter]` | `kind` | `"ladder"` | required |
 | | `cutoff_hz` | 20 to 20000 | required |
 | | `resonance` | 0 to 1 | 0 |
@@ -123,22 +128,31 @@ These can be read today:
 | | `sustain` | 0 to 1 | required |
 | | `release_ms` | zero or more | required |
 
-- An instrument needs at least one source, an `[[oscillator]]` or a `[[noise]]`,
-  and an `[envelope]`. The filter is optional.
+- An instrument needs at least one source, an `[[oscillator]]`, a `[[noise]]` or a
+  `[[sample]]`, and an `[envelope]`. The filter is optional.
 - A filter's `envelope` has the same four fields, all required. It can be left
   out only when `envelope_octaves` is zero.
-- Every number must be finite, and a whole number can stand for a decimal.
+- A note name is a letter from A to G, an optional `#` or `b`, and an octave. C3
+  is middle C, key 60. Key 0 is C-2 and key 127 is G8.
+- `lanes` and `takes` cannot be empty. Each take is a path relative to the
+  instrument file. A file named more than once is read and held once.
+- A take is a mono RIFF WAV file of 16-bit integers, 24-bit integers or 32-bit
+  float, at 1 to 384000 Hz. It has at most 2^26 samples, about 23 minutes at 48
+  kHz.
+- Every number must be finite, and a whole number can stand for a decimal. A
+  `key` must be a whole number.
   `footage` and `detune_cents` must together give a finite pitch above zero at
   every key.
 - Any other field or table is an error, so a misspelling is never ignored.
 - Errors name the file and the field, with entries in a list counted from one:
-  `bass.toml: oscillator 2: waveform: is required`. Broken TOML gives its line.
+  `bass.toml: oscillator 2: waveform: is required`. Broken TOML gives its line. An
+  error in a take also names the WAV file.
 - Limits that depend on the sample rate are checked when rendering. The cutoff,
   for example, must be below half the rate.
 
 The examples below also show fields that are still to come: `mode`,
-`[controls]`, `[[formant]]`, `[[sample]]` and drum kits. Until each is built it
-is refused like any unknown field.
+`[controls]`, `[[formant]]`, drum kits, and the ranges and loops of a sample.
+Until each is built it is refused like any unknown field.
 
 ### Drone
 
@@ -233,12 +247,12 @@ key = "A1"
 follow_pitch = false
 lanes = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]
 takes = [
-    "samples/a-low-fifth-1.flac",
-    "samples/a-low-fifth-2.flac",
-    "samples/a-low-fifth-3.flac",
-    "samples/a-low-fifth-4.flac",
-    "samples/a-low-fifth-5.flac",
-    "samples/a-low-fifth-6.flac",
+    "samples/a-low-fifth-1.wav",
+    "samples/a-low-fifth-2.wav",
+    "samples/a-low-fifth-3.wav",
+    "samples/a-low-fifth-4.wav",
+    "samples/a-low-fifth-5.wav",
+    "samples/a-low-fifth-6.wav",
 ]
 
 # A minor
@@ -247,13 +261,19 @@ key = "A2"
 follow_pitch = false
 lanes = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]
 takes = [
-    "samples/a-minor-1.flac",
-    "samples/a-minor-2.flac",
-    "samples/a-minor-3.flac",
-    "samples/a-minor-4.flac",
-    "samples/a-minor-5.flac",
-    "samples/a-minor-6.flac",
+    "samples/a-minor-1.wav",
+    "samples/a-minor-2.wav",
+    "samples/a-minor-3.wav",
+    "samples/a-minor-4.wav",
+    "samples/a-minor-5.wav",
+    "samples/a-minor-6.wav",
 ]
+
+[envelope]
+attack_ms = 0
+decay_ms = 0
+sustain = 1.0
+release_ms = 400
 ```
 
 Until the recordings exist, a synthesized stand-in plays the same keys with
@@ -264,8 +284,8 @@ its own pan position. Repeated notes rotate which take goes to which lane. With
 one lane, takes simply alternate, which keeps fast picking from sounding like a
 machine gun.
 
-A sample can also have a `velocity` range, a range of `keys` it covers, and a
-loop:
+Later, a sample can also have a `velocity` range, a range of `keys` it covers, and
+a loop:
 
 ```toml
 loop = { start_ms = 4200, end_ms = 13800, crossfade_ms = 900 }
@@ -273,7 +293,8 @@ loop = { start_ms = 4200, end_ms = 13800, crossfade_ms = 900 }
 
 ### Drum kit
 
-A kit maps keys to ordinary instruments, so any drum can also be an effect:
+A kit maps keys to ordinary instruments, so any drum can also be an effect. With
+C3 as middle C, these are the usual drum keys, with the kick on key 36:
 
 ```toml
 [keys]
@@ -338,7 +359,8 @@ Without a sound card, `withAkous` still runs, every call works silently, and
 
 ## 6. Recordings
 
-- Record at 48 kHz and 24-bit, dry. Store as FLAC in this repository.
+- Record at 48 kHz and 24-bit, dry. Store as WAV in this repository, by the
+  owner's decision of 22 December 2026.
 - Store one mono file per performance. When two microphones are used, blend
   them first and keep the originals outside the repository.
 - Samples are held in memory. A 15-second chord with six mono takes needs about
