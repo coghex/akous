@@ -21,13 +21,21 @@ typedef struct {
 } Change;
 
 typedef struct {
-    double value;
-    double own, from, to;
-    uint64_t begun;
-    int geometric, moving;
-    /* Changes, counted like Change.next: the first and last of all, and the next to come. */
-    size_t first, last, next;
+    double own;
+    int geometric;
+    /* The first and last of its changes, counted like Change.next. */
+    size_t first, last;
 } Setting;
+
+/* Where a setting is at one time. */
+typedef struct {
+    double value;
+    double from, to;
+    uint64_t begun;
+    int moving;
+    /* The next change to come, counted like Change.next. */
+    size_t next;
+} Movement;
 
 void akous_setting_prepare(Setting *setting, double value, int geometric);
 
@@ -35,11 +43,13 @@ void akous_setting_prepare(Setting *setting, double value, int geometric);
 void akous_setting_add(Setting *setting, Change *changes, size_t index,
                        uint64_t frame, double value);
 
-/* Bring the value to a frame, which is never before that of the last call. The length of
- * a move is in frames and need not be whole. Returns zero if the value has not moved. */
-int akous_setting_move(Setting *setting, const Change *changes, double length, uint64_t frame);
+/* Before the first change. */
+Movement akous_setting_begin(const Setting *setting);
 
-/* Go back to before the first change. */
-void akous_setting_rewind(Setting *setting);
+/* Bring the value to a frame, which is never before that of the last call. Where it was
+ * brought to on the way makes no difference. The length of a move is in frames and need
+ * not be whole. Returns zero if the value has not moved. */
+int akous_setting_move(const Setting *setting, Movement *movement, const Change *changes,
+                       double length, uint64_t frame);
 
 #endif

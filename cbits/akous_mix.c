@@ -106,7 +106,7 @@ static size_t next_prime(size_t n)
     }
 }
 
-int akous_reverb_prepare(Reverb *reverb, unsigned rate, double amount, double decay_seconds)
+void akous_reverb_prepare(Reverb *reverb, unsigned rate, double amount, double decay_seconds)
 {
     /* Roughly geometric. Prime lengths in frames keep echoes from coinciding. */
     static const double milliseconds[REVERB_LINES] = {
@@ -118,14 +118,13 @@ int akous_reverb_prepare(Reverb *reverb, unsigned rate, double amount, double de
     /* Shares of energy lost and kept in a trip, each computed directly: either
      * can be too small to find by subtracting the other from one. */
     double lost = 0.0, kept = 0.0;
-    size_t total = 0, length = 1;
+    size_t length = 1;
     memset(reverb, 0, sizeof(*reverb));
     reverb->amount = amount;
     for (size_t i = 0; i < REVERB_LINES; ++i) {
         size_t wanted = (size_t)(milliseconds[i] * scale * rate / 1000.0);
         length = next_prime(wanted > length ? wanted : length + 1);
         reverb->lengths[i] = length;
-        total += length;
         /* Each trip through a line loses its share of 60 dB. */
         double decibels = 60.0 * length / (decay_seconds * rate);
         reverb->gains[i] = pow(10.0, decibels / -20.0);
@@ -135,6 +134,13 @@ int akous_reverb_prepare(Reverb *reverb, unsigned rate, double amount, double de
     /* Each channel feeds half the lines. Balancing the energy fed in against
      * the energy lost makes the reverb of a broad sound about as loud as it. */
     reverb->input_gain = sqrt(lost / kept / (REVERB_LINES / 2));
+}
+
+int akous_reverb_open(Reverb *reverb)
+{
+    size_t total = 0;
+    for (size_t i = 0; i < REVERB_LINES; ++i)
+        total += reverb->lengths[i];
     reverb->memory = calloc(total, sizeof(double));
     if (!reverb->memory)
         return 0;
