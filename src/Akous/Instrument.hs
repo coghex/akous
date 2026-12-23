@@ -12,6 +12,8 @@ module Akous.Instrument
     , Fault (..)
     , checkOscillator
     , checkNoise
+    , checkSample
+    , checkTakes
     , checkEnvelope
     , checkFilter
     , checkOutput
@@ -21,7 +23,7 @@ module Akous.Instrument
     , framesIn
     ) where
 
-import Control.Monad (forM_, unless)
+import Control.Monad (forM_, unless, when)
 import qualified Data.Vector.Storable as Vector
 
 data Waveform = Sine | Saw | Square deriving (Eq, Show, Enum)
@@ -124,6 +126,20 @@ checkOscillator rate osc = do
 
 checkNoise :: Noise -> Either Fault ()
 checkNoise = range "noiseLevel" "level" 0 1 . noiseLevel
+
+-- | Everything about a sample but its key and its takes.
+checkSample :: Sample -> Either Fault ()
+checkSample sample = do
+    range "sampleLevel" "level" 0 1 (sampleLevel sample)
+    notEmpty "sampleLanes (none)" "lanes" (sampleLanes sample)
+    forM_ (zip [1 :: Int ..] (sampleLanes sample)) $ \(n, pan) ->
+        range "sampleLanes" ("lanes " ++ show n) (-1) 1 pan
+
+checkTakes :: [take] -> Either Fault ()
+checkTakes = notEmpty "sampleTakes (none)" "takes"
+
+notEmpty :: String -> String -> [a] -> Either Fault ()
+notEmpty field key values = when (null values) (Left (Fault field key "must not be empty"))
 
 checkEnvelope :: Maybe Int -> Envelope -> Either Fault ()
 checkEnvelope rate env = do

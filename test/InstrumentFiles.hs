@@ -313,7 +313,7 @@ spec = do
         let unknown = "is not a known field"
         refuses (["mode = 'mono'"] ++ tone ++ steady) "mode" unknown
         refuses (tone ++ steady ++ ["[controls]", "cc74 = 'filter.cutoff'"]) "controls" unknown
-        refuses (tone ++ steady ++ ["[[sample]]", "key = 'A1'"]) "sample" unknown
+        refuses (tone ++ steady ++ ["[[formant]]", "hz = 420"]) "formant" unknown
         refuses (tone ++ ["[[oscillator]]", "wavefrom = 'saw'"] ++ steady) "oscillator 2: wavefrom" unknown
         refuses (["[[noise]]", "color = 'pink'", "pan = 0"] ++ steady) "noise 1: pan" unknown
         refuses (tone ++ ladder ++ ["cutoff = 1"] ++ steady) "filter.cutoff" unknown
@@ -328,7 +328,7 @@ spec = do
         refuses (tone ++ ["[filter]", "kind = 'comb'", "cutoff_hz = 240"] ++ steady) "filter.kind" "must be \"ladder\" (found \"comb\")"
 
     it "needs a source" $
-        forM_ [steady, ["oscillator = []", "noise = []"] ++ steady] $ \file ->
+        forM_ [steady, ["oscillator = []", "noise = []", "sample = []"] ++ steady] $ \file ->
             load file >>= (`fails` (Nothing, Nothing, "has no source"))
 
     it "gives the line of broken TOML" $ do
