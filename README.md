@@ -53,6 +53,40 @@ The design lists every field of an
 [instrument](docs/designs/first-player.md#3-instrument-files) and of a
 [track](docs/designs/first-player.md#4-tracks-and-effects).
 
+## First wall
+
+[`portfolio/first-wall/`](portfolio/first-wall) holds an original piece of about two
+minutes: a drone, a sequence over it, slow drums, and then a wall of guitars and a choir.
+From the root of the repository, the first command writes stand-ins for the guitar
+recordings, and the second renders the piece:
+
+```sh
+cabal run stand-ins
+cabal run exe:akous -- render portfolio/first-wall/first-wall.toml first-wall.wav
+```
+
+Everything in it can be edited: the score in any MIDI editor, and the rest as text.
+
+The guitars are recordings of whole chords, six performances of each. To replace a
+stand-in, put a recording with the same name in `portfolio/first-wall/samples/`:
+
+| Files | Chord | Frets, low E first | Format | Least length | Loop |
+| --- | --- | --- | --- | --- | --- |
+| `a-minor-1.wav` to `a-minor-6.wav` | A minor | x02210 | mono WAV | 7000 ms | 2000 to 7000 ms, crossfade 1000 ms |
+| `b-flat-major-7-1.wav` to `b-flat-major-7-6.wav` | B flat major 7 | x13231 | mono WAV | 7000 ms | 2000 to 7000 ms, crossfade 1000 ms |
+| `g-minor-add-9-1.wav` to `g-minor-add-9-6.wav` | G minor add 9 | 355335 | mono WAV | 7000 ms | 2000 to 7000 ms, crossfade 1000 ms |
+| `f-major-7-1.wav` to `f-major-7-6.wav` | F major 7 | 133210 | mono WAV | 7000 ms | 2000 to 7000 ms, crossfade 1000 ms |
+
+- The stand-ins are picked fast all the way through. Keep a recording as loud from the
+  start of its loop to the end, or the loop will be heard to swell.
+- 48 kHz and 24 bits are best. Any rate up to 384 kHz can be read, and so can 16-bit
+  integers and 32-bit float.
+- The loops are in `guitar.toml`, one for each chord. For shorter recordings, change them
+  there.
+- `cabal run stand-ins` leaves every file that is there already. With `-- --replace` it
+  writes all 24 stand-ins again, over your recordings too.
+- Git ignores the folder.
+
 ## First listen
 
 This renders a short original piece, a dense wall of chords with sharp pick

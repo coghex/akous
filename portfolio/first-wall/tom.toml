@@ -1,0 +1,29 @@
+# Both toms, which the kit tunes: a low tone that rings, for the way into the wall. A longer
+# decay_ms in [envelope] lets them ring on.
+level = 0.9
+drive = 0.15
+
+[[oscillator]]
+waveform = "sine"
+level = 0.9
+
+[[oscillator]]
+waveform = "saw"
+level = 0.3
+
+[[noise]]
+color = "white"
+level = 0.15
+
+[filter]
+kind = "ladder"
+cutoff_hz = 180
+resonance = 0.2
+envelope_octaves = 4
+envelope = { attack_ms = 0, decay_ms = 60, sustain = 0, release_ms = 60 }
+
+[envelope]
+attack_ms = 1
+decay_ms = 900
+sustain = 0
+release_ms = 900

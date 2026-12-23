@@ -1,0 +1,22 @@
+# A closed hat: short, and it cuts the open one. A higher hz is thinner.
+level = 0.7
+
+[[noise]]
+color = "white"
+level = 1
+
+[[formant]]
+hz = 5200
+q = 1.5
+gain = 1
+
+[[formant]]
+hz = 7400
+q = 2
+gain = 1.4
+
+[envelope]
+attack_ms = 0
+decay_ms = 90
+sustain = 0
+release_ms = 90

@@ -1,0 +1,29 @@
+# The kick: a low tone, with a knock from the filter as it falls shut. A longer
+# decay_ms in [envelope] makes it heavier, and less envelope_octaves softer.
+level = 1
+drive = 0.2
+
+[[oscillator]]
+waveform = "sine"
+level = 1
+
+[[oscillator]]
+waveform = "square"
+level = 0.4
+
+[[noise]]
+color = "white"
+level = 0.3
+
+[filter]
+kind = "ladder"
+cutoff_hz = 100
+resonance = 0.2
+envelope_octaves = 5
+envelope = { attack_ms = 0, decay_ms = 45, sustain = 0, release_ms = 45 }
+
+[envelope]
+attack_ms = 1
+decay_ms = 520
+sustain = 0
+release_ms = 520

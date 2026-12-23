@@ -1,0 +1,47 @@
+# The choir: a voice without words, far behind the guitars.
+level = 0.5
+
+[[oscillator]]
+waveform = "saw"
+footage = 8
+detune_cents = -7
+level = 0.4
+pan = -0.7
+
+[[oscillator]]
+waveform = "saw"
+footage = 8
+detune_cents = 6
+level = 0.4
+pan = 0.7
+
+# Breath
+[[noise]]
+color = "pink"
+level = 0.05
+
+# The vowel, between "oh" and "ah". Higher values of hz open it, and a higher q makes
+# it more nasal.
+[[formant]]
+hz = 420
+q = 4.2
+gain = 2.1
+
+[[formant]]
+hz = 820
+q = 6.5
+gain = 2
+
+[[formant]]
+hz = 2300
+q = 8
+gain = 1.3
+
+[envelope]
+attack_ms = 1200
+decay_ms = 0
+sustain = 1
+release_ms = 3000
+
+[controls]
+cc11 = { setting = "level", from = 0, to = 0.5 }

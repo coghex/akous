@@ -1,0 +1,19 @@
+# First wall: a drone, a sequence over it, slow drums, and then the wall.
+# There is no [music] table, so the music bus has its defaults.
+score = "first-wall.mid"
+tail_seconds = 9
+
+[channels]
+1 = { instrument = "drone.toml", group = "wall" }
+# The sequence stays out of the group, so that it is dry and cold beside the rest.
+2 = { instrument = "sequence.toml" }
+3 = { instrument = "guitar.toml", group = "wall" }
+4 = { instrument = "choir.toml", group = "wall" }
+10 = { instrument = "kit.toml", group = "wall" }
+
+# More drive makes the wall denser and rougher. A lower threshold_db makes the
+# drums push it down further. More reverb moves it away.
+[groups.wall]
+drive = 0.3
+compress = { threshold_db = -20, ratio = 3, attack_ms = 8, release_ms = 300 }
+reverb = { amount = 0.35, decay_seconds = 4.5 }

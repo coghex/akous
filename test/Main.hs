@@ -23,6 +23,7 @@ import qualified Kits
 import qualified Loops
 import qualified Mono
 import Mono (seat)
+import qualified Portfolio
 import qualified Ranges
 import Report (report)
 import qualified SampleFiles
@@ -314,6 +315,8 @@ main = hspec $ do
     describe "sample files" SampleFiles.spec
 
     describe "tracks" Tracks.spec
+
+    describe "the portfolio" Portfolio.spec
 
     describe "drum kits" Kits.spec
 
