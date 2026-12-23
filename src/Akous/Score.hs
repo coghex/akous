@@ -56,8 +56,13 @@ eventsAt rate (Score second end actions)
 
 -- | Read a Standard MIDI File of format 0 or 1, timed in ticks per quarter note.
 -- Notes and controller changes are kept, and tempo changes are applied to every
--- track. All else is skipped. A malformed file is an error, as are format 2 and
--- SMPTE timing.
+-- track. All else is skipped. Format 2 and SMPTE timing are errors.
+--
+-- So is a malformed file: one whose header, chunks, times, events or meta events
+-- break the structure that the standard gives them, or whose chunk types are not
+-- printable ASCII. What a skipped event or chunk holds is not checked, only that
+-- it fits. Extra data in the header, a tempo or an end of track is skipped too,
+-- as the standard leaves room for it.
 loadScore :: FilePath -> IO (Either LoadError Score)
 loadScore path = do
     contents <- first (unreadable path) <$> try (withBinaryFile path ReadMode whole)
@@ -123,8 +128,8 @@ data Content = Sound !Int !Action | Tempo !Int
 
 score :: Bytes.ByteString -> Parsed Score
 score contents = do
-    kind <- chunkType file 0
-    when (kind /= headerType) (faultAt file 0 "not a MIDI file: it does not begin with MThd")
+    _ <- byteAt file 3
+    when (Bytes.take 4 contents /= headerType) (faultAt file 0 "not a MIDI file: it does not begin with MThd")
     headerSize <- wordAt file 4 4
     when (headerSize < 6) (faultAt file 4 "the header is shorter than six bytes")
     afterHeader <- sized file 4 headerSize 8
@@ -145,7 +150,12 @@ score contents = do
 
 -- | The first four bytes of a chunk. Its size takes the next four.
 chunkType :: Part -> Int -> Parsed Bytes.ByteString
-chunkType part offset = Bytes.take 4 (Bytes.drop offset (partBytes part)) <$ byteAt part (offset + 3)
+chunkType part offset = Bytes.pack <$> mapM letter [offset .. offset + 3]
+  where
+    letter at = do
+        byte <- byteAt part at
+        when (byte < 0x20 || byte > 0x7e) (faultAt part at "a chunk type that is not printable ASCII")
+        pure byte
 
 headerType, trackType :: Bytes.ByteString
 headerType = Text.pack "MThd"
@@ -220,11 +230,10 @@ trackFrom part = go 0 Nothing []
         end <- sized part (at + 1) size start
         case kind :: Int of
             0x2f -> do
-                when (size /= 0) (faultAt part (at + 1) "an end of track that is not empty")
                 when (end /= partEnd part) (faultAt part end "the track goes on after its end of track")
                 pure (tick, reverse found)
             0x51 -> do
-                when (size /= 3) (faultAt part (at + 1) "a tempo that is not three bytes long")
+                when (size < 3) (faultAt part (at + 1) "a tempo shorter than three bytes")
                 tempo <- wordAt part 3 start
                 when (tempo == 0) (faultAt part start "a tempo of zero")
                 go tick Nothing (Entry tick (Tempo tempo) : found) end
