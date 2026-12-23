@@ -111,6 +111,8 @@ typedef struct {
     size_t turns;
     uint64_t held, uncut;
     double opening[2];
+    /* The last frame before its note-off and its cut, or zero if either is at zero. */
+    uint64_t last;
 } Event;
 
 struct AkousMaterial {
@@ -125,7 +127,7 @@ struct AkousMaterial {
     /* For each note in turn, the take that each sample it plays starts with. */
     size_t *turns;
     /* A tree over the events. Leaf i, at reach_leaves + i, holds the last frame at which
-     * the note of event i comes back, or zero. Each node above, n, holds the higher
+     * the note of event i comes back, or zero if it has none. Each node above, n, holds the higher
      * of nodes 2n and 2n + 1. */
     uint64_t *reach;
     size_t reach_leaves;
@@ -556,7 +558,7 @@ void akous_event(AkousMaterial *material, size_t index, uint64_t frame, size_t i
 {
     material->events[index] = (Event){.frame = frame, .note_id = note_id, .instrument = instrument,
                                   .note_on = note_on, .key = key, .velocity = velocity,
-                                  .held = UINT64_MAX, .uncut = UINT64_MAX};
+                                  .held = UINT64_MAX, .uncut = UINT64_MAX, .last = UINT64_MAX};
 }
 
 void akous_trigger(AkousEffects *effects, size_t index, uint64_t frame, size_t instrument,
@@ -1099,6 +1101,13 @@ static void voice_sample(const Ensemble *ensemble, Voice *voice, double *out_lef
     *out_right = right * level;
 }
 
+/* The score stays at the last frame that can be counted. */
+static void go_on(AkousPerformance *performance)
+{
+    if (performance->position < UINT64_MAX)
+        ++performance->position;
+}
+
 /* Bring the settings of an instrument to the next frame of the score. */
 static void move_settings(AkousPerformance *performance, size_t instrument)
 {
@@ -1263,15 +1272,14 @@ AkousPerformance *akous_performance_create(const AkousMaterial *material, size_t
 static int prepare_turns(AkousMaterial *material)
 {
     size_t samples = number_samples(&material->set), total = 0;
-    if (!samples)
-        return 1;
     for (size_t i = 0; i < material->event_count; ++i) {
         if (material->events[i].note_on)
             total += material->set.instruments[material->events[i].instrument].sample_count;
     }
-    size_t (*places)[KEY_COUNT] = calloc(samples, sizeof(*places));
-    material->turns = calloc(total, sizeof(size_t));
-    int ready = places && (!total || material->turns);
+    /* One more of each than is needed, so that neither is null when none are. */
+    size_t (*places)[KEY_COUNT] = calloc(samples + 1, sizeof(*places));
+    material->turns = calloc(total + 1, sizeof(size_t));
+    int ready = places && material->turns;
     size_t next = 0;
     for (size_t i = 0; ready && i < material->event_count; ++i) {
         Event *event = &material->events[i];
@@ -1283,6 +1291,14 @@ static int prepare_turns(AkousMaterial *material)
     }
     free(places);
     return ready;
+}
+
+/* Note that a note ends at a frame. */
+static void end_before(Event *on, uint64_t frame)
+{
+    uint64_t last = frame ? frame - 1 : 0;
+    if (last < on->last)
+        on->last = last;
 }
 
 /* Find how long each note is held, and how long until the next to start in its cut
@@ -1300,12 +1316,14 @@ static int prepare_ends(AkousMaterial *material)
             if (event->note_id) {
                 Event *on = &material->events[event->note_id - 1];
                 on->held = event->frame - on->frame;
+                end_before(on, event->frame);
             }
         } else if (patch->cut_group && has_source(patch, event->key, event->velocity)) {
             uint64_t *last = &last_notes[patch->cut_group - 1];
             if (*last) {
                 Event *previous = &material->events[*last - 1];
                 previous->uncut = event->frame - previous->frame;
+                end_before(previous, event->frame);
             }
             *last = event->note_id;
         }
@@ -1326,7 +1344,7 @@ static void prepare_opening(AkousPerformance *performance, Event *event)
     move_settings(performance, event->instrument);
     /* The next note may start before this opening ends. */
     const Player before = *player;
-    for (uint64_t age = 0; age < length; ++age, ++ensemble->frame, ++performance->position) {
+    for (uint64_t age = 0; age < length; ++age, ++ensemble->frame, go_on(performance)) {
         double left, right;
         move_settings(performance, event->instrument);
         if (age == event->held)
@@ -1342,18 +1360,15 @@ static void prepare_opening(AkousPerformance *performance, Event *event)
     latest_peak(voice, &event->opening[0], &event->opening[1]);
 }
 
-/* The last frame at which a note comes back, given for how many frames it is held, stays
- * uncut and has something to play. Zero if it never does. */
+/* The last frame at which a note comes back, given the age at which its sources have all
+ * run out. If that is no later than the note's own frame, it never does. */
 static uint64_t reach_of(const Event *event, uint64_t end)
 {
-    uint64_t length = event->held < event->uncut ? event->held : event->uncut;
-    if (end < length)
-        length = end;
-    if (!length)
-        return 0;
-    if (length == UINT64_MAX || length - 1 > UINT64_MAX - event->frame)
-        return UINT64_MAX;
-    return event->frame + (length - 1);
+    /* No age reaches the highest end, not even from frame zero. */
+    if (end == UINT64_MAX || end - 1 > UINT64_MAX - event->frame)
+        return event->last;
+    uint64_t sounds = event->frame + (end - 1);
+    return sounds < event->last ? sounds : event->last;
 }
 
 /* Start every note by itself, to find what depends on how it plays. */
@@ -1473,7 +1488,7 @@ static void next_music(AkousPerformance *performance, double *left, double *righ
     mix_music(performance, left, right);
     ++performance->ensemble.frame;
     if (!performance->paused)
-        ++performance->position;
+        go_on(performance);
 }
 
 int akous_effects_prepare(AkousEffects *effects)

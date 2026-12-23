@@ -137,7 +137,8 @@ void akous_pause(AkousPerformance *performance);
  * the noise and the takes that it always has. Resuming what plays changes nothing. */
 void akous_resume(AkousPerformance *performance);
 
-/* The next frame of the score. */
+/* The next frame of the score. After the last that can be counted, UINT64_MAX, it stays
+ * there: the events there are performed once, no setting moves, and what sounds goes on. */
 uint64_t akous_position(const AkousPerformance *performance);
 
 /* Interleaved stereo. Returns whether any of it had to be clamped to full scale. */

@@ -488,6 +488,10 @@ static void check_conditions(void)
                   NOTES(ON(100, 2, 0, 60), OFF(301, 2, 0, 60)));
     expect_return(0, "a note-off just before", 300, 8,
                   NOTES(ON(100, 2, 0, 60), OFF(299, 2, 0, 60)));
+    expect_return(0, "a note-off at the first frame of all", 300, 8,
+                  NOTES(ON(0, 2, 0, 60), OFF(0, 2, 0, 60)));
+    expect_return(0, "a cut at the first frame of all", 300, 8,
+                  NOTES(ON(0, 1, 0, 60), ON(0, 7, 1, 60), OFF(0, 7, 1, 60)));
     expect_return(0, "a note not yet started", 300, 8, NOTES(ON(308, 2, 0, 60)));
     expect_return(0, "a note without a source", 300, 8, NOTES(ON(100, 7, 0, 59)));
     expect_return(0, "a recording that ran out just before", 433, 8, NOTES(ON(100, 7, 0, 60)));
@@ -588,6 +592,89 @@ static void check_conditions(void)
     end(&last);
     akous_material_destroy(material);
     free_score(&good);
+}
+
+/* Scores in which no note has a recording: there is none at all, or none is played. */
+static void check_no_recordings(void)
+{
+    const Orchestra orchestras[] = {{plain.patches, 3}, plain};
+    for (size_t i = 0; i < 2; ++i) {
+        Score score = {0};
+        add_note(&score, 20, 300, 0, 60, 100);
+        add_note(&score, 50, NEVER, 2, 62, 90);
+        add_note(&score, 200, 400, 1, 65, 80);
+        sort_score(&score);
+        Score hand = by_hand_from(&orchestras[i], &score, 100);
+        AkousMaterial *material = prepare(&orchestras[i], &score, BARE);
+        AkousMaterial *written = prepare(&orchestras[i], &hand, BARE);
+        Playing here = begin(material, 8, 100, 1), there = begin(written, 8, 0, 1);
+        same(next(&here, 600), next(&there, 600), 600, "without recordings, way %zu", i);
+        end(&here);
+        end(&there);
+        akous_material_destroy(material);
+        akous_material_destroy(written);
+        free_score(&score);
+        free_score(&hand);
+    }
+}
+
+/* A score with notes from its first frame to an end, and a note-off, a cut and a new note
+ * there. */
+static Score score_until(uint64_t last)
+{
+    Score score = {0};
+    /* A note-off even at the frame that add_note takes for none. */
+    add_item(&score, (Item){0, 2, 100, 1, 60, 100});
+    add_item(&score, (Item){last, 2, 100, 0, 60, 0});
+    add_note(&score, 0, NEVER, 1, 60, 100);
+    add_note(&score, 0, NEVER, 5, 62, 100);
+    /* This cuts the second, and does not come back itself. */
+    add_item(&score, (Item){last, 7, 101, 1, 62, 100});
+    add_item(&score, (Item){last, 7, 101, 0, 62, 0});
+    add_note(&score, last, NEVER, 0, 65, 100);
+    sort_score(&score);
+    return score;
+}
+
+/* The last frame that can be counted is as good as any other, but the score stays there. */
+static void check_last_frame(void)
+{
+    Score far = score_until(NEVER), near = score_until(2000);
+    AkousMaterial *materials[] = {prepare(&rich, &far, BARE), prepare(&rich, &near, BARE)};
+    for (uint64_t before = 0; before < 40; before += 13) {
+        Playing at_end = begin(materials[0], 8, NEVER - before, 1);
+        Playing there = begin(materials[1], 8, 2000 - before, 1);
+        for (int times = 0; times < 3; ++times) {
+            same(next(&at_end, 60), next(&there, 60), 60, "%llu before the last frame, %d pauses",
+                 (unsigned long long)before, times);
+            EXPECT(akous_position(at_end.performance) == NEVER, "the score left its last frame");
+            akous_pause(at_end.performance);
+            akous_pause(there.performance);
+            same(next(&at_end, TAIL), next(&there, TAIL), TAIL, "pause %d at the last frame",
+                 times);
+            akous_resume(at_end.performance);
+            akous_resume(there.performance);
+        }
+        end(&at_end);
+        end(&there);
+    }
+    akous_material_destroy(materials[0]);
+    akous_material_destroy(materials[1]);
+    free_score(&near);
+
+    /* A move that the end interrupts stays where it is there. */
+    add_move(&far, NEVER - 100, 1, AKOUS_LEVEL, 0);
+    AkousMaterial *moving = prepare(&rich, &far, BARE);
+    Playing started = begin(moving, 8, NEVER, 0), passing = begin(moving, 8, NEVER - 50, 1);
+    double level = akous_setting(started.performance, 1, AKOUS_LEVEL);
+    skip(&passing, 600);
+    EXPECT(level > 0 && level < 0.5, "the level does not move before the end");
+    EXPECT(akous_setting(passing.performance, 1, AKOUS_LEVEL) == level,
+           "a setting moves on after the last frame");
+    end(&started);
+    end(&passing);
+    akous_material_destroy(moving);
+    free_score(&far);
 }
 
 static void check_settings(void)
@@ -1289,6 +1376,8 @@ static const struct {
     {"plays a note that comes back as it first played it", check_single_note},
     {"plays later notes as if it had never stopped", check_later_notes},
     {"brings back the notes that the score holds, and no others", check_conditions},
+    {"plays music without recordings", check_no_recordings},
+    {"stays at the last frame that can be counted", check_last_frame},
     {"has each setting where the score has it", check_settings},
     {"does not depend on the block size", check_blocks},
     {"shares its material with others, in turn and at once", check_shared},
