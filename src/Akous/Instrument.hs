@@ -40,19 +40,24 @@ data Noise = Noise
     , noiseLevel :: Double
     } deriving (Eq, Show)
 
--- | Recorded audio that belongs to a key, from 0 to 127. That key plays it as
--- recorded. Other keys play it transposed if it follows pitch, and otherwise
--- not at all.
+-- | Recorded audio that plays for each note whose key and velocity are both in its
+-- ranges. If it follows pitch it is transposed by the distance from its own key,
+-- which does not have to be in the range, and otherwise it sounds as recorded on
+-- every key.
 --
 -- A note plays every lane at once, each a different take while there are enough
--- takes. Each time a key is played its lanes move on by one take, so with one
--- lane repeated notes go through the takes in order.
+-- takes. Each time the sample plays on a key, its lanes there move on by one take,
+-- so with one lane repeated notes go through the takes in order.
 --
 -- A take plays once and does not loop. A note with no oscillators or noise ends
 -- when its longest lane does, even if it is still held.
 data Sample = Sample
     { sampleKey :: Int
     , sampleFollowsPitch :: Bool
+    , sampleKeys :: (Int, Int)
+    -- ^ The lowest and highest key that play it, both included. From 0 to 127.
+    , sampleVelocities :: (Int, Int)
+    -- ^ The lowest and highest velocity, in the same way.
     , sampleLevel :: Double
     -- ^ From zero to one, for each lane.
     , sampleLanes :: [Double]
@@ -84,8 +89,9 @@ data LadderFilter = LadderFilter
     } deriving (Eq, Show)
 
 -- | Levels and drive range from zero to one; pan ranges from -1 to 1.
--- Zero drive bypasses saturation. The filter is optional. A note sounds every
--- source together, and one that has no source for its key takes no voice.
+-- Zero drive bypasses saturation. The filter is optional. A note sounds all
+-- of its sources together: every oscillator and noise, and the samples that it
+-- plays. One that has none takes no voice.
 data Instrument = Instrument
     { oscillators :: [Oscillator]
     , noises :: [Noise]
@@ -103,7 +109,7 @@ data Instrument = Instrument
 -- whether it is held or released, and does not come back when the new note ends.
 -- Of several that start at one frame, only the last sounds.
 --
--- A note that has no source for its key cuts nothing. Each channel, and each of
+-- A note that has no source cuts nothing. Each channel, and each of
 -- the effects' instruments, cuts only its own notes.
 data Mode = Poly | Mono deriving (Eq, Show)
 
@@ -126,10 +132,19 @@ checkNoise = range "noiseLevel" "level" 0 1 . noiseLevel
 -- | Everything about a sample but its key and its takes.
 checkSample :: Sample -> Either Fault ()
 checkSample sample = do
+    ends "sampleKeys" "keys" (sampleKeys sample)
+    ends "sampleVelocities" "velocity" (sampleVelocities sample)
     range "sampleLevel" "level" 0 1 (sampleLevel sample)
     notEmpty "sampleLanes (none)" "lanes" (sampleLanes sample)
     forM_ (zip [1 :: Int ..] (sampleLanes sample)) $ \(n, pan) ->
         range "sampleLanes" ("lanes " ++ show n) (-1) 1 pan
+  where
+    ends field key (lowest, highest) = do
+        forM_ [(1 :: Int, lowest), (2, highest)] $ \(n, end) ->
+            unless (end >= 0 && end <= 127) $
+                Left (Fault field (key ++ " " ++ show n) ("must be from 0 to 127 (found " ++ show end ++ ")"))
+        when (lowest > highest) $
+            Left (Fault field key ("must have the lower value first (found " ++ show lowest ++ " and then " ++ show highest ++ ")"))
 
 checkTakes :: [take] -> Either Fault ()
 checkTakes = notEmpty "sampleTakes (none)" "takes"

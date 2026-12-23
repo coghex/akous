@@ -263,7 +263,7 @@ spec = do
                     , "reverb = { amount = 0.35, decay_seconds = 4.5 }" ] >>= loaded >>= musicAt 48000
                 let drone = Instrument [Oscillator Saw 16 (-4) 0.5 (-0.6)] [Noise Pink 0.08] []
                         (Just (LadderFilter 240 0.35 (Envelope 0 0 1 0) 0 0)) (Envelope 40 0 1 90) 0 1 0 Poly
-                    chord = Instrument [] [] [Sample 45 False 1 [-1, 0.2, 1] (map (recorded . fst) takes)] Nothing (Envelope 0 0 1 400) 0 1 0 Poly
+                    chord = Instrument [] [] [Sample 45 False (45, 45) (0, 127) 1 [-1, 0.2, 1] (map (recorded . fst) takes)] Nothing (Envelope 0 0 1 400) 0 1 0 Poly
                     bass = Instrument [Oscillator Square 16 0 0.8 0] [] [] Nothing (Envelope 0 0 1 0) 0.2 1 0 Poly
                     wanted = Music [Channel drone (Just 1), Channel chord (Just 1), Channel bass Nothing]
                         [Group (Just 0.3) (Just (Compressor (-24) 4 5 250)) (Just (Reverb 0.35 4.5))]

@@ -39,9 +39,15 @@ typedef struct {
     double state[7];
 } PinkState;
 
+/* Both ends are included. */
+typedef struct {
+    unsigned lowest, highest;
+} Range;
+
 typedef struct {
     int follow;
     unsigned key;
+    Range keys, velocities;
     double level;
     size_t lane_count, take_count;
     double (*lanes)[2];
@@ -339,11 +345,15 @@ void akous_noise(AkousCore *core, size_t instrument, size_t index,
 }
 
 int akous_sample(AkousCore *core, size_t instrument, size_t index, unsigned key,
-                 int follow, double level, size_t lanes, size_t takes)
+                 int follow, unsigned lowest_key, unsigned highest_key,
+                 unsigned lowest_velocity, unsigned highest_velocity,
+                 double level, size_t lanes, size_t takes)
 {
     Sample *sample = &core->instruments[instrument].samples[index];
     sample->key = key;
     sample->follow = follow;
+    sample->keys = (Range){lowest_key, highest_key};
+    sample->velocities = (Range){lowest_velocity, highest_velocity};
     sample->level = level;
     sample->lane_count = lanes;
     sample->take_count = takes;
@@ -535,9 +545,14 @@ static double amplitude(const AkousCore *core, const Voice *voice)
         * voice->velocity * cut_level(core, voice);
 }
 
-static int sample_plays(const Sample *sample, unsigned key)
+static int within(Range range, unsigned value)
 {
-    return sample->follow || sample->key == key;
+    return value >= range.lowest && value <= range.highest;
+}
+
+static int sample_plays(const Sample *sample, unsigned key, unsigned velocity)
+{
+    return within(sample->keys, key) && within(sample->velocities, velocity);
 }
 
 static int synthesizes(const Instrument *patch)
@@ -545,13 +560,13 @@ static int synthesizes(const Instrument *patch)
     return patch->oscillator_count || patch->noise_count;
 }
 
-/* Whether a key has any source at all. A note without one takes no voice. */
-static int has_source(const Instrument *patch, unsigned key)
+/* Whether a note has any source at all. One without takes no voice. */
+static int has_source(const Instrument *patch, unsigned key, unsigned velocity)
 {
     if (synthesizes(patch))
         return 1;
     for (size_t i = 0; i < patch->sample_count; ++i) {
-        if (sample_plays(&patch->samples[i], key))
+        if (sample_plays(&patch->samples[i], key, velocity))
             return 1;
     }
     return 0;
@@ -653,13 +668,13 @@ static double white_noise(Voice *voice)
     return (double)(z >> 11) * 0x1p-52 - 1.0;
 }
 
-/* Each lane plays the take after its neighbour's, and each note on a key starts
- * one take further on. */
-static void start_lanes(Voice *voice, Sample *sample)
+/* Each lane plays the take after its neighbour's, and each note that the sample
+ * plays on a key starts one take further on. */
+static void start_lanes(Voice *voice, Sample *sample, unsigned velocity)
 {
-    if (!sample_plays(sample, voice->key))
+    if (!sample_plays(sample, voice->key, velocity))
         return;
-    int semitones = (int)voice->key - (int)sample->key;
+    int semitones = sample->follow ? (int)voice->key - (int)sample->key : 0;
     size_t *turn = &sample->turns[voice->key];
     for (size_t i = 0; i < sample->lane_count; ++i) {
         const Take *take = &sample->takes[(*turn + i) % sample->take_count];
@@ -687,7 +702,7 @@ static void start_voice(AkousCore *core, Voice *voice, uint64_t note_id,
         memset(voice->pink, 0, patch->noise_count * sizeof(PinkState));
     voice->lane_count = 0;
     for (size_t i = 0; i < patch->sample_count; ++i)
-        start_lanes(voice, &patch->samples[i]);
+        start_lanes(voice, &patch->samples[i], velocity);
     memset(voice->heard, 0, sizeof(voice->heard));
     memset(voice->ladder_left, 0, sizeof(voice->ladder_left));
     memset(voice->ladder_right, 0, sizeof(voice->ladder_right));
@@ -754,7 +769,7 @@ static int gives_way(const AkousCore *core, const Voice *voice, size_t instrumen
 static void start_effect(AkousCore *core, size_t index)
 {
     const Trigger *trigger = &core->triggers[index];
-    if (!has_source(&core->instruments[trigger->instrument], trigger->key))
+    if (!has_source(&core->instruments[trigger->instrument], trigger->key, trigger->velocity))
         return;
     for (size_t i = 0; i < core->effects.count; ++i) {
         Voice *voice = &core->effects.voices[i];
@@ -898,7 +913,7 @@ static void prepare_ends(AkousCore *core)
                 Event *on = &core->events[event->note_id - 1];
                 on->held = event->frame - on->frame;
             }
-        } else if (patch->mono && has_source(patch, event->key)) {
+        } else if (patch->mono && has_source(patch, event->key, event->velocity)) {
             if (patch->last_note) {
                 Event *previous = &core->events[patch->last_note - 1];
                 previous->uncut = event->frame - previous->frame;
@@ -917,7 +932,8 @@ static void prepare_openings(AkousCore *core)
     uint64_t length = OPENING_SPANS * core->span;
     for (size_t i = 0; i < core->event_count; ++i) {
         Event *event = &core->events[i];
-        if (!event->note_on || !has_source(&core->instruments[event->instrument], event->key))
+        if (!event->note_on || !has_source(&core->instruments[event->instrument],
+                                           event->key, event->velocity))
             continue;
         core->frame = 0;
         start_voice(core, voice, event->note_id, event->instrument, event->key, event->velocity);
@@ -1056,7 +1072,8 @@ void akous_render(AkousCore *core, size_t frames, float *output)
             const Event *event = &core->events[core->next_event++];
             if (!event->note_on)
                 end_note(core, event->note_id);
-            else if (has_source(&core->instruments[event->instrument], event->key)) {
+            else if (has_source(&core->instruments[event->instrument],
+                                event->key, event->velocity)) {
                 cut_others(core, &core->music, event->instrument);
                 Voice *voice = choose_voice(core);
                 start_voice(core, voice, event->note_id,

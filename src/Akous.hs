@@ -182,7 +182,8 @@ foreign import ccall safe "akous_oscillator" cOscillator
 foreign import ccall unsafe "akous_noise" cNoise
     :: Ptr Core -> CSize -> CSize -> CInt -> CDouble -> IO ()
 foreign import ccall safe "akous_sample" cSample
-    :: Ptr Core -> CSize -> CSize -> CUInt -> CInt -> CDouble -> CSize -> CSize -> IO CInt
+    :: Ptr Core -> CSize -> CSize -> CUInt -> CInt -> CUInt -> CUInt -> CUInt -> CUInt
+    -> CDouble -> CSize -> CSize -> IO CInt
 foreign import ccall unsafe "akous_lane" cLane
     :: Ptr Core -> CSize -> CSize -> CSize -> CDouble -> IO ()
 foreign import ccall safe "akous_take" cTake
@@ -302,7 +303,10 @@ prepareSample :: Ptr Core -> CSize -> CSize -> Sample -> IO ()
 prepareSample core instrument index sample = do
     requireAllocation $
         cSample core instrument index (fromIntegral (sampleKey sample))
-            (fromBool (sampleFollowsPitch sample)) (realToFrac (sampleLevel sample))
+            (fromBool (sampleFollowsPitch sample))
+            (fromIntegral lowestKey) (fromIntegral highestKey)
+            (fromIntegral lowestVelocity) (fromIntegral highestVelocity)
+            (realToFrac (sampleLevel sample))
             (fromIntegral (length (sampleLanes sample)))
             (fromIntegral (length (sampleTakes sample)))
     forM_ (zip [0..] (sampleLanes sample)) $ \(i, pan) ->
@@ -311,6 +315,9 @@ prepareSample core instrument index sample = do
         requireAllocation $ Vector.unsafeWith audio $ \values ->
             cTake core instrument index i (fromIntegral rate) (castPtr values)
                 (fromIntegral (Vector.length audio))
+  where
+    (lowestKey, highestKey) = sampleKeys sample
+    (lowestVelocity, highestVelocity) = sampleVelocities sample
 
 prepareMix :: Ptr Core -> RenderSettings -> Music -> Effects -> IO ()
 prepareMix core settings music effects = do

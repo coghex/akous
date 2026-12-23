@@ -16,9 +16,11 @@ module Akous.TomlFile
     , numberOr
     , entries
     , list
+    , pair
     , table
     , tableOf
     , number
+    , wholeNumber
     , boolean
     , string
     , choice
@@ -108,6 +110,13 @@ list _ reader field (List' _ values) =
     zipWithM (\n -> reader (field ++ " " ++ show n)) [1 :: Int ..] values
 list expected _ field value = mismatch expected field value
 
+-- | A list of exactly two values.
+pair :: String -> Reader a -> Reader (a, a)
+pair expected reader field value = case value of
+    List' _ [one, two] -> (,) <$> reader (field ++ " 1") one <*> reader (field ++ " 2") two
+    List' _ values -> refuse field ("must be " ++ expected ++ " (found a list of " ++ show (length values) ++ ")")
+    _ -> mismatch expected field value
+
 table :: String -> [Text] -> Reader Section
 table prefix known _ (Table' _ values) = section prefix known values
 table _ _ field value = mismatch "a table" field value
@@ -122,6 +131,13 @@ number :: Reader Double
 number _ (Double' _ value) = Right value
 number _ (Integer' _ value) = Right (fromInteger value)
 number field value = mismatch "a number" field value
+
+wholeNumber :: Int -> Int -> Reader Int
+wholeNumber lowest highest field value = case value of
+    Integer' _ found | found >= toInteger lowest && found <= toInteger highest -> Right (fromInteger found)
+                     | otherwise -> refuse field
+                        ("must be from " ++ show lowest ++ " to " ++ show highest ++ " (found " ++ show found ++ ")")
+    _ -> mismatch "a whole number" field value
 
 boolean :: Reader Bool
 boolean _ (Bool' _ value) = Right value
