@@ -1,4 +1,7 @@
-module Mono (spec) where
+module Mono
+    ( spec, settings, perform, played, struck, near, tone, hiss, mono, sampled, grit, constant, on, off, mixed
+    , randoms, pairs, sidesFrom, blocksOf
+    ) where
 
 import Akous
 import Control.Monad (forM, forM_)
@@ -51,7 +54,7 @@ poly patch = patch {instrumentMode = Poly}
 
 -- Plays samples on key 69 only.
 sampled :: [Double] -> [Recording] -> Instrument
-sampled pans takes = tone {oscillators = [], instrumentSamples = [Sample 69 False 1 pans takes]}
+sampled pans takes = tone {oscillators = [], instrumentSamples = [Sample 69 False (69, 69) (0, 127) 1 pans takes]}
 
 grit :: Int -> Int -> Recording
 grit rate frames = Recording rate (Vector.generate frames
@@ -94,7 +97,7 @@ mixed frames = foldl (zipWith (+)) (replicate (2 * frames) 0)
 
 sounds :: Instrument -> Int -> Bool
 sounds patch key = not (null (oscillators patch) && null (noises patch))
-    || or [sampleFollowsPitch s || sampleKey s == key | s <- instrumentSamples patch]
+    || or [key >= fst (sampleKeys s) && key <= snd (sampleKeys s) | s <- instrumentSamples patch]
 
 -- Music renders as the sum of its notes, each cut as it should be.
 cutsMusic :: Int -> [Instrument] -> [Event] -> Int -> Expectation

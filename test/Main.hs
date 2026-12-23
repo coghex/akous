@@ -17,6 +17,7 @@ import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32)
 import qualified InstrumentFiles
 import qualified Mono
+import qualified Ranges
 import Report (report)
 import qualified SampleFiles
 import Scores
@@ -256,10 +257,10 @@ strikes = Effects [pick]
 
 -- An instrument that only plays samples, with key 69 as recorded.
 sampled :: [Double] -> [Recording] -> Instrument
-sampled pans takes = sine {oscillators = [], instrumentSamples = [Sample 69 False 1 pans takes]}
+sampled pans takes = sine {oscillators = [], instrumentSamples = [Sample 69 False (69, 69) (0, 127) 1 pans takes]}
 
 following :: Instrument -> Instrument
-following patch = patch {instrumentSamples = [s {sampleFollowsPitch = True} | s <- instrumentSamples patch]}
+following patch = patch {instrumentSamples = [s {sampleFollowsPitch = True, sampleKeys = (0, 127)} | s <- instrumentSamples patch]}
 
 -- A take that holds one value, so that it can be recognized in a mix.
 flat :: Int -> Float -> Recording
@@ -373,7 +374,7 @@ main = hspec $ do
 
         it "ends an attack or a decay on the exact frame when it is a whole number of frames" $
             forM_ wholeFrameTimes $ \(rate, time, frames) -> do
-                let steady = Instrument [] [] [Sample 69 False 1 [0] [Recording rate (Vector.replicate 2000 0.5)]] Nothing
+                let steady = Instrument [] [] [Sample 69 False (69, 69) (0, 127) 1 [0] [Recording rate (Vector.replicate 2000 0.5)]] Nothing
                     end = fromIntegral frames
                     sounding envelope = map (/= 0) . left <$>
                         samples settings {sampleRate = rate} [steady envelope 0 1 0 Poly] [on 0 69 127] [end + 5]
@@ -410,7 +411,7 @@ main = hspec $ do
                     | age - end < release = held stages end * (1 - (age - end) / release)
                     | otherwise = 0 :: Double
                 follows rate octaves envelope stages end count = do
-                    let patch = Instrument [] [] [Sample 69 False 1 [0] [Recording rate source]]
+                    let patch = Instrument [] [] [Sample 69 False (69, 69) (0, 127) 1 [0] [Recording rate source]]
                             (Just (LadderFilter 20 0 envelope octaves 0)) (Envelope 0 0 1 1e300) 0 1 0 Poly
                         gain age = let cutoff = min (min 20000 (0.49 * fromIntegral rate)) (20 * 2 ** (octaves * level stages (fromIntegral end) age))
                                        g = tan (pi * cutoff / fromIntegral rate)
@@ -453,6 +454,8 @@ main = hspec $ do
                         (take (256 - shift) later == drop shift earlier) `shouldBe` False
 
     describe "mono instruments" Mono.spec
+
+    describe "samples with ranges" Ranges.spec
 
     describe "event order and voice limits" $ do
         it "releases a chord member without ending the others or affecting another channel" $ do
@@ -639,8 +642,8 @@ main = hspec $ do
 
         it "gives each sample of an instrument its own key, level and lanes" $ do
             let patch = (sampled [0] [flat 100 0.5]) {instrumentSamples =
-                    [ Sample 40 False 1 [-1] [flat 100 0.5], Sample 41 False 0.5 [1] [flat 100 0.25]
-                    , Sample 41 False 1 [-0.5] [flat 100 0.125] ]}
+                    [ Sample 40 False (40, 40) (0, 127) 1 [-1] [flat 100 0.5], Sample 41 False (41, 41) (0, 127) 0.5 [1] [flat 100 0.25]
+                    , Sample 41 False (41, 41) (0, 127) 1 [-0.5] [flat 100 0.125] ]}
             low <- samples settings [patch] [on 0 40 127] [10]
             high <- samples settings [patch] [on 0 41 127] [10]
             framesAt [0, 9] low `shouldBe` replicate 2 (0.5, 0)
@@ -1033,7 +1036,7 @@ main = hspec $ do
             forM_ [(from, to, own, key) | from <- [1, 7, 4294967295], to <- [1, 11, 48000], (own, key) <- [(0, 127), (127, 0), (69, 69)]] $
                 \(from, to, own, key) -> do
                     let takes = [Recording from (Vector.fromList audio) | audio <- [[1], [1, -1, 1], replicate 5000 1]]
-                        patch = (sampled [0, 0, 0] takes) {instrumentSamples = [Sample own True 1 [0, 0, 0] takes]}
+                        patch = (sampled [0, 0, 0] takes) {instrumentSamples = [Sample own True (0, 127) (0, 127) 1 [0, 0, 0] takes]}
                     output <- samples settings {sampleRate = to} [patch] [on 0 key 127, on 20 key 127] [40]
                     output `shouldSatisfy` all (\x -> not (isNaN x) && abs x < 7.9)
 
@@ -1699,7 +1702,7 @@ main = hspec $ do
                 tiny = 1e-9
                 recorded v = (sampled [0] [flat 4 0]) {instrumentSamples = [v]}
                 ranges =
-                    [ ("sampleLevel", 0, 1, patch (\v -> recorded (Sample 69 True v [0] [flat 4 0])))
+                    [ ("sampleLevel", 0, 1, patch (\v -> recorded (Sample 69 True (0, 127) (0, 127) v [0] [flat 4 0])))
                     , ("sampleLanes", -1, 1, patch (\v -> sampled [0, v] [flat 4 0]))
                     , ("sustain", 0, 1, patch (\v -> sine {amplitudeEnvelope = Envelope 0 0 v 0}))
                     , ("oscillatorLevel", 0, 1, patch (\v -> sine {oscillators = [Oscillator Sine 8 0 v 0]}))
@@ -1722,7 +1725,11 @@ main = hspec $ do
                     , ("triggerLevel", 0, 1, struck (\v -> trigger {triggerLevel = v}))
                     , ("triggerPan", -1, 1, struck (\v -> trigger {triggerPan = v})) ]
                 keys =
-                    [ ("sampleKey", patch (\v -> recorded (Sample v False 1 [0] [flat 4 0])))
+                    [ ("sampleKey", patch (\v -> recorded (Sample v False (0, 127) (0, 127) 1 [0] [flat 4 0])))
+                    , ("sampleKeys", patch (\v -> recorded (Sample 69 True (v, 127) (0, 127) 1 [0] [flat 4 0])))
+                    , ("sampleKeys", patch (\v -> recorded (Sample 69 True (0, v) (0, 127) 1 [0] [flat 4 0])))
+                    , ("sampleVelocities", patch (\v -> recorded (Sample 69 True (0, 127) (v, 127) 1 [0] [flat 4 0])))
+                    , ("sampleVelocities", patch (\v -> recorded (Sample 69 True (0, 127) (0, v) 1 [0] [flat 4 0])))
                     , ("key", \v -> (settings, plain [sine] [on 0 v 127], noEffects))
                     , ("key", \v -> (settings, plain [sine] [off 0 v], noEffects))
                     , ("velocity", \v -> (settings, plain [sine] [on 0 69 v], noEffects))
@@ -1743,6 +1750,13 @@ main = hspec $ do
             forM_ [[], [0, 1.0001], [-1.0001, 0], [0 / 0], [0, 1 / 0]] (refuses "recordingAudio" . recording 48000)
             refuses "sampleLanes" (patch id (sampled [] [flat 1 0]))
             refuses "sampleTakes" (patch id (sampled [0] []))
+            let spanning field across velocities = [(field, input) | input <-
+                    [ patch id (recorded (Sample 69 True across velocities 1 [0] [flat 4 0]))
+                    , (settings, silence, Effects [recorded (Sample 69 True across velocities 1 [0] [flat 4 0])] [] 1) ]]
+            forM_ [(0, 0), (127, 127), (64, 64), (63, 64)] $ \span' ->
+                mapM_ (accepts . snd) (spanning "" span' (0, 127) ++ spanning "" (0, 127) span')
+            forM_ [(1, 0), (127, 126), (64, 63), (127, 0)] $ \span' ->
+                mapM_ (uncurry refuses) (spanning "sampleKeys" span' (0, 127) ++ spanning "sampleVelocities" (0, 127) span')
             refuses "sampleLanes" (settings, silence, Effects [sampled [2] [flat 1 0]] [] 1)
             let ratioOf v = group (\x -> Group Nothing (Just compressor {ratio = x}) Nothing) v
                 slowTop hz = (settings {sampleRate = 8000}, silence {musicBus = plainBus {musicTopHz = Just hz}}, noEffects)

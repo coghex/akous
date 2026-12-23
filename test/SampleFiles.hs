@@ -599,7 +599,7 @@ spec = do
                 let names shape = ["samples/a-" ++ shape ++ "-" ++ show n ++ ".wav" | n <- [1 .. 6 :: Int]]
                     lanes = [-1, -0.6, -0.2, 0.2, 0.6, 1]
                     expected = (sampled
-                        [ Sample 45 False 1 lanes (map recorded [1 .. 6]), Sample 57 False 1 lanes (map recorded [7 .. 12]) ])
+                        [ Sample 45 False (45, 45) (0, 127) 1 lanes (map recorded [1 .. 6]), Sample 57 False (57, 57) (0, 127) 1 lanes (map recorded [7 .. 12]) ])
                         {amplitudeEnvelope = Envelope 0 0 1 400}
                     chord key name = ["[[sample]]", "key = " ++ show key, "follow_pitch = false", "lanes = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]", "takes = ["]
                         ++ ["    " ++ show file ++ "," | file <- names name] ++ ["]", ""]
@@ -612,7 +612,7 @@ spec = do
             inTemporaryDirectory $ \directory -> do
                 write directory ["a.wav", "b.wav", "c.wav"]
                 let expected = Instrument [Oscillator Saw 16 0 0.2 0] [Noise Pink 0.1]
-                        [Sample 60 True 0.75 [-0.5, 0.25] [recorded 1, recorded 2], Sample 0 False 1 [0] [recorded 3]]
+                        [Sample 60 True (0, 127) (0, 127) 0.75 [-0.5, 0.25] [recorded 1, recorded 2], Sample 0 False (0, 0) (0, 127) 1 [0] [recorded 3]]
                         Nothing (Envelope 1 0 1 5) 0.2 0.9 0.1 Poly
                 result <- loadLines directory
                     [ "drive = 0.2", "level = 0.9", "pan = 0.1", "[[oscillator]]", "waveform = 'saw'", "footage = 16", "level = 0.2"
@@ -625,21 +625,23 @@ spec = do
 
         it "gives optional fields their defaults, each by itself" $ inTemporaryDirectory $ \directory -> do
             write directory ["a.wav"]
-            let fields = [ ("follow_pitch = true", \s -> s {sampleFollowsPitch = True}), ("level = 0.5", \s -> s {sampleLevel = 0.5})
-                         , ("lanes = [1, -1]", \s -> s {sampleLanes = [1, -1]}), ("follow_pitch = false", id), ("lanes = [0]", id), ("level = 1", id) ]
+            let fields = [ ("follow_pitch = true", \s -> s {sampleFollowsPitch = True, sampleKeys = (0, 127)}), ("level = 0.5", \s -> s {sampleLevel = 0.5})
+                         , ("lanes = [1, -1]", \s -> s {sampleLanes = [1, -1]}), ("follow_pitch = false", id), ("lanes = [0]", id), ("level = 1", id)
+                         , ("keys = [58, 62]", \s -> s {sampleKeys = (58, 62)}), ("velocity = [1, 80]", \s -> s {sampleVelocities = (1, 80)})
+                         , ("keys = [60, 60]", id), ("velocity = [0, 127]", id) ]
                 needed = ["[[sample]]", "key = 60", "takes = ['a.wav']"]
-                bare = Sample 60 False 1 [0] [recorded 1]
+                bare = Sample 60 False (60, 60) (0, 127) 1 [0] [recorded 1]
             loadLines directory (needed ++ steady) >>= (`shouldBe` Right (sampled [bare]))
             forM_ fields $ \(line, change) ->
                 loadLines directory (needed ++ [line] ++ steady) >>= (`shouldBe` Right (sampled [change bare]))
             loadLines directory (needed ++ map fst (take 3 fields) ++ steady)
-                >>= (`shouldBe` Right (sampled [Sample 60 True 0.5 [1, -1] [recorded 1]]))
+                >>= (`shouldBe` Right (sampled [Sample 60 True (0, 127) (0, 127) 0.5 [1, -1] [recorded 1]]))
 
         it "accepts both ends of the ranges of level and lanes and refuses the next value outside, as render does" $ do
             let line name number = ["[[sample]]", "key = 60", "takes = ['a.wav']", name ++ number] ++ steady
                 recording = Recording 48000 (Vector.fromList heard16)
-                fields = [ ("level = ", id, "level", "sampleLevel", 0, \x -> Sample 60 False x [0] [recording])
-                         , ("lanes = ", \x -> "[0.5, " ++ x ++ "]", "lanes 2", "sampleLanes", -1, \x -> Sample 60 False 1 [0.5, x] [recording]) ]
+                fields = [ ("level = ", id, "level", "sampleLevel", 0, \x -> Sample 60 False (60, 60) (0, 127) x [0] [recording])
+                         , ("lanes = ", \x -> "[0.5, " ++ x ++ "]", "lanes 2", "sampleLanes", -1, \x -> Sample 60 False (60, 60) (0, 127) 1 [0.5, x] [recording]) ]
             forM_ fields $ \(name, wrap, field, rendered, low, build) -> do
                 forM_ [low, 1] $ \x -> inTemporaryDirectory $ \directory -> do
                     Bytes.writeFile (directory </> "a.wav") (wav pcm16 two16)
@@ -654,8 +656,8 @@ spec = do
             refusesLines (["[[sample]]", "key = 60", "takes = ['a.wav']", "lanes = []"] ++ steady) "sample 1: lanes" "must not be empty"
             refusesLines (["[[sample]]", "key = 60", "takes = []"] ++ steady) "sample 1: takes" "must not be empty"
             let recording = Recording 48000 (Vector.fromList [0])
-            play (sampled [Sample 60 False 1 [] [recording]]) [] 1 >>= (`shouldBe` Left (RenderError "sampleLanes (none)"))
-            play (sampled [Sample 60 False 1 [0] []]) [] 1 >>= (`shouldBe` Left (RenderError "sampleTakes (none)"))
+            play (sampled [Sample 60 False (60, 60) (0, 127) 1 [] [recording]]) [] 1 >>= (`shouldBe` Left (RenderError "sampleLanes (none)"))
+            play (sampled [Sample 60 False (60, 60) (0, 127) 1 [0] []]) [] 1 >>= (`shouldBe` Left (RenderError "sampleTakes (none)"))
 
         it "names a field that is missing, unknown or of the wrong type" $ do
             let good = ["[[sample]]", "key = 60", "takes = ['a.wav']"]
@@ -681,6 +683,69 @@ spec = do
         it "reports what is wrong with the file before it reads any audio" $
             refusesLines (["[[sample]]", "key = 60", "takes = ['missing.wav']"] ++ map (\line -> if "sustain" `isPrefixOf` line then "sustain = 2" else line) steady)
                 "envelope.sustain" "must be from 0 to 1"
+
+    describe "ranges in an instrument file" $ do
+        let file fields = ["[[sample]]", "key = 60", "takes = ['a.wav']"] ++ fields ++ steady
+            loads fields expected = inTemporaryDirectory $ \directory -> do
+                Bytes.writeFile (directory </> "a.wav") (wav pcm16 two16)
+                result <- loadLines directory (file fields)
+                either (Left . displayException) (Right . map (\s -> (sampleKeys s, sampleVelocities s)) . instrumentSamples) result
+                    `shouldBe` Right [expected]
+            second line = ["[[sample]]", "key = 1", "takes = ['a.wav']"] ++ file [line]
+
+        it "are every velocity when absent, and every key only if the sample follows pitch" $ do
+            loads [] ((60, 60), (0, 127))
+            loads ["follow_pitch = false"] ((60, 60), (0, 127))
+            loads ["follow_pitch = true"] ((0, 127), (0, 127))
+            loads ["follow_pitch = true", "velocity = [5, 6]"] ((0, 127), (5, 6))
+            loads ["follow_pitch = false", "velocity = [5, 6]"] ((60, 60), (5, 6))
+            forM_ ["true", "false"] $ \follow -> loads ["follow_pitch = " ++ follow, "keys = [70, 80]"] ((70, 80), (0, 127))
+
+        it "take each key by its number or its name, and velocities from 0 to 127" $ do
+            forM_ [ ("[28, 50]", (28, 50)), ("['E1', 'D2']", (40, 50)), ("[40, 'D2']", (40, 50)), ("['E1', 50]", (40, 50)), ("['Db3', 'C#3']", (61, 61))
+                  , ("['C-2', 'G8']", (0, 127)), ("[0, 0]", (0, 0)), ("[127, 127]", (127, 127)), ("[0, 127]", (0, 127)), ("[0x10, 0x11]", (16, 17)) ] $
+                \(keys, expected) -> loads ["keys = " ++ keys] (expected, (0, 127))
+            forM_ [("[0, 0]", (0, 0)), ("[127, 127]", (127, 127)), ("[0, 127]", (0, 127)), ("[1, 80]", (1, 80)), ("[64, 64]", (64, 64))] $
+                \(velocities, expected) -> loads ["velocity = " ++ velocities] ((60, 60), expected)
+
+        it "refuse a list of another length, and what is not a list" $
+            forM_ [("keys", "a list of two keys"), ("velocity", "a list of two whole numbers")] $ \(field, expected) -> do
+                forM_ [("[]", 0), ("[60]", 1), ("[60, 61, 62]", 3), ("[60, 61, 'x', 200]", 4 :: Int)] $ \(value, count) ->
+                    refusesLines (second (field ++ " = " ++ value)) ("sample 2: " ++ field) ("must be " ++ expected ++ " (found a list of " ++ show count ++ ")")
+                forM_ ["60", "'C3'", "60.0", "true", "{ low = 1, high = 2 }"] $ \value ->
+                    refusesLines (second (field ++ " = " ++ value)) ("sample 2: " ++ field) ("must be " ++ expected ++ " (found ")
+
+        it "refuse values that are the wrong way round" $ do
+            forM_ ["[61, 60]", "['C#3', 'C3']", "['C#3', 60]", "[127, 0]"] $ \value ->
+                refusesLines (second ("keys = " ++ value)) "sample 2: keys" "must have the lower value first"
+            forM_ ["[1, 0]", "[80, 79]", "[127, 0]"] $ \value ->
+                refusesLines (second ("velocity = " ++ value)) "sample 2: velocity" "must have the lower value first"
+
+        it "refuse one value of the wrong kind or out of range, by its place" $ do
+            let both field bad problem = do
+                    refusesLines (second (field ++ " = [" ++ bad ++ ", 127]")) ("sample 2: " ++ field ++ " 1") problem
+                    refusesLines (second (field ++ " = [0, " ++ bad ++ "]")) ("sample 2: " ++ field ++ " 2") problem
+            forM_ ["60.0", "nan", "true", "[60]"] $ \bad -> both "keys" bad "must be a note name or a whole number (found"
+            forM_ ["-1", "128", "18446744073709551676", "'H3'", "'G#8'", "'60'"] $ \bad -> both "keys" bad "must be a note from C-2 to G8"
+            forM_ ["80.0", "0.0", "1e1", "nan", "inf", "'80'", "'C3'", "true", "[1]"] $ \bad -> both "velocity" bad "must be a whole number (found"
+            -- The last three are 60 in 32 and 64 bits, and 0 in 64.
+            forM_ ["-1", "128", "4294967356", "18446744073709551676", "-18446744073709551616"] $ \bad ->
+                both "velocity" bad ("must be from 0 to 127 (found " ++ bad ++ ")")
+
+        it "load as the same instrument built in Haskell, and render the same" $ inTemporaryDirectory $ \directory -> do
+            createDirectory (directory </> "samples")
+            let audio n = Bytes.concat [le 2 (toInteger (scramble (n * 1000 + i) `shiftR` 49)) | i <- [0 .. 799]]
+                value n = Recording 48000 (Vector.fromList [fromIntegral (scramble (n * 1000 + i) `shiftR` 49) / 32768 | i <- [0 .. 799]])
+                expected = sampled
+                    [ Sample 45 True (40, 50) (1, 80) 1 [0] [value 1, value 2], Sample 57 False (48, 60) (70, 127) 0.5 [0] [value 3] ]
+                score = concat [[Event (100 * n) 1 (NoteOn key velocity)] | (n, (key, velocity)) <- zip [0 ..] [(k, v) | k <- [39, 40, 48, 50, 51, 60], v <- [69, 70, 80, 81]]]
+            forM_ [("a-soft-1", 1), ("a-soft-2", 2), ("chord", 3)] $ \(name, n) ->
+                Bytes.writeFile (directory </> "samples" </> name ++ ".wav") (wav pcm16 (audio n))
+            result <- loadLines directory (
+                [ "[[sample]]", "key = \"A1\"", "follow_pitch = true", "keys = [\"E1\", \"D2\"]", "velocity = [1, 80]"
+                , "takes = [\"samples/a-soft-1.wav\", \"samples/a-soft-2.wav\"]"
+                , "[[sample]]", "key = 57", "keys = [48, 'C3']", "velocity = [70, 127]", "level = 0.5", "takes = ['samples/chord.wav']" ] ++ steady)
+            sounds result expected {instrumentLevel = 1} score 3000
 
     describe "keys" $ do
         let keyed value = ["[[sample]]", "key = " ++ value, "takes = ['a.wav']"] ++ steady

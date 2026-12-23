@@ -97,9 +97,12 @@ noise field value = do
 
 sample :: String -> Value' Position -> Load Unread
 sample field value = do
-    entry <- table (field ++ ": ") ["key", "follow_pitch", "level", "lanes", "takes"] field value
-    result <- Sample
-        <$> required entry "key" noteKey <*> (fromMaybe False <$> optional entry "follow_pitch" boolean)
+    entry <- table (field ++ ": ") ["key", "follow_pitch", "keys", "velocity", "level", "lanes", "takes"] field value
+    key <- required entry "key" noteKey
+    follows <- fromMaybe False <$> optional entry "follow_pitch" boolean
+    result <- Sample key follows
+        <$> (fromMaybe (if follows then (0, 127) else (key, key)) <$> optional entry "keys" (pair "a list of two keys" noteKey))
+        <*> (fromMaybe (0, 127) <$> optional entry "velocity" (pair "a list of two whole numbers" (wholeNumber 0 127)))
         <*> numberOr 1 entry "level" <*> (fromMaybe [0] <$> optional entry "lanes" (list "a list of numbers" number))
         <*> pure []
     takes <- required entry "takes" (list "a list of file names" (\name path -> (,) name <$> string name path))
