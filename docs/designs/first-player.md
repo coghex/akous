@@ -58,12 +58,11 @@ instrument responds only to the controllers that its `[controls]` name (section 
 What the core plays is in two parts. The **material** is everything prepared from a
 track: its events, instruments and recordings. It never changes, and several
 performances can share it. A **performance** is one playing of it: the voices, the
-settings that controls move, the takes that come next, and the state of every
-compressor, filter and reverb.
+settings that controls move, and the state of every compressor, filter and reverb.
 
 A performance can start at any frame. It is made off the audio thread, and then nothing
 heard before that frame sounds in it. Every setting is where it would be there, also
-within a move, and every note from there on has the takes that it would have had.
+within a move, and every note has the takes that it would have had.
 
 - **Pause** releases the notes that are held and stops the score. What is already sounding
   dies away, reverb included, and no setting moves.
@@ -73,8 +72,8 @@ within a move, and every note from there on has the takes that it would have had
   so a seek and a pause at one place bring back the same notes.
 
 A note comes back if it started before that frame and the score still holds it after that
-frame, unless another note has cut it or its recordings have all run out. It plays the
-takes that its key played last, and does not move them on.
+frame, unless another note has cut it or its recordings have all run out. It is the same
+note as before, with the same takes and the same noise.
 
 ## 2. The signal path
 
@@ -110,7 +109,8 @@ about the last 25 ms, after its formants, filter and drive and at its current en
 and at the level of its instrument at that frame.
 In a note's first 25 ms this is an estimate, because the note has not shown its
 level yet. The estimate accounts for the formants and the filter, with its cutoff as the score will
-move it, but may still misjudge some notes.
+move it, but may still misjudge some notes. A note that a pause released in that time, or that
+came back after one, is judged by the highest level it has played so far instead.
 
 A note that a mono instrument or a choke cuts (section 3) counts as fading from the frame of
 the cut, and the cut is part of its current envelope. If it is cut in its first
