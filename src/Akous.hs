@@ -55,10 +55,11 @@ import Akous.InstrumentFile (loadInstrument)
 import Akous.LoadError (LoadError (..))
 import Akous.Mix
 import Akous.Score (Action (..), Event (..), Score, eventsAt, loadScore)
-import Akous.TrackFile (Track (..), loadTrack)
+import Akous.TrackFile (Drum (..), Patch (..), Track (..), loadTrack)
 import Control.Exception (Exception, bracket, catch, throwIO)
 import Control.Monad (foldM, forM_, unless, when)
 import Data.Bifunctor (first)
+import Data.Containers.ListUtils (nubOrd)
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
 import qualified Data.Vector.Storable as Vector
@@ -90,9 +91,18 @@ data Music = Music
 
 -- | Groups are numbered from one in the order of 'musicGroups'. An instrument
 -- in no group goes straight to the music bus.
+--
+-- The level, from zero to one, and the pan apply after those of the instrument.
+--
+-- The channels with one choke number, which is any from one, cut each other's notes
+-- and their own, whatever the mode of their instruments. A note does so when it starts,
+-- as on a 'Mono' instrument, unless it has no source.
 data Channel = Channel
     { channelInstrument :: Instrument
     , channelGroup :: Maybe Int
+    , channelLevel :: Double
+    , channelPan :: Double
+    , channelChoke :: Maybe Int
     } deriving (Eq, Show)
 
 -- | The effects level ranges from zero to four. One leaves them unchanged.
@@ -151,6 +161,11 @@ scoreEvents rate score = do
 -- 'musicChannels' holds only the channels that the track lists, in the order of
 -- their MIDI numbers, and the events are numbered to match. Controller changes on
 -- other channels are dropped. The groups are in the order of their names.
+--
+-- In place of a channel with a drum kit there is one for each entry of the kit, in
+-- the order of their keys. A note goes to the channel of the entry for its key, and
+-- has the key that the entry plays. A controller change becomes one event for each
+-- entry, in the same order. A note-off on a key that the kit does not list is dropped.
 trackMusic :: Int -> Track -> Either RenderError (Music, Word64)
 trackMusic rate track = do
     (events, end) <- scoreEvents rate (trackScore track)
@@ -158,14 +173,34 @@ trackMusic rate track = do
     when (total > toInteger (maxBound :: Word64)) $
         Left (RenderError "the track is too long: its tail ends beyond the last frame at this sampleRate")
     pure (Music
-        { musicChannels = [Channel patch group | (patch, group) <- Map.elems (trackChannels track)]
+        { musicChannels = concatMap seated (Map.toList (trackChannels track))
         , musicGroups = trackGroups track
-        , musicEvents = [event {eventChannel = place} | event <- events
-                                                     , Just place <- [Map.lookup (eventChannel event) places]]
+        , musicEvents = concatMap routed events
         , musicBus = trackBus track
         }, fromInteger total)
   where
-    places = Map.fromList (zip (Map.keys (trackChannels track)) [1 ..])
+    seated (_, (Single instrument, group)) = [Channel instrument group 1 0 Nothing]
+    seated (midi, (Kit drums, group)) =
+        [ Channel (drumInstrument drum) group (drumLevel drum) (drumPan drum)
+            ((\name -> chokes Map.! (midi, name)) <$> drumChoke drum)
+        | drum <- Map.elems drums ]
+    -- A name belongs to its MIDI channel.
+    chokes = Map.fromList (zip (nubOrd [ (midi, name) | (midi, (Kit drums, _)) <- Map.toList (trackChannels track)
+                                                      , Just name <- map drumChoke (Map.elems drums) ]) [1 ..])
+    -- The place of each MIDI channel in musicChannels, or of each entry of its kit
+    -- together with the key that the entry plays.
+    (_, places) = Map.mapAccum placed 1 (trackChannels track)
+    placed next (patch, _) = case patch of
+        Single _ -> (next + 1, Left next)
+        Kit drums -> Right <$> Map.mapAccum (\place drum -> (place + 1, (place, drumKey drum))) next drums
+    routed (Event frame midi action) = case (Map.lookup midi places, action) of
+        (Nothing, _) -> []
+        (Just (Left place), _) -> [Event frame place action]
+        (Just (Right drums), NoteOn key velocity) ->
+            [Event frame place (NoteOn played velocity) | Just (place, played) <- [Map.lookup key drums]]
+        (Just (Right drums), NoteOff key) ->
+            [Event frame place (NoteOff played) | Just (place, played) <- [Map.lookup key drums]]
+        (Just (Right drums), ControlChange _ _) -> [Event frame place action | (place, _) <- Map.elems drums]
 
 data Core
 
@@ -176,7 +211,8 @@ foreign import ccall safe "akous_create" cCreate
     -> IO (Ptr Core)
 foreign import ccall safe "akous_destroy" cDestroy :: Ptr Core -> IO ()
 foreign import ccall safe "akous_instrument" cInstrument
-    :: Ptr Core -> CSize -> CSize -> CSize -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> IO CInt
+    :: Ptr Core -> CSize -> CSize -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
+foreign import ccall unsafe "akous_place" cPlace :: Ptr Core -> CSize -> CDouble -> CDouble -> IO ()
 foreign import ccall safe "akous_oscillator" cOscillator
     :: Ptr Core -> CSize -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO CInt
 foreign import ccall unsafe "akous_noise" cNoise
@@ -223,6 +259,15 @@ render settings music effects blocks =
             catch (mapM_ checkAudio recordings >> Right <$> renderAudio frames) (pure . Left)
   where
     instruments = map channelInstrument (musicChannels music) ++ effectInstruments effects
+    -- The cut group of each instrument, as the core counts them. Channels with one
+    -- choke number share the group of the first of them.
+    cutGroups = zipWith3 cutGroupOf [1 ..] instruments (chokes ++ repeat Nothing)
+    cutGroupOf own instrument choke = case choke of
+        Just shared -> chokeGroups Map.! shared
+        Nothing | instrumentMode instrument == Mono -> own
+                | otherwise -> 0
+    chokes = map channelChoke (musicChannels music)
+    chokeGroups = Map.fromListWith min [(shared, own) | (own, Just shared) <- zip [1 ..] chokes]
     recordings = [recordingAudio take' | instrument <- instruments
                                        , sample <- instrumentSamples instrument, take' <- sampleTakes sample]
     -- Notes are numbered by their place in this list, and their noise depends on
@@ -237,7 +282,8 @@ render settings music effects blocks =
         unless valid (throwIO (RenderError "recordingAudio"))
     renderAudio frames =
         bracket create cDestroy $ \core -> do
-            forM_ (zip [0..] instruments) $ uncurry (prepareInstrument core settings)
+            forM_ (zip3 [0..] cutGroups instruments) $ \(index, cutGroup, instrument) ->
+                prepareInstrument core settings index cutGroup instrument
             prepareEvents core notes
             prepareMix core settings music effects
             requireAllocation (cPrepare core)
@@ -270,13 +316,13 @@ allocationError = throwIO (RenderError "core allocation failed")
 requireAllocation :: IO CInt -> IO ()
 requireAllocation action = action >>= \ok -> when (ok == 0) allocationError
 
-prepareInstrument :: Ptr Core -> RenderSettings -> CSize -> Instrument -> IO ()
-prepareInstrument core settings index instrument = do
+prepareInstrument :: Ptr Core -> RenderSettings -> CSize -> CSize -> Instrument -> IO ()
+prepareInstrument core settings index cutGroup instrument = do
     requireAllocation $
         cInstrument core index (fromIntegral (length (oscillators instrument)))
             (fromIntegral (length (noises instrument)))
             (fromIntegral (length (instrumentSamples instrument)))
-            (fromBool (instrumentMode instrument == Mono))
+            cutGroup
             (realToFrac (instrumentDrive instrument))
             (realToFrac (instrumentLevel instrument))
             (realToFrac (instrumentPan instrument))
@@ -321,7 +367,8 @@ prepareSample core instrument index sample = do
 
 prepareMix :: Ptr Core -> RenderSettings -> Music -> Effects -> IO ()
 prepareMix core settings music effects = do
-    forM_ (zip [0..] (musicChannels music)) $ \(index, channel) ->
+    forM_ (zip [0..] (musicChannels music)) $ \(index, channel) -> do
+        cPlace core index (realToFrac (channelLevel channel)) (realToFrac (channelPan channel))
         forM_ (channelGroup channel) (cJoinGroup core index . fromIntegral)
     forM_ (zip [0..] (musicGroups music)) $ \(index, group) -> do
         forM_ (groupDrive group) (cGroupDrive core index . realToFrac)
@@ -387,6 +434,8 @@ validate settings music effects blocks = do
         validateInstrument rate (channelInstrument channel)
         forM_ (channelGroup channel) $ \group ->
             check "channelGroup" (group >= 1 && group <= length (musicGroups music))
+        named "" (checkPlace (channelLevel channel) (channelPan channel))
+        forM_ (channelChoke channel) $ \choke -> check "channelChoke" (choke >= 1)
     forM_ (musicGroups music) $ \group -> do
         named "" (checkGroup group)
         forM_ (groupCompressor group) (named "groupCompressor." . checkCompressor (Just rate))

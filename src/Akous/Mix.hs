@@ -6,6 +6,7 @@ module Akous.Mix
     , Reverb (..)
     , MusicBus (..)
     , defaultMusicBus
+    , checkPlace
     , checkGroup
     , checkCompressor
     , checkReverb
@@ -69,6 +70,12 @@ defaultMusicBus = MusicBus
     , musicLevel = 1
     , musicCeiling = 0.5
     }
+
+-- | The level and pan that a channel adds to those of its instrument.
+checkPlace :: Double -> Double -> Either Fault ()
+checkPlace level pan = do
+    range "channelLevel" "level" 0 1 level
+    range "channelPan" "pan" (-1) 1 pan
 
 -- | A group's compressor and reverb are checked by themselves, as any are.
 checkGroup :: Group -> Either Fault ()

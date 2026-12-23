@@ -224,7 +224,7 @@ spec = do
                 [ [on (97 * n) channel key velocity, off (97 * n + 330) channel key]
                 | (n, r) <- zip [0 .. 80] (pairs (randoms 3)), let channel = 1 + fromIntegral n `mod` 2
                 , let key = 45 + fst r `mod` 50, let velocity = snd r `mod` 128 ])
-            score = Music [Channel patch (Just 1), Channel (mono patch) Nothing] [group] events defaultMusicBus
+            score = Music [seat patch (Just 1), seat (mono patch) Nothing] [group] events defaultMusicBus
             effects = Effects [patch, mono patch] [Trigger (71 * n) (1 + fst r `mod` 2) (45 + snd r `mod` 50) (snd r `div` 50 `mod` 128) 0.2 0 4
                                                   | (n, r) <- zip [0 .. 110] (pairs (randoms 4))] 1
             run = perform (settings 48000) {voiceCount = 4, effectVoiceCount = 2} score effects

@@ -58,7 +58,7 @@ typedef struct {
 
 typedef struct {
     size_t oscillator_count, noise_count, sample_count;
-    int mono;
+    size_t cut_group;
     Oscillator *oscillators;
     Noise *noises;
     Sample *samples;
@@ -67,7 +67,8 @@ typedef struct {
     double cutoff, resonance, envelope_octaves, velocity_octaves, filter_gain;
     size_t group;
     double sum_left, sum_right;
-    /* Used in preparation: the last note to start, or zero. */
+    /* Used in preparation: the last note to start in the cut group that is numbered
+     * after this instrument, or zero. */
     uint64_t last_note;
 } Instrument;
 
@@ -287,7 +288,7 @@ void akous_destroy(AkousCore *core)
 }
 
 int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
-                     size_t noises, size_t samples, int mono,
+                     size_t noises, size_t samples, size_t cut_group,
                      double drive, double level, double pan)
 {
     Instrument *instrument = &core->instruments[index];
@@ -297,11 +298,20 @@ int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
     instrument->oscillators = calloc(oscillators, sizeof(Oscillator));
     instrument->noises = calloc(noises, sizeof(Noise));
     instrument->samples = calloc(samples, sizeof(Sample));
-    instrument->mono = mono;
+    instrument->cut_group = cut_group;
     instrument->drive = drive;
     balance(level, pan, &instrument->left, &instrument->right);
     return (!oscillators || instrument->oscillators) && (!noises || instrument->noises)
         && (!samples || instrument->samples);
+}
+
+void akous_place(AkousCore *core, size_t instrument, double level, double pan)
+{
+    Instrument *patch = &core->instruments[instrument];
+    double left, right;
+    balance(level, pan, &left, &right);
+    patch->left *= left;
+    patch->right *= right;
 }
 
 int akous_oscillator(AkousCore *core, size_t instrument, size_t index,
@@ -745,14 +755,19 @@ static void cut_voice(const AkousCore *core, Voice *voice)
     }
 }
 
+/* Whether a note that starts on an instrument cuts the one that a voice plays. */
+static int cuts(const AkousCore *core, size_t instrument, const Voice *voice)
+{
+    size_t group = core->instruments[instrument].cut_group;
+    return group && core->instruments[voice->instrument].cut_group == group;
+}
+
 /* Make way for a note that is about to start. */
 static void cut_others(const AkousCore *core, Pool *pool, size_t instrument)
 {
-    if (!core->instruments[instrument].mono)
-        return;
     for (size_t i = 0; i < pool->count; ++i) {
         Voice *voice = &pool->voices[i];
-        if (voice->note_id && voice->instrument == instrument)
+        if (voice->note_id && cuts(core, instrument, voice))
             cut_voice(core, voice);
     }
 }
@@ -760,8 +775,7 @@ static void cut_others(const AkousCore *core, Pool *pool, size_t instrument)
 /* Whether an effect that starts now would free this voice at once. */
 static int gives_way(const AkousCore *core, const Voice *voice, size_t instrument)
 {
-    return core->instruments[instrument].mono && voice->instrument == instrument
-        && voice->start == core->frame;
+    return cuts(core, instrument, voice) && voice->start == core->frame;
 }
 
 /* An effect's ID comes from its place in the list, in a range music never
@@ -901,24 +915,25 @@ static void voice_sample(AkousCore *core, Voice *voice, double *out_left, double
     *out_right = right * level;
 }
 
-/* Find how long each note is held, and how long until the next to start on its
- * mono instrument cuts it. */
+/* Find how long each note is held, and how long until the next to start in its cut
+ * group cuts it. */
 static void prepare_ends(AkousCore *core)
 {
     for (size_t i = 0; i < core->event_count; ++i) {
         const Event *event = &core->events[i];
-        Instrument *patch = &core->instruments[event->instrument];
+        const Instrument *patch = &core->instruments[event->instrument];
         if (!event->note_on) {
             if (event->note_id) {
                 Event *on = &core->events[event->note_id - 1];
                 on->held = event->frame - on->frame;
             }
-        } else if (patch->mono && has_source(patch, event->key, event->velocity)) {
-            if (patch->last_note) {
-                Event *previous = &core->events[patch->last_note - 1];
+        } else if (patch->cut_group && has_source(patch, event->key, event->velocity)) {
+            uint64_t *last = &core->instruments[patch->cut_group - 1].last_note;
+            if (*last) {
+                Event *previous = &core->events[*last - 1];
                 previous->uncut = event->frame - previous->frame;
             }
-            patch->last_note = event->note_id;
+            *last = event->note_id;
         }
     }
 }

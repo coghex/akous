@@ -110,7 +110,8 @@ data Instrument = Instrument
 -- Of several that start at one frame, only the last sounds.
 --
 -- A note that has no source cuts nothing. Each channel, and each of
--- the effects' instruments, cuts only its own notes.
+-- the effects' instruments, cuts only its own notes, unless channels share a choke
+-- number.
 data Mode = Poly | Mono deriving (Eq, Show)
 
 checkOscillator :: Maybe Int -> Oscillator -> Either Fault ()

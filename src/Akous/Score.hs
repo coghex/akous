@@ -5,7 +5,7 @@ module Akous.Score
     , Score
     , loadScore
     , eventsAt
-    , playedChannels
+    , playedKeys
     ) where
 
 import Akous.LoadError
@@ -16,6 +16,8 @@ import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
 import qualified Data.ByteString.Unsafe as Bytes (unsafeIndex)
 import Data.List (sortOn)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64, Word8)
@@ -55,9 +57,10 @@ eventsAt rate (Score second end actions)
   where
     frame time = (2 * time * toInteger rate + second) `div` (2 * second)
 
--- | The channels on which a note begins.
-playedChannels :: Score -> Set Int
-playedChannels (Score _ _ actions) = Set.fromList [channel | Timed _ channel (NoteOn _ _) <- actions]
+-- | The channels on which a note begins, and the keys of the notes on each.
+playedKeys :: Score -> Map Int (Set Int)
+playedKeys (Score _ _ actions) =
+    Map.fromListWith (<>) [(channel, Set.singleton key) | Timed _ channel (NoteOn key _) <- actions]
 
 -- | Read a Standard MIDI File of format 0 or 1, timed in ticks per quarter note.
 -- Notes and controller changes are kept, and tempo changes are applied to every

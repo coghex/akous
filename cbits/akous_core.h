@@ -18,10 +18,14 @@ AkousCore *akous_create(unsigned rate, uint64_t seed,
 void akous_destroy(AkousCore *core);
 
 /* Instruments are indexed with those of the music first, then the effects'. A
- * note that starts on a mono instrument cuts its other notes. */
+ * note cuts the others of every instrument with the same cut group, or none if it is
+ * zero. A group is one more than the index of an instrument in it, and music and
+ * effects cannot share one. */
 int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
-                     size_t noises, size_t samples, int mono,
+                     size_t noises, size_t samples, size_t cut_group,
                      double drive, double level, double pan);
+/* Once an instrument of the music is set, a level and pan that apply after its own. */
+void akous_place(AkousCore *core, size_t instrument, double level, double pan);
 int akous_oscillator(AkousCore *core, size_t instrument, size_t index,
                      int waveform, double footage, double detune,
                      double level, double pan);

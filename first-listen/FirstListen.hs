@@ -63,7 +63,7 @@ frequencyOf key = 440 * 2 ** ((fromIntegral key - 69) / 12)
 -- a little, so that the music bus has work to do.
 pieceMusic :: Options -> Music
 pieceMusic options = Music
-    { musicChannels = [Channel (guitar (optionLanes options)) (Just 1), Channel drone (Just 1)]
+    { musicChannels = [Channel patch (Just 1) 1 0 Nothing | patch <- [guitar (optionLanes options), drone]]
     , musicGroups = [Group (Just 0.3) (Just (Compressor (-12) 2 5 250)) (Just (Reverb 0.35 4.5))]
     , musicEvents = concat
         [ [Event (at start) channel (NoteOff previous) | Just previous <- [before], channel <- [1, 2]]

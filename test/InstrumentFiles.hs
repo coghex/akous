@@ -8,6 +8,7 @@ import qualified Data.ByteString.Char8 as Text
 import Data.Either (isLeft)
 import Data.List (isInfixOf, isPrefixOf)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
+import Mono (seat)
 import System.Directory (emptyPermissions, getPermissions, readable, setPermissions)
 import System.FilePath ((</>))
 import Temporary (inTemporaryDirectory)
@@ -144,7 +145,7 @@ shaped change = full {amplitudeEnvelope = change (amplitudeEnvelope full)}
 
 play :: Int -> Instrument -> [Event] -> Int -> IO (Either RenderError [Float])
 play rate patch events frames = do
-    let music = Music [Channel patch Nothing] [] events (MusicBus Nothing Nothing Nothing 1 1)
+    let music = Music [seat patch Nothing] [] events (MusicBus Nothing Nothing Nothing 1 1)
     render (RenderSettings rate 4 1 7) music (Effects [] [] 1) [frames]
         >>= traverse (audioSamples . renderedAudio)
 

@@ -10,6 +10,7 @@ module Akous.TomlFile
     , Reader
     , section
     , fieldIn
+    , keyName
     , obey
     , optional
     , required
