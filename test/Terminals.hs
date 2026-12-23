@@ -21,6 +21,7 @@ import System.FilePath ((</>))
 import System.IO
 import System.Posix.IO (closeFd, dup, fdToHandle)
 import System.Posix.Signals
+import System.Posix.Signals.Exts (windowChange)
 import System.Posix.Terminal (openPseudoTerminal)
 import System.Process
 import System.Timeout (timeout)
@@ -38,6 +39,7 @@ data Session = Session
     , settings :: IO String
     -- ^ Those of the terminal now.
     , settingsBefore :: String
+    , resize :: (Int, Int) -> IO ()
     }
 
 -- | Run the player with these arguments, in a terminal of a size and of a kind.
@@ -50,7 +52,8 @@ playingIn directory kind (width, height) arguments action =
         hSetBinaryMode outside True >> hSetBuffering outside NoBuffering
         let inside = dup side >>= fdToHandle
             stty what = inside >>= \input -> readCreateProcessIn input (proc "stty" what)
-        _ <- stty ["rows", show height, "cols", show width]
+            sized (columns, lines') = void (stty ["rows", show lines', "cols", show columns])
+        sized (width, height)
         before <- stty ["-g"]
         output <- newIORef Bytes.empty
         environment <- filter ((`notElem` ["TERM", "COLORTERM"]) . fst) <$> getEnvironment
@@ -61,7 +64,10 @@ playingIn directory kind (width, height) arguments action =
             bracket (createProcess (proc "akous" ("play" : "--silent" : arguments)) {cwd = directory, close_fds = True, env = Just (("TERM", kind) : environment), std_in = UseHandle input, std_out = UseHandle normal, std_err = UseHandle errors})
                 (\(_, _, _, process) -> stopped process) $ \(_, _, _, process) -> do
                     start <- newIORef 0
-                    action (Session outside output start process (withoutPending <$> stty ["-g"]) (withoutPending before))
+                    action (Session outside output start process (withoutPending <$> stty ["-g"]) (withoutPending before) (\new -> do
+                        sized new
+                        -- The system tells only the programs that the terminal belongs to.
+                        getPid process >>= mapM_ (signalProcess windowChange)))
   where
     reading outside output = forever $ Bytes.hGetSome outside 65536 >>= \new ->
         if Bytes.null new then threadDelay 10000 else atomicModifyIORef' output (\old -> (old <> new, ()))
@@ -229,6 +235,19 @@ spec = do
         send session " \rjq"
         ends session ExitSuccess
 
+    it "shows the whole error in an instrument whose path is longer than the terminal is wide" $ inFolder $ \folder -> do
+        putTrack folder "One" 60
+        let long = concat (replicate 6 "drones-and-basses-")
+        put (folder </> long ++ ".toml") ["level = 0.5"]
+        put (folder </> "Bad.toml") ["score = 'One.mid'", "[channels]", "1 = { instrument = '" ++ long ++ ".toml' }"]
+        forM_ [(80, 24), (40, 12)] $ \size -> playingIn (Just folder) "xterm-256color" size ["."] $ \session -> do
+            sees session "› Bad"
+            send session "\r"
+            -- The end of the reason, after a path that takes several lines.
+            sees session "[[sample]]"
+            send session "q"
+            ends session ExitSuccess
+
     it "works in a terminal of any size" $ inFolder $ \folder -> do
         putTrack folder "One" 60
         forM_ [(0, 0), (1, 1), (2, 2), (7, 3), (500, 2), (3, 90)] $ \size -> playing "xterm-256color" size [folder] $ \session -> do
@@ -237,6 +256,20 @@ spec = do
             send session "\rjj--F"
             threadDelay 200000
             getProcessExitCode (player session) `shouldReturn` Nothing
+            send session "q"
+            ends session ExitSuccess
+
+    it "knows the size of its terminal, also after a change, so that a long text can be read to its end" $ inFolder $ \folder -> do
+        putTrack folder "One" 60
+        whole <- Text.readFile (folder </> "One.toml")
+        Text.writeFile (folder </> "One.toml") (Text.pack ("about = \"\"\"" ++ unlines ["Line " ++ show n ++ "." | n <- [1 .. 40 :: Int]] ++ "\"\"\"\n") <> whole)
+        forM_ [((80, 24), Nothing), ((80, 60), Just (40, 12))] $ \(size, later) -> playing "xterm-256color" size [folder] $ \session -> do
+            sees session "› One"
+            send session "l" >> sees session "Line 1."
+            forM_ later $ \new -> do
+                resize session new
+                sees session "Repeat off"
+            send session (replicate 60 'j') >> sees session "Line 40."
             send session "q"
             ends session ExitSuccess
 

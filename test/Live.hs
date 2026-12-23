@@ -1,6 +1,6 @@
 -- | Playing live, as a game does it. No test here opens a sound card or looks for one.
 -- Most of them are the audio thread themselves, so that they decide when it does what.
-module Live (spec) where
+module Live (spec, countMaterial, eventually) where
 
 import Akous
 import Akous.Engine (Cards, Engine, Performance, Report (..), carriedOut, createPerformance, destroyPerformance, renderEngine, report)

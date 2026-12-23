@@ -10,7 +10,8 @@ module Playing
     ) where
 
 import Akous
-import Brick (App (..), BrickEvent (..), EventM, customMain, get, halt, neverShowCursor, put)
+import Akous.Request (preparedName)
+import Brick (App (..), BrickEvent (..), EventM, customMain, get, getVtyHandle, halt, neverShowCursor, put)
 import Brick.BChan (newBChan, writeBChan)
 import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
@@ -19,6 +20,7 @@ import Control.Exception
 import Control.Monad (foldM, forever, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Maybe (fromMaybe)
+import Data.Unique (Unique)
 import qualified Graphics.Vty as Vty
 import Graphics.Vty.CrossPlatform (mkVty)
 import Player hiding (Event)
@@ -47,25 +49,26 @@ playFolder output place = do
     isTerminal side = hIsTerminalDevice side `catch` \problem -> False <$ evaluate (problem :: IOException)
 
 data Message
-    = Happened (Player.Event Prepared)
+    = Happened (Player.Event Unique Prepared)
     | Time (MVar ())
     -- ^ For a regular look at the status, to be filled after it.
 
-app :: Akous -> (Player.Event Prepared -> IO ()) -> App (Player Prepared) Message Name
+app :: Akous -> (Player.Event Unique Prepared -> IO ()) -> App (Player Unique Prepared) Message Name
 app akous tell = App
     { appDraw = \player -> [draw player]
     , appChooseCursor = neverShowCursor
     , appHandleEvent = \event -> case event of
         VtyEvent (Vty.EvKey key modifiers) -> mapM_ (happened . Pressed) (keyFor key modifiers)
         AppEvent (Happened event') -> happened event'
+        VtyEvent (Vty.EvResize width height) -> happened (Resized (width, height))
         AppEvent (Time looked) -> regularLook >> liftIO (putMVar looked ())
         _ -> pure ()
-    , appStartEvent = regularLook
+    , appStartEvent = getVtyHandle >>= liftIO . Vty.displayBounds . Vty.outputIface >>= happened . Resized >> regularLook
     , appAttrMap = const colours
     }
   where
     regularLook = liftIO (look akous) >>= happened . Looked Regular
-    happened :: Player.Event Prepared -> EventM Name (Player Prepared) ()
+    happened :: Player.Event Unique Prepared -> EventM Name (Player Unique Prepared) ()
     happened event = do
         (player, goesOn) <- get >>= \player -> liftIO (follow akous background player event)
         put player
@@ -74,7 +77,7 @@ app akous tell = App
 
 -- | Tell the player what has happened, and do what it decides, with all that follows at once
 -- from that. Gives 'False' if it is over then.
-follow :: Akous -> (FilePath -> IO ()) -> Player Prepared -> Player.Event Prepared -> IO (Player Prepared, Bool)
+follow :: Akous -> (FilePath -> IO ()) -> Player Unique Prepared -> Player.Event Unique Prepared -> IO (Player Unique Prepared, Bool)
 follow akous background = go
   where
     go player event = let (next, actions) = step player event in foldM act (next, True) actions
@@ -92,13 +95,17 @@ follow akous background = go
         Seek seconds -> seek akous seconds
         SetLevel level -> setMusicLevel akous (fromIntegral level / 100)
 
-look :: Akous -> IO (Seen Prepared)
+look :: Akous -> IO (Seen Unique Prepared)
 look akous = do
     Status track music position total level problems <- status akous
-    pure (Seen track music position total level problems)
+    pure (Seen (named <$> track) music position total level problems)
+
+-- | A track with the name that no other has. It is worked out at once, or it would hold the track.
+named :: Prepared -> (Unique, Prepared)
+named track = let !name = preparedName track in (name, track)
 
 -- | Load and prepare a track. Whatever goes wrong is what happened then, on one line.
-loadFile :: Akous -> FilePath -> IO (Player.Event Prepared)
+loadFile :: Akous -> FilePath -> IO (Player.Event Unique Prepared)
 loadFile akous path = either (\problem -> Failed path (oneLine problem)) id <$> try loaded
   where
     loaded = loadTrack path >>= either throwIO ready
@@ -110,7 +117,7 @@ loadFile akous path = either (\problem -> Failed path (oneLine problem)) id <$> 
             names <- evaluate (force (map (nameless . takeFileName) (trackInstruments track)))
             about <- evaluate (force (trackAbout track))
             seconds <- evaluate (preparedSeconds prepared)
-            pure (Ready path (Known title seconds names about) prepared)
+            pure (Ready path (Known title seconds names about) (named prepared))
     nameless file = fromMaybe file (stripExtension "toml" file)
 
 oneLine :: SomeException -> String

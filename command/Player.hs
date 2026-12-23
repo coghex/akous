@@ -1,5 +1,9 @@
+{-# LANGUAGE StrictData #-}
 -- | What the player does, apart from the terminal and from the sound. 'step' takes one thing
 -- that has happened and decides everything that follows from it.
+--
+-- The data is strict, because what is not worked out yet can hold the recordings of a track
+-- that is not needed any more.
 module Player
     ( Player (..)
     , Pane (..)
@@ -8,6 +12,7 @@ module Player
     , Notice (..)
     , Known (..)
     , Loaded (..)
+    , Played (..)
     , Seen (..)
     , begin
     -- * What happens, and what is to be done
@@ -23,23 +28,28 @@ module Player
     , rows
     , details
     , highlighted
+    , detailLines
+    , readFrom
+    , detailRoom
     , statusLine
+    , statusLines
     , timeline
     , timeLabel
     ) where
 
 import Akous (Accepted (..), LoadError, MusicState (..))
 import Control.Exception (displayException)
-import Data.Foldable (find)
 import Data.List (intercalate, stripPrefix)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import qualified Data.Set as Set
+import Layout (clean, cut, detailPane, wrap)
 import System.FilePath (addTrailingPathSeparator)
 import TrackList (Entry (..), Listed (..))
 
--- | The player, given what a track is once it can be played. Tracks go by their paths.
-data Player prepared = Player
+-- | The player, given what a track is once it can be played, and a name that tells one such
+-- track from another without holding its recordings. In the list, tracks go by their paths.
+data Player name prepared = Player
     { folder :: FilePath
     , entries :: [Entry]
     , opened :: Set.Set FilePath
@@ -51,16 +61,22 @@ data Player prepared = Player
     , inspected :: Maybe Listed
     , field :: Field
     -- ^ The highlighted detail. It may not be known now, see 'highlighted'.
+    , movedTo :: Int
+    -- ^ The first line of it that is shown, if it is taller than its pane, see 'readFrom'.
+    , size :: (Int, Int)
+    -- ^ The columns and rows of the terminal.
     , levels :: Map.Map FilePath Int
     -- ^ In percent, where it is not 100.
     , known :: Map.Map FilePath Known
     , loading :: Loading
     , notice :: Maybe Notice
     , repeating :: Bool
-    , seen :: Seen prepared
-    , played :: [Loaded prepared]
-    -- ^ The current track first, and then those that can become it again, because the
-    -- later ones may still fail. No other is kept, for each holds its recordings.
+    , seen :: Seen name prepared
+    -- ^ This holds the only track that the player keeps. One that can become the current one
+    -- again, because a later 'Play' may still fail, is kept by the 'Akous.Akous', and comes
+    -- back with 'Looked'.
+    , played :: Map.Map name Played
+    -- ^ The paths and titles of all whose 'Play' was accepted.
     } deriving (Eq, Show)
 
 data Pane = Tracks | Details deriving (Eq, Show, Enum, Bounded)
@@ -93,15 +109,18 @@ data Known = Known
     } deriving (Eq, Show)
 
 -- | A track that can be played, with the title that it was loaded with.
-data Loaded prepared = Loaded
-    { loadedTrack :: prepared
+data Loaded name prepared = Loaded
+    { loadedName :: name
+    , loadedTrack :: prepared
     , loadedPath :: FilePath
     , loadedTitle :: String
     } deriving (Eq, Show)
 
+data Played = Played FilePath String deriving (Eq, Show)
+
 -- | What 'Akous.status' gives.
-data Seen prepared = Seen
-    { seenTrack :: Maybe prepared
+data Seen name prepared = Seen
+    { seenTrack :: Maybe (name, prepared)
     , seenMusic :: MusicState
     , seenPosition :: Double
     , seenLength :: Double
@@ -110,11 +129,11 @@ data Seen prepared = Seen
     } deriving (Eq, Show)
 
 -- | The player at its start, given a folder and what 'TrackList.listTracks' found in it.
-begin :: FilePath -> ([Entry], [LoadError]) -> Player prepared
+begin :: FilePath -> ([Entry], [LoadError]) -> Player name prepared
 begin place (found, problems) = Player
-    { folder = place, entries = found, opened = Set.empty, row = 0, pane = Tracks, inspected = Nothing, field = Title
+    { folder = place, entries = found, opened = Set.empty, row = 0, pane = Tracks, inspected = Nothing, field = Title, movedTo = 0, size = (80, 24)
     , levels = Map.empty, known = Map.empty, loading = Idle, notice = first, repeating = False
-    , seen = Seen Nothing Stopped 0 0 1 [], played = [] }
+    , seen = Seen Nothing Stopped 0 0 1 [], played = Map.empty }
   where
     first = case problems of
         [] | null found -> Just (Problem ("No tracks found in " ++ place))
@@ -122,14 +141,16 @@ begin place (found, problems) = Player
         [problem] -> Just (Problem (displayException problem))
         problem : more -> Just (Problem (displayException problem ++ " (and " ++ show (length more) ++ " more)"))
 
-data Event prepared
+data Event name prepared
     = Pressed Key
-    | Ready FilePath Known prepared
+    | Resized (Int, Int)
+    -- ^ The terminal has this many columns and rows, now or from the start.
+    | Ready FilePath Known (name, prepared)
     -- ^ The track that was being loaded can be played.
     | Failed FilePath String
     -- ^ It cannot, for this reason.
-    | Looked Look (Seen prepared)
-    | Answered (Request prepared) Accepted
+    | Looked Look (Seen name prepared)
+    | Answered (Request name prepared) Accepted
     deriving (Eq, Show)
 
 data Key
@@ -140,18 +161,18 @@ data Key
 -- second, or because a request was accepted.
 data Look = Regular | AfterRequest deriving (Eq, Show)
 
-data Action prepared
+data Action name prepared
     = Load FilePath
     -- ^ In the background. 'Ready' or 'Failed' follows some time later.
-    | Ask (Request prepared)
+    | Ask (Request name prepared)
     -- ^ 'Answered' follows before anything else.
     | LookAgain
     -- ^ 'Looked' 'AfterRequest' follows before anything else.
     | Quit
     deriving (Eq, Show)
 
-data Request prepared
-    = Play Reason (Loaded prepared)
+data Request name prepared
+    = Play Reason (Loaded name prepared)
     | Pause
     | Resume
     | Stop
@@ -163,11 +184,12 @@ data Request prepared
 data Reason = Chosen | Repeated deriving (Eq, Show)
 
 -- | What the player is after something has happened, and what is to be done, in this order.
-step :: Eq prepared => Player prepared -> Event prepared -> (Player prepared, [Action prepared])
+step :: Ord name => Player name prepared -> Event name prepared -> (Player name prepared, [Action name prepared])
 step player event = case event of
     Pressed key -> press key player
-    Ready path facts track -> case loading player of
-        Wanted -> (learnt {loading = Idle, notice = withoutLoading (notice player)}, [Ask (Play Chosen (Loaded track path (knownTitle facts)))])
+    Resized now -> (player {size = now}, [])
+    Ready path facts (name, track) -> case loading player of
+        Wanted -> (learnt {loading = Idle, notice = withoutLoading (notice player)}, [Ask (Play Chosen (Loaded name track path (knownTitle facts)))])
         _ -> loadNext learnt
       where learnt = player {known = Map.insert path facts (known player)}
     Failed _ problem -> case loading player of
@@ -176,15 +198,15 @@ step player event = case event of
     Looked look now -> (noted, relevel noted ++
         [ Ask (Play Repeated track)
         | look == Regular, repeating player, seenMusic now == Finished, seenLength now > 0, Just track <- [current noted] ])
-      where noted = player {seen = now, played = stillNeeded look (seen player) now (played player)}
+      where noted = player {seen = now}
     Answered request Accepted -> (,) (case request of
-        Play _ track | (loadedTrack <$> listToMaybe (played player)) /= Just (loadedTrack track) -> player {played = track : played player}
+        Play _ track -> player {played = Map.insert (loadedName track) (Played (loadedPath track) (loadedTitle track)) (played player)}
         _ -> player) [LookAgain]
     Answered request Refused -> case request of
         -- Both are asked for again after another look.
         SetLevel _ -> (player, [])
         Play Repeated _ -> (player, [])
-        Play Chosen track -> refused ("Playing " ++ loadedTitle track)
+        Play Chosen (Loaded _ _ _ title) -> refused ("Playing " ++ title)
         Pause -> refused "Pausing"
         Resume -> refused "Going on"
         Stop -> refused "Stopping"
@@ -195,36 +217,23 @@ step player event = case event of
         Just (NowLoading _) -> Nothing
         _ -> shown
 
--- | Of the tracks whose 'Play' was accepted, the latest first: the current one, and those
--- that can become it again. Later ones than the current one have failed for good. Earlier
--- ones cannot come back once the current one is known to have started, because
---
--- * its position has changed since the last look, though nothing was asked for in between
---   (a regular look is never the first after a request). Until it has started, a 'Play'
---   has the position that the requests give it.
--- * or it has no length, for then it needs no memory.
-stillNeeded :: Eq prepared => Look -> Seen prepared -> Seen prepared -> [Loaded prepared] -> [Loaded prepared]
-stillNeeded look before now tracks = case seenTrack now of
-    Nothing -> []
-    Just track -> (if started then take 1 else id) (dropWhile ((/= track) . loadedTrack) tracks)
-  where
-    started = seenLength now == 0
-        || (look == Regular && seenTrack before == seenTrack now && seenPosition before /= seenPosition now)
-
 -- | The track that the status names.
-current :: Eq prepared => Player prepared -> Maybe (Loaded prepared)
-current player = seenTrack (seen player) >>= \track -> find ((== track) . loadedTrack) (played player)
+current :: Ord name => Player name prepared -> Maybe (Loaded name prepared)
+current player = do
+    (name, track) <- seenTrack (seen player)
+    Played path title <- Map.lookup name (played player)
+    pure (Loaded name track path title)
 
-levelOf :: FilePath -> Player prepared -> Int
+levelOf :: FilePath -> Player name prepared -> Int
 levelOf path = Map.findWithDefault 100 path . levels
 
 -- | Ask for the level of the current track, if another was asked for last.
-relevel :: Eq prepared => Player prepared -> [Action prepared]
+relevel :: Ord name => Player name prepared -> [Action name prepared]
 relevel player =
     [ Ask (SetLevel level) | Just track <- [current player], let level = levelOf (loadedPath track) player
                            , fromIntegral level / 100 /= seenLevel (seen player) ]
 
-press :: Eq prepared => Key -> Player prepared -> (Player prepared, [Action prepared])
+press :: Ord name => Key -> Player name prepared -> (Player name prepared, [Action name prepared])
 press key player = case key of
     Down -> (move 1, [])
     Up -> (move (-1), [])
@@ -257,10 +266,19 @@ press key player = case key of
     chosen = listToMaybe (drop (row player) (rows player))
     move by = case pane player of
         Tracks -> player {row = within (length (rows player)) (row player + by)}
-        Details -> player {field = fields !! within (length fields) (length (takeWhile (/= highlighted player) fields) + by)}
+        Details
+            -- Within a detail that is taller than the pane, and then on to the next one.
+            | inside == within (hidden (highlighted player) + 1) inside -> player {movedTo = inside}
+            | next == highlighted player -> player
+            | otherwise -> player {field = next, movedTo = if by < 0 then hidden next else 0}
+      where
+        inside = readFrom room player + by
+        next = fields !! within (length fields) (length (takeWhile (/= highlighted player) fields) + by)
     fields = map fst (details player)
+    room = detailRoom player
+    hidden = hiddenLines room player
     within count = max 0 . min (count - 1)
-    inspect track on = on {inspected = Just track, field = Title, pane = Details}
+    inspect track on = on {inspected = Just track, field = Title, movedTo = 0, pane = Details}
 
     -- For the keys that give up a track that would be played, and then act on the current one.
     transport act
@@ -271,9 +289,9 @@ press key player = case key of
     wanted state = state `notElem` [Idle, Unwanted Nothing]
     playAgain calm = case current calm of
         Just track -> (calm, [Ask (Play Chosen track)])
-        Nothing -> case (inspected calm, chosen) of
-            (Just track, _) -> load track calm
-            (Nothing, Just (TrackRow _ track)) -> load track (inspect track calm)
+        Nothing -> case (pane calm, inspected calm, chosen) of
+            (Details, Just track, _) -> load track calm
+            (Tracks, _, Just (TrackRow _ track)) -> load track (inspect track calm)
             _ -> (calm, [])
     seekBy seconds = [Ask (Seek (seenPosition (seen player) + seconds)) | isJust (current player)]
 
@@ -285,7 +303,7 @@ press key player = case key of
         _ -> (player, [])
 
 -- | Load a track to play it, as soon as nothing else is being loaded.
-load :: Listed -> Player prepared -> (Player prepared, [Action prepared])
+load :: Listed -> Player name prepared -> (Player name prepared, [Action name prepared])
 load track player = case loading player of
     Idle -> (shown {loading = Wanted}, [Load (listedPath track)])
     _ -> (shown {loading = Unwanted (Just (listedPath track))}, [])
@@ -293,7 +311,7 @@ load track player = case loading player of
     shown = player {notice = Just (NowLoading (titleOf player track))}
 
 -- | After one that is not wanted.
-loadNext :: Player prepared -> (Player prepared, [Action prepared])
+loadNext :: Player name prepared -> (Player name prepared, [Action name prepared])
 loadNext player = case loading player of
     Unwanted (Just path) -> (player {loading = Wanted}, [Load path])
     _ -> (player {loading = Idle}, [])
@@ -306,7 +324,7 @@ data Row
     deriving (Eq, Show)
 
 -- | The list of tracks as it is open now.
-rows :: Player prepared -> [Row]
+rows :: Player name prepared -> [Row]
 rows player = concatMap shown (entries player)
   where
     shown (Track track) = [TrackRow False (titled track)]
@@ -316,11 +334,11 @@ rows player = concatMap shown (entries player)
     titled track = track {listedName = titleOf player track}
 
 -- | The title since the track was last loaded, or else that in the list.
-titleOf :: Player prepared -> Listed -> String
+titleOf :: Player name prepared -> Listed -> String
 titleOf player track = maybe (listedName track) knownTitle (Map.lookup (listedPath track) (known player))
 
 -- | What is known of the track that is looked at.
-details :: Player prepared -> [(Field, String)]
+details :: Player name prepared -> [(Field, String)]
 details player = case inspected player of
     Nothing -> []
     Just track ->
@@ -334,10 +352,37 @@ details player = case inspected player of
         found = Map.lookup path (known player)
 
 -- | The highlighted detail, or the one before it if that is not known now.
-highlighted :: Player prepared -> Field
+highlighted :: Player name prepared -> Field
 highlighted player = foldl' (\_ next -> next) Title (takeWhile (<= field player) (map fst (details player)))
 
-statusLine :: Eq prepared => Player prepared -> String
+-- | The width of a detail and how many of its lines can be seen, as the player knows them.
+detailRoom :: Ord name => Player name prepared -> (Int, Int)
+detailRoom player = detailPane (size player) (length (statusLines player))
+
+-- | How many lines of a detail there is no room for.
+hiddenLines :: (Int, Int) -> Player name prepared -> Field -> Int
+hiddenLines (width, room) player name =
+    max 0 (maybe 0 (length . detailLines width name) (lookup name (details player)) - room)
+
+-- | The first line of the highlighted detail that is shown, given its width and the lines that
+-- can be seen.
+readFrom :: (Int, Int) -> Player name prepared -> Int
+readFrom room player = min (movedTo player) (hiddenLines room player (highlighted player))
+
+-- | A detail with its name, as lines of a width.
+detailLines :: Int -> Field -> String -> [String]
+detailLines width name value = wrap width (show name ++ "  " ++ intercalate "\n" (map clean (lines value)))
+
+-- | The status line and then the problems, at the width of the terminal. A notice and a problem
+-- have as many lines as they need. The state has one, with a title that can be cut off.
+statusLines :: Ord name => Player name prepared -> [String]
+statusLines player = status ++ concatMap wrapped (seenProblems (seen player))
+  where
+    status = if isJust (notice player) then wrapped (statusLine player) else [cut width (clean (statusLine player))]
+    wrapped = wrap width . clean
+    width = fst (size player)
+
+statusLine :: Ord name => Player name prepared -> String
 statusLine player = start ++ "  ·  Repeat " ++ (if repeating player then "on" else "off")
   where
     start = case notice player of
@@ -347,7 +392,7 @@ statusLine player = start ++ "  ·  Repeat " ++ (if repeating player then "on" e
 
 -- | The time that has passed, the share of the whole and the time that is left. There are
 -- none without a current track.
-timeline :: Player prepared -> Maybe (String, Double, String)
+timeline :: Player name prepared -> Maybe (String, Double, String)
 timeline player = case seenTrack now of
     Nothing -> Nothing
     Just _ -> Just

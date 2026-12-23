@@ -15,6 +15,7 @@ import Graphics.Text.Width (safeWcswidth, safeWcwidth)
 import qualified Graphics.Vty as Vty
 import Graphics.Vty.PictureToSpans (displayOpsForPic)
 import Graphics.Vty.Span (SpanOp (..))
+import Layout (wrap)
 import Player
 import Players (player, tracksOf)
 import Screen
@@ -22,7 +23,7 @@ import Test.Hspec
 import TrackList (Entry (..), Listed (..))
 
 -- | What a terminal of a size shows: each row, with the look of each character.
-shot :: (Int, Int) -> Player Int -> [[(Char, Vty.Attr)]]
+shot :: (Int, Int) -> Player Int Int -> [[(Char, Vty.Attr)]]
 shot size state = map (concatMap cells . toList) (toList (displayOpsForPic picture size))
   where
     picture = renderWidget (Just colours) [draw state] size
@@ -31,7 +32,7 @@ shot size state = map (concatMap cells . toList) (toList (displayOpsForPic pictu
         Skip count -> replicate count (' ', Vty.defAttr)
         RowEnd count -> replicate count (' ', Vty.defAttr)
 
-rowsOf :: (Int, Int) -> Player Int -> [String]
+rowsOf :: (Int, Int) -> Player Int Int -> [String]
 rowsOf size = map (map fst) . shot size
 
 keysAtMost :: [String]
@@ -40,20 +41,20 @@ keysAtMost =
     , "Space Play/Pause   s Stop   r/F −/+10s   p Restart   R Repeat"
     , "−/+ Level   q Quit" ]
 
-press :: [Key] -> Player Int -> Player Int
+press :: [Key] -> Player Int Int -> Player Int Int
 press keys state = foldl' (\now key -> fst (step now (Pressed key))) state keys
 
 -- The one in the design, with its two entries.
-sample :: Player Int
+sample :: Player Int Int
 sample = (press [Open, Down] (player songs))
     { known = Map.fromList [("music/first-wall/first-wall.toml", Known "First wall" 125.4 ["drone", "kit"] Nothing)]
-    , played = [Loaded 1 "music/first-wall/first-wall.toml" "First wall"]
-    , seen = Seen (Just 1) Playing 42.3 125.4 1 [] }
+    , played = Map.fromList [(1, Played "music/first-wall/first-wall.toml" "First wall")]
+    , seen = Seen (Just (1, 1)) Playing 42.3 125.4 1 [] }
   where
     songs = [ Track (Listed "First wall" "music/first-wall/first-wall.toml" Nothing)
             , Heading "Caves" "music/caves" [Listed "One" "music/caves/1.toml" Nothing, Listed "Two" "music/caves/2.toml" Nothing] ]
 
-many :: Player Int
+many :: Player Int Int
 many = (player (Heading "Open" "music/o" [Listed ("In " ++ show n) ("music/o/" ++ show n) Nothing | n <- [1 .. 30 :: Int]] : tracksOf ["Track " ++ show n | n <- [1 .. 30 :: Int]]))
     { opened = Set.singleton "music/o" }
 
@@ -129,13 +130,38 @@ spec = do
               where
                 (panes, below) = splitAt paneHeight found
                 paneHeight = height - length expected
-                expected = take (height - 5) ([statusLine state] ++ listed ++ [timeRow] ++ expectedKeys width)
+                state' = if isJust (notice state) then wrap width (statusLine state) else [statusLine state]
+                expected = take (height - 5) (state' ++ concatMap (wrap width) listed ++ [timeRow] ++ expectedKeys width)
                 -- Its bar is tested apart.
                 timeRow = case timeline state of
                     Nothing -> ""
                     Just (passed, share, left) -> let room = max 0 (width - 14); done = floor (share * fromIntegral room)
                         in passed ++ replicate (7 - length passed) ' ' ++ replicate done '█' ++ replicate (room - done) '░' ++ replicate (7 - length left) ' ' ++ left
         take 3 wrong `shouldBe` []
+
+    it "wraps a notice and the problems, and cuts nothing off while the panes have more than 5 rows" $ do
+        let long = concat (replicate 9 "drones-and-basses/") ++ "low-drone.toml"
+            reason = "music/first-wall.toml: channels.1.instrument: " ++ long ++ ": oscillator.1.waveform: must be \"sine\", \"saw\" or \"square\" (found \"sign\")"
+            card = "the sound card cannot be used: " ++ unwords (replicate 12 "no such device")
+            state = sample {notice = Just (Problem reason), seen = (seen sample) {seenProblems = [card, "no memory"]}}
+            solid = filter (/= ' ')
+            text = solid (reason ++ "  ·  Repeat off" ++ card ++ "no memory")
+            faults size = concat
+                [ ["cut off at " ++ show size | not (text `isPrefixOf` found), length panes > 5 || not (found `isPrefixOf` text)]
+                , ["too low at " ++ show size | snd size >= 5, length panes < 5], ["rows at " ++ show size | length shown /= snd size] ]
+              where
+                shown = rowsOf size state
+                (panes, below) = splitAt (1 + length (takeWhile ((/= "╰") . take 1) shown)) shown
+                found = solid (concat below)
+        length long `shouldSatisfy` (> 160)
+        take 3 (concat [faults (width, height) | width <- [1 .. 100], height <- [2 .. 60]]) `shouldBe` []
+        -- At 40 by 12 there are 7 lines for it, and the panes keep their 5.
+        map trimmed (drop 5 (rowsOf (40, 12) state {notice = Just (Problem ("first-wall.toml: " ++ take 90 long ++ ": level: is required")), seen = seen sample}))
+            `shouldBe` [ "first-wall.toml:", "drones-and-basses/drones-and-basses/dron", "es-and-basses/drones-and-basses/drones-a", "nd-basses/: level: is required  ·", "Repeat off"
+                       , "0:42   ████████░░░░░░░░░░░░░░░░░░  −1:24", "↑↓/j/k Move   ←/h Back   →/l Open" ]
+        -- A long title is still cut off, for it is in the details.
+        let titled = sample {played = Map.fromList [(1, Played "x" long)]}
+        map trimmed (drop 18 (rowsOf (80, 24) titled)) `shouldSatisfy` ((== 6) . length)
 
     it "scrolls to keep the highlighted row in sight, both ways" $ do
         let at' count = rowsOf (80, 24) (press (replicate count Down) many)
@@ -147,6 +173,23 @@ spec = do
                     TrackRow _ track -> listedName track
             map (isInfixOf (name ++ " ")) (marked (at' count)) `shouldBe` [True]
         take 2 (drop 1 (at' 60)) `shouldSatisfy` all ("│  Track " `isPrefixOf`)
+
+    it "shows every line of a detail that is taller than its pane, and the last one at the end" $ do
+        let about = unlines ["Line " ++ show n ++ "." | n <- [1 .. 30 :: Int]]
+            state0 = press [Open] (player [Track (Listed "Wall" "music/wall.toml" (Just about))])
+        forM_ [(width, height) | width <- [30, 40, 80, 200], height <- [6, 8, 9, 12, 24, 40]] $ \size -> do
+            let states = take 60 (iterate (press [Down]) (fst (step state0 (Resized size))))
+                shown = map (unlines . rowsOf size) states
+                unseen screens = [n | n <- [1 .. 30 :: Int], not (any (("Line " ++ show n ++ ".") `isInfixOf`) screens)]
+            (size, unseen shown) `shouldBe` (size, [])
+            (size, "Line 30." `isInfixOf` last shown) `shouldBe` (size, True)
+            -- The highlighted part is what was moved to, and fills the pane.
+            let cells = concat [take 1 [look | (char, look) <- drop (fst size * 2 `div` 5 + 1) r, char == 'L'] | r <- shot size (last states), "Line " `isInfixOf` map fst r]
+            map Vty.attrStyle cells `shouldBe` map (const (Vty.SetTo Vty.bold)) cells
+        -- No size fails while it is read.
+        forM_ [(width, height) | width <- [1 .. 12], height <- [1 .. 12]] $ \size -> do
+            let state = foldl' (\now key -> fst (step now key)) state0 (Resized size : map Pressed (replicate 40 Down ++ [Up]))
+            map length (map (rowsOf size) [state]) `shouldBe` [snd size]
 
     it "has a cyan frame around the pane in use, and marks its row" $ do
         let looks state = (corner 0, corner 32, markOf 1, markOf 33)
@@ -194,10 +237,10 @@ spec = do
     it "lets nothing through that could control the terminal" $ do
         let bad = "a\ESC[31m\r\n\t\0\DEL\x9b\&2J\x2028\x2029\xdcff\x202e\&b"
             state = (press [Open] (player [Heading bad "music/h" [], Track (Listed bad ("music/" ++ bad) (Just bad))])
-                {row = 1}) {notice = Just (Problem bad), seen = Seen (Just 1) Playing 0 5 1 [bad]}
+                {row = 1}) {notice = Just (Problem bad), seen = Seen (Just (1, 1)) Playing 0 5 1 [bad]}
             inside = press [Open] state
             loaded = inside {known = Map.fromList [("music/" ++ bad, Known bad 5 [bad, bad] (Just bad))]}
-        forM_ [state, inside, loaded, loaded {notice = Just (NowLoading bad)}, loaded {notice = Nothing, played = [Loaded 1 "x" bad]}] $ \shown -> do
+        forM_ [state, inside, loaded, loaded {notice = Just (NowLoading bad)}, loaded {notice = Nothing, played = Map.fromList [(1, Played "x" bad)]}] $ \shown -> do
             let found = rowsOf (120, 30) shown
             [char | char <- concat found, isControl char || char `elem` "\x2028\x2029\x202e" || safeWcwidth char < 1] `shouldBe` []
             map safeWcswidth found `shouldBe` replicate 30 120

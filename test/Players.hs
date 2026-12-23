@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -Wno-orphans #-}
 -- | What the player decides, without a terminal and without any sound. It plays on a
 -- stand-in for an 'Akous' here, whose requests are refused and fail when a test says so.
 module Players (spec, player, tracksOf) where
@@ -5,6 +6,7 @@ module Players (spec, player, tracksOf) where
 import Akous (Accepted (..), LoadError (..), MusicState (..))
 import Akous.LoadError (loadError)
 import Control.Monad
+import Data.Foldable (toList)
 import Data.IORef
 import qualified Data.Map.Strict as Map
 import Player
@@ -14,15 +16,15 @@ import TrackList (Entry (..), Listed (..))
 -- The stand-in. A track that can be played is a number here.
 
 data Stage = Stage
-    { now :: IORef (Player Int)
+    { now :: IORef (Player Int Int)
     , started :: IORef Now
     -- ^ The music without the requests that wait.
-    , waiting :: IORef [Request Int]
+    , waiting :: IORef [Request Int Int]
     , level :: IORef Double
     , memoryProblem, card :: IORef Bool
     , room :: IORef [Bool]
     -- ^ Whether each of the next requests is accepted. All later ones are.
-    , actions :: IORef [Action Int]
+    , actions :: IORef [Action Int Int]
     -- ^ Since a test last asked, the latest first.
     , loads :: IORef [FilePath]
     -- ^ All of them, the latest first.
@@ -39,11 +41,11 @@ onStage found action = do
     tick stage
     action stage
 
-player :: [Entry] -> Player Int
+player :: [Entry] -> Player Int Int
 player found = begin "music" (found, [])
 
 -- What a request does to the music, as the library says.
-doing :: Map.Map Int Double -> Now -> Request Int -> Now
+doing :: Map.Map Int Double -> Now -> Request Int Int -> Now
 doing known (Now track state position total) request = case request of
     Play _ new -> begun (Just (loadedTrack new)) (Map.findWithDefault 0 (loadedTrack new) known)
     Pause | state == Playing -> Now track Paused position total
@@ -57,15 +59,16 @@ doing known (Now track state position total) request = case request of
     _ -> Now track state position total
   where begun which whole = Now which (if whole == 0 then Finished else Playing) 0 whole
 
-statusOf :: Stage -> IO (Seen Int)
+statusOf :: Stage -> IO (Seen Int Int)
 statusOf stage = do
     Now track state position total <- foldl' <$> (doing <$> readIORef (lengths stage)) <*> readIORef (started stage) <*> readIORef (waiting stage)
     problems <- (\gone failed -> ["no sound card" | gone] ++ ["no memory" | failed]) <$> readIORef (card stage) <*> readIORef (memoryProblem stage)
     asked <- readIORef (level stage)
-    pure (Seen track state position total asked problems)
+    pure (Seen (two <$> track) state position total asked problems)
+  where two number = (number, number)
 
 -- Something happens, and all that follows from it.
-happens :: Stage -> Event Int -> IO ()
+happens :: Stage -> Event Int Int -> IO ()
 happens stage event = do
     (next, wanted) <- (`step` event) <$> readIORef (now stage)
     writeIORef (now stage) next
@@ -122,7 +125,7 @@ ready stage title seconds = do
     writeIORef (nextNumber stage) (number + 1)
     modifyIORef' (lengths stage) (Map.insert number seconds)
     path <- lastLoad stage
-    number <$ happens stage (Ready path (Known title seconds ["drone", "kit"] (Just ("On " ++ title))) number)
+    number <$ happens stage (Ready path (Known title seconds ["drone", "kit"] (Just ("On " ++ title))) (number, number))
 
 fails :: Stage -> String -> IO ()
 fails stage problem = lastLoad stage >>= \path -> happens stage (Failed path problem)
@@ -133,7 +136,7 @@ lastLoad stage = readIORef (loads stage) >>= \paths -> case paths of
     [] -> fail "Nothing is being loaded"
 
 -- What the player did since this was last asked, without its looks.
-did :: Stage -> [Action Int] -> Expectation
+did :: Stage -> [Action Int Int] -> Expectation
 did stage expected = do
     done <- reverse <$> readIORef (actions stage)
     writeIORef (actions stage) []
@@ -148,15 +151,18 @@ times stage expected = fmap (\(passed, _, left) -> (passed, left)) . timeline <$
 detail :: Stage -> Field -> IO (Maybe String)
 detail stage name = lookup name . details <$> readIORef (now stage)
 
--- The numbers of the tracks whose recordings the player keeps.
+deriving instance Foldable (Player name)
+deriving instance Foldable (Seen name)
+
+-- The numbers of all the tracks that the player holds, wherever in it that is.
 keeps :: Stage -> [Int] -> Expectation
-keeps stage expected = map loadedTrack . played <$> readIORef (now stage) `shouldReturn` expected
+keeps stage expected = toList <$> readIORef (now stage) `shouldReturn` expected
 
-playing :: Int -> String -> Action Int
-playing number title = Ask (Play Chosen (Loaded number (pathOf title) title))
+playing :: Int -> String -> Action Int Int
+playing number title = Ask (Play Chosen (Loaded number number (pathOf title) title))
 
-again :: Int -> String -> Action Int
-again number title = Ask (Play Repeated (Loaded number (pathOf title) title))
+again :: Int -> String -> Action Int Int
+again number title = Ask (Play Repeated (Loaded number number (pathOf title) title))
 
 pathOf :: String -> FilePath
 pathOf title = "music/" ++ take 1 title ++ ".toml"
@@ -238,7 +244,7 @@ spec = do
 
         it "begins with the first problem, and how many more there are" $ do
             let bad file = loadError file "is bad"
-                start problems = statusLine (begin "music" (abc, problems) :: Player Int)
+                start problems = statusLine (begin "music" (abc, problems) :: Player Int Int)
             start [] `shouldBe` "Stopped  ·  Repeat off"
             start [bad "a"] `shouldBe` "a: is bad  ·  Repeat off"
             start [bad "a", bad "b", (bad "c") {loadErrorLine = Just 3}] `shouldBe` "a: is bad (and 2 more)  ·  Repeat off"
@@ -280,6 +286,7 @@ spec = do
                         found <- reverse <$> readIORef (actions stage)
                         (key, filter (/= LookAgain) found) `shouldBe` (key, expected !! index)
                         state <- readIORef (now stage)
+                        let begins = not withCurrent && key `elem` [Space, Restart] && not (null (expected !! index))
                         (key, pane state, row state, highlighted state, repeating state) `shouldBe` case key of
                             Down | pane' == Tracks -> (key, Tracks, 2, Title, False)
                                  | otherwise -> (key, Details, 1, Level, False)
@@ -289,15 +296,16 @@ spec = do
                             Back -> (key, Tracks, 1, Title, False)
                             Browse -> (key, Tracks, 1, Title, False)
                             Repeat -> (key, pane', 1, Title, True)
+                            -- They show the track that they load, as Enter does.
+                            _ | begins -> (key, Details, 1, Title, False)
                             _ -> (key, pane', 1, Title, False)
                         -- Only on the Level of the details.
                         levels state `shouldBe` Map.empty
                         -- These give up what is being loaded.
-                        let begins = not withCurrent && key /= StopKey && not (null (expected !! index))
                         when (key `elem` [Space, StopKey, Restart]) $
                             loading state `shouldBe` (if loading before == Wanted then Unwanted Nothing else if begins then Wanted else Idle)
 
-        it "without a current track plays the one in the details, or the highlighted one with its details" $
+        it "without a current track plays the highlighted one, with its details" $
             forM_ [Space, Restart] $ \key -> onStage (tracksOf ["A", "B"] ++ [Heading "H" "music/h" []]) $ \stage -> do
                 press stage [Down, Down, key]
                 did stage []
@@ -306,8 +314,23 @@ spec = do
                 (\state -> (pane state, listedName <$> inspected state)) <$> readIORef (now stage) `shouldReturn` (Details, Just "B")
                 fails stage "broken"
                 press stage [Back, Up, key]
+                did stage [Load "music/A.toml"]
+                (\state -> (pane state, listedName <$> inspected state)) <$> readIORef (now stage) `shouldReturn` (Details, Just "A")
+
+        it "without a current track does not play one that was looked at before, once another is highlighted" $
+            forM_ [Space, Restart] $ \key -> onStage (tracksOf ["A", "B"] ++ [Heading "H" "music/h" []]) $ \stage -> do
+                -- The details are those of A all the time.
+                press stage [Open, Back, Down, Down, key]
+                did stage []
+                (\state -> (pane state, listedName <$> inspected state)) <$> readIORef (now stage) `shouldReturn` (Tracks, Just "A")
+                press stage [Up, key]
                 did stage [Load "music/B.toml"]
-                (\state -> (pane state, row state)) <$> readIORef (now stage) `shouldReturn` (Tracks, 0)
+                says stage "Loading B…"
+                -- In the details it is the track that they are of, whichever is highlighted.
+                fails stage "broken"
+                modifyIORef' (now stage) (\state -> state {row = 0})
+                press stage [key]
+                did stage [Load "music/B.toml"]
 
     describe "a level" $ do
         it "goes from 0 to 100 percent in steps of 5, and is heard at once if the track is the current one" $ withA $ \stage -> do
@@ -379,7 +402,7 @@ spec = do
             3 <- ready stage "B" 60
             carryOut stage [3]
             writeIORef (actions stage) []
-            happens stage (Looked Regular (Seen (Just 3) Playing 0 60 1 []))
+            happens stage (Looked Regular (Seen (Just (3, 3)) Playing 0 60 1 []))
             -- The look after the first request puts it right.
             did stage [Ask (SetLevel 95), Ask (SetLevel 100)]
             readIORef (level stage) `shouldReturn` 1
@@ -399,11 +422,11 @@ spec = do
             passes stage 3 >> tick stage
             times stage (Just ("0:08", "−0:52"))
             2 <- ready stage "Bee" 30
-            did stage [Load "music/B.toml", Ask (Play Chosen (Loaded 2 "music/B.toml" "Bee"))]
+            did stage [Load "music/B.toml", Ask (Play Chosen (Loaded 2 2 "music/B.toml" "Bee"))]
             says stage "Playing · Bee"
             times stage (Just ("0:00", "−0:30"))
             -- The keys act on it from then on.
-            press stage [Space, Restart] >> did stage [Ask Pause, Ask (Play Chosen (Loaded 2 "music/B.toml" "Bee"))]
+            press stage [Space, Restart] >> did stage [Ask Pause, Ask (Play Chosen (Loaded 2 2 "music/B.toml" "Bee"))]
 
         it "is of one track at a time, and only the last one that was chosen is played" $ onStage abc $ \stage -> do
             press stage [Enter, Back, Down, Enter]
@@ -416,7 +439,7 @@ spec = do
             -- B is never loaded.
             did stage [Load "music/C.toml"]
             2 <- ready stage "C" 60
-            did stage [Ask (Play Chosen (Loaded 2 "music/C.toml" "C"))]
+            did stage [Ask (Play Chosen (Loaded 2 2 "music/C.toml" "C"))]
             says stage "Playing · C"
             loading <$> readIORef (now stage) `shouldReturn` Idle
             keeps stage [2]
@@ -538,7 +561,7 @@ spec = do
             press stage [Enter]
             2 <- ready stage "B" 30
             says stage "Playing · B"
-            keeps stage [2, 1]
+            keeps stage [2]
             carryOut stage [2]
             passes stage 2 >> writeIORef (memoryProblem stage) True
             tick stage
@@ -578,7 +601,7 @@ spec = do
             3 <- ready stage "C" 40
             press stage [StopKey]
             says stage "Stopped · C"
-            keeps stage [3, 2, 1]
+            keeps stage [3]
             carryOut stage (3 : [2 | both])
             tick stage
             let (number, title) = if both then (1, "A") else (2, "B")
@@ -598,50 +621,25 @@ spec = do
             keeps stage []
             press stage [StopKey, Forward] >> did stage [Load "music/A.toml", playing 1 "A"]
 
-    describe "the recordings that are kept" $ do
-        it "are still there when a look finds another track, for that does not show that it has started" $ withA $ \stage -> do
-            press stage [Enter]
-            2 <- ready stage "B" 60
+    describe "the recordings that are kept" $
+        it "are only those of the current track, however short a time the others played" $ withA $ \stage -> do
+            -- No look ever sees one of these move.
+            forM_ (zip [2 .. 20] (cycle [[StopKey], [Space], [Space, StopKey], [Forward, StopKey], [StopKey, Forward, Space, StopKey], [Restart, StopKey], []])) $ \(number, keys) -> do
+                press stage [Enter]
+                found <- ready stage "B" 60
+                found `shouldBe` number
+                press stage keys
+                keeps stage [number]
+                -- Some have been carried out by then and some wait.
+                when (even number) (carryOut stage [])
+                tick stage
+                keeps stage [number]
+            -- And any of those that wait can come back, with its title.
             press stage [Back, Down, Enter]
-            3 <- ready stage "C" 60
-            keeps stage [3, 2, 1]
-            -- C has failed, and B, moved on by a request, can still do so.
-            happens stage (Looked Regular (Seen (Just 2) Playing 10 60 1 []))
-            keeps stage [2, 1]
-
-        it "are those of tracks that can still become the current one" $ withA $ \stage -> do
-            let next path number = do
-                    press stage path
-                    found <- ready stage "X" 60
-                    found `shouldBe` number
-            next [Enter] 2
-            keeps stage [2, 1]
-            -- It has not started yet, and nothing tells that it has.
-            tick stage >> tick stage
-            keeps stage [2, 1]
-            press stage [Forward, Space] >> tick stage
-            keeps stage [2, 1]
-            next [Enter] 3
-            keeps stage [3, 2, 1]
-            carryOut stage [] >> passes stage 0.1
-            tick stage
-            keeps stage [3]
-            -- The same track again and again is one.
-            press stage (replicate 10 Restart) >> keeps stage [3]
-
-        it "are only those of a track without any length, for its play cannot fail" $ withA $ \stage -> do
-            press stage [Enter]
-            2 <- ready stage "B" 0
-            keeps stage [2]
-
-        it "can go back over a track that is played on both sides of another" $ withA $ \stage -> do
-            press stage [Enter]
-            2 <- ready stage "B" 60
-            -- As if A had been asked for since. The key only plays the current track.
-            happens stage (Answered (Play Chosen (Loaded 1 "music/A.toml" "A")) Accepted)
-            keeps stage [2, 1]
-            happens stage (Looked AfterRequest (Seen (Just 1) Playing 0 60 1 []))
-            keeps stage [1]
+            21 <- ready stage "C" 40
+            carryOut stage [21] >> tick stage
+            keeps stage [20]
+            says stage "Stopped · B"
 
     describe "a track that is loaded again after a change" $ do
         let changed answer = withA $ \stage -> do
@@ -756,7 +754,7 @@ spec = do
                 carryOut stage [] >> passes stage 1
                 tick stage
                 did stage [again 1 "A"]
-                happens stage (Looked AfterRequest (Seen (Just 1) Finished 0.004 0.004 1 []))
+                happens stage (Looked AfterRequest (Seen (Just (1, 1)) Finished 0.004 0.004 1 []))
                 did stage []
             press stage [Repeat] >> finish stage >> tick stage >> did stage []
             press stage [Leave] >> did stage [Quit]
@@ -787,7 +785,7 @@ spec = do
         it "is in minutes and two digits of seconds" $
             map timeLabel [0, 9, 10, 59, 60, 61, 69, 600, 6000] `shouldBe` ["0:00", "0:09", "0:10", "0:59", "1:00", "1:01", "1:09", "10:00", "100:00"]
         it "rounds what is left up to a second, and what is over down" $ do
-            let at' position total = (\(passed, share, left) -> (passed, share, left)) <$> timeline (player []) {seen = Seen (Just 1) Playing position total 1 []}
+            let at' position total = (\(passed, share, left) -> (passed, share, left)) <$> timeline ((player []) {seen = Seen (Just (1, 1)) Playing position total 1 []} :: Player Int Int)
             at' 0 125.5 `shouldBe` Just ("0:00", 0, "−2:06")
             at' 41.9999 125.5 `shouldBe` Just ("0:41", 41.9999 / 125.5, "−1:24")
             at' 125 125.5 `shouldBe` Just ("2:05", 125 / 125.5, "−0:01")
@@ -805,32 +803,60 @@ spec = do
             press stage [Open]
             details <$> readIORef (now stage) `shouldReturn` [(Title, "Wall"), (Level, "100%"), (File, "deep/wall.toml"), (About, "From the list.\nTwo lines.")]
             press stage [Enter]
-            happens stage (Ready "music/deep/wall.toml" (Known "The wall" 125.9 ["drone", "a.b", "drone"] Nothing) 1)
+            happens stage (Ready "music/deep/wall.toml" (Known "The wall" 125.9 ["drone", "a.b", "drone"] Nothing) (1, 1))
             details <$> readIORef (now stage) `shouldReturn` [(Title, "The wall"), (Level, "100%"), (Length, "2:05"), (File, "deep/wall.toml"), (Instruments, "drone, a.b, drone")]
             -- And of the last time that this worked.
             press stage [Enter]
-            happens stage (Ready "music/deep/wall.toml" (Known "Wall 2" 5 ["bass"] (Just "New.")) 2)
+            happens stage (Ready "music/deep/wall.toml" (Known "Wall 2" 5 ["bass"] (Just "New.")) (2, 2))
             details <$> readIORef (now stage) `shouldReturn` [(Title, "Wall 2"), (Level, "100%"), (Length, "0:05"), (File, "deep/wall.toml"), (Instruments, "bass"), (About, "New.")]
         it "have no About if the list has none" $ onStage (entry Nothing) $ \stage -> do
             press stage [Open]
             map fst . details <$> readIORef (now stage) `shouldReturn` [Title, Level, File]
+        it "can be read to their end when one is taller than its pane" $ do
+            let text n = unwords ["Line", show (n :: Int)]
+                about = unlines (map text [1 .. 30])
+                state0 = foldl' (\state event -> fst (step state event)) (player (entry (Just about))) [Resized (80, 24), Pressed Open]
+                go state keys = foldl' (\now' key -> fst (step now' (Pressed key))) state keys
+                place state = (highlighted state, readFrom (44, 17) state)
+            -- 24 rows are 17 lines within the frame, and 13 of the 30 do not fit.
+            map (place . go state0) [replicate n Down | n <- [0 .. 20]]
+                `shouldBe` [(Title, 0), (Level, 0), (File, 0)] ++ [(About, n) | n <- [0 .. 13]] ++ replicate 4 (About, 13)
+            -- The way back is the same.
+            map (place . go state0) [replicate 20 Down ++ replicate n Up | n <- [0 .. 18]]
+                `shouldBe` [(About, n) | n <- [13, 12 .. 0]] ++ [(File, 0), (Level, 0), (Title, 0), (Title, 0), (Title, 0)]
+            -- Coming from below, it is met at its end.
+            let tall = foldl' (\state event -> fst (step state event)) state0 [Resized (30, 10), Ready "music/deep/wall.toml" (Known "Wall" 5 (map text [1 .. 30]) (Just "Short")) (1 :: Int, 1 :: Int)]
+                lowest = go tall (replicate 200 Down)
+            highlighted lowest `shouldBe` About
+            let above = go lowest [Up]
+            (highlighted above, movedTo above > 0, movedTo (go above [Down])) `shouldBe` (Instruments, True, 0)
+            highlighted (go above [Down]) `shouldBe` About
+            -- A larger terminal shows more of it, and the next key goes on from what is shown.
+            let end = go state0 (replicate 20 Down)
+                larger = fst (step end (Resized (80, 34)))
+            readFrom (44, 27) larger `shouldBe` 3
+            highlighted (go larger [Up]) `shouldBe` About
+            movedTo (go larger [Up]) `shouldBe` 2
+            -- With all of it in sight there is nothing to move, nor for a new track.
+            place (go (fst (step end (Resized (80, 60)))) [Up]) `shouldBe` (File, 0)
+            movedTo (go end [Back, Open]) `shouldBe` 0
         it "begin at the first one for each track" $ onStage abc $ \stage -> do
             press stage [Open, Down, Down, Back, Down, Open]
             highlighted <$> readIORef (now stage) `shouldReturn` Title
         it "keep the highlighted one when others come and go" $ onStage (entry Nothing) $ \stage -> do
             press stage [Open, Down, Down, Enter]
             highlighted <$> readIORef (now stage) `shouldReturn` File
-            happens stage (Ready "music/deep/wall.toml" (Known "Wall" 5 ["bass"] (Just "New.")) 1)
+            happens stage (Ready "music/deep/wall.toml" (Known "Wall" 5 ["bass"] (Just "New.")) (1, 1))
             highlighted <$> readIORef (now stage) `shouldReturn` File
             press stage [Down, Down, Enter]
             highlighted <$> readIORef (now stage) `shouldReturn` About
-            happens stage (Ready "music/deep/wall.toml" (Known "Wall" 5 ["bass"] Nothing) 2)
+            happens stage (Ready "music/deep/wall.toml" (Known "Wall" 5 ["bass"] Nothing) (2, 2))
             highlighted <$> readIORef (now stage) `shouldReturn` Instruments
             press stage [Up]
             highlighted <$> readIORef (now stage) `shouldReturn` File
         it "have the path from the folder, however that was written" $ forM_ ["music", "music/", ".", "./", "/a b/c", "/"] $ \place -> do
             let start = if last place == '/' then place else place ++ "/"
-                state = begin place ([Track (Listed "X" (start ++ "in/x.toml") Nothing)], []) :: Player Int
+                state = begin place ([Track (Listed "X" (start ++ "in/x.toml") Nothing)], []) :: Player Int Int
             lookup File (details (fst (step state (Pressed Open)))) `shouldBe` Just "in/x.toml"
   where
     label :: Double -> String

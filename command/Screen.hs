@@ -3,57 +3,65 @@ module Screen
     ( draw
     , colours
     , Name (..)
-    , wrap
     ) where
 
 import Brick
-import Data.Char (GeneralCategory (..), generalCategory)
-import Data.List (intercalate, isPrefixOf)
-import Graphics.Text.Width (safeWcwidth)
 import qualified Graphics.Vty as Vty
+import Layout
 import Player
 import TrackList (Listed (..))
 
 -- | The lists that scroll.
 data Name = TrackList | DetailList deriving (Eq, Ord, Show)
 
--- | The whole screen, at whatever size it has. The panes have at least 5 rows while there
--- are as many. If the lines below them do not all fit then, the last ones are left out.
-draw :: Eq prepared => Player prepared -> Widget Name
-draw player = Widget Greedy Greedy $ do
+-- | The whole screen, at whatever size it has. If the lines below the panes do not all fit,
+-- the last ones are left out.
+draw :: Ord name => Player name prepared -> Widget Name
+draw known = Widget Greedy Greedy $ do
     width <- availWidth <$> getContext
     height <- availHeight <$> getContext
-    let below = take (height - 5) $
-            [line width (statusLine player)] ++ map (line width) (seenProblems (seen player))
-            ++ [timeRow width player] ++ map (withAttr dimmed . line width) (concatMap (keyLines width) keys)
-        paneHeight = height - length below
-        left = width * 2 `div` 5
-    render $ vBox $
-        hBox
-            [ frame left paneHeight "Tracks" (pane player == Tracks) (tracks (left - 2))
-            , frame (width - left) paneHeight "Track details" (pane player == Details) (fields (width - left - 2)) ]
-        : below
+    render (drawn width height known {size = (width, height)})
+
+drawn :: Ord name => Int -> Int -> Player name prepared -> Widget Name
+drawn width height player = vBox $
+    hBox
+        [ frame left rowsOfPanes "Tracks" (pane player == Tracks) (tracks (left - 2))
+        , frame right rowsOfPanes "Track details" (pane player == Details) fields ]
+    : below
   where
-    tracks width = list TrackList width (pane player == Tracks) (row player) (map item (rows player))
+    status = statusLines player
+    rowsOfPanes = paneHeight (width, height) (length status)
+    below = take (height - rowsOfPanes) $
+        map (line width) status ++ [timeRow width player] ++ map (withAttr dimmed . line width) (keyRows width)
+    (left, right) = paneWidths width
+    tracks room = list TrackList room (pane player == Tracks) (row player) (map item (rows player))
     item (HeadingRow open name _) = (withAttr heading, (if open then "▼ " else "▶ ") ++ clean name)
     item (TrackRow inside track) = (id, (if inside then "  " else "") ++ clean (listedName track))
-    fields width = case details player of
-        [] -> vBox (map str (wrap width "Choose a track to see its details."))
-        shown -> wrapped DetailList width (pane player == Details) (length (takeWhile ((/= highlighted player) . fst) shown))
-            [(id, show name ++ "  " ++ intercalate "\n" (map clean (lines value))) | (name, value) <- shown]
+    fields = case details player of
+        [] -> vBox (map str (wrap (right - 2) "Choose a track to see its details."))
+        shown -> viewport DetailList Vertical (vBox (map detail shown))
+    (lineWidth, visibleLines) = detailRoom player
+    -- Of a highlighted one that is taller than the pane, the part that was moved to is shown.
+    detail (name, value)
+        | name == highlighted player = withAttr (mark (pane player == Details)) $ vBox
+            [vBox (map str above), visible (vBox (map str part)), vBox (map str under)]
+        | otherwise = vBox (map str (shown "  "))
+      where
+        (above, rest) = splitAt (readFrom (lineWidth, visibleLines) player) (shown "› ")
+        (part, under) = splitAt visibleLines rest
+        shown start = zipWith (\before text -> cut (lineWidth + 2) (before ++ text)) (start : repeat "  ") (detailLines lineWidth name value)
 
--- | A list whose items are cut off, and one whose items are wrapped.
-list, wrapped :: Name -> Int -> Bool -> Int -> [(Widget Name -> Widget Name, String)] -> Widget Name
-list = listOf (\width text -> [cut width text])
-wrapped = listOf wrap
-
-listOf :: (Int -> String -> [String]) -> Name -> Int -> Bool -> Int -> [(Widget Name -> Widget Name, String)] -> Widget Name
-listOf fit name width used chosen items = viewport name Vertical (vBox (zipWith item [0 ..] items))
+-- | The rows of the tracks, given which one is highlighted and whether the pane is in use.
+list :: Name -> Int -> Bool -> Int -> [(Widget Name -> Widget Name, String)] -> Widget Name
+list name width used chosen items = viewport name Vertical (vBox (zipWith item [0 ..] items))
   where
     item index (look, text)
-        | index == chosen = visible (withAttr (if used then selected else dimmed) (shown "› " text))
+        | index == chosen = visible (withAttr (mark used) (shown "› " text))
         | otherwise = look (shown "  " text)
-    shown mark text = vBox [str (cut width (start ++ part)) | (start, part) <- zip (mark : repeat "  ") (fit (width - 2) text)]
+    shown start text = str (cut width (start ++ text))
+
+mark :: Bool -> AttrName
+mark used = if used then selected else dimmed
 
 -- | A pane with its title. It is cut off where there is not enough room.
 frame :: Int -> Int -> String -> Bool -> Widget Name -> Widget Name
@@ -71,7 +79,7 @@ line :: Int -> String -> Widget Name
 line width text = str (shown ++ replicate (width - widthOf shown) ' ')
   where shown = cut width (clean text)
 
-timeRow :: Eq prepared => Int -> Player prepared -> Widget Name
+timeRow :: Int -> Player name prepared -> Widget Name
 timeRow width player = case timeline player of
     Nothing -> line width ""
     Just (passed, share, left) -> hBox
@@ -82,63 +90,6 @@ timeRow width player = case timeline player of
         end = replicate (7 - length left) ' ' ++ left
         room = max 0 (width - length start - length end)
         done = floor (share * fromIntegral room)
-
--- | The keys, on the lines that they have where there is room.
-keys :: [[String]]
-keys =
-    [ ["↑↓/j/k Move", "←/h Back", "→/l Open", "Esc Tracks", "Enter Toggle/Play"]
-    , ["Space Play/Pause", "s Stop", "r/F −/+10s", "p Restart", "R Repeat"]
-    , ["−/+ Level", "q Quit"] ]
-
--- | A new line begins only between two keys, once the next one does not fit.
-keyLines :: Int -> [String] -> [String]
-keyLines width = go
-  where
-    go (key : next : more) | widthOf joined <= width = go (joined : more)
-      where joined = key ++ "   " ++ next
-    go (key : more) = key : go more
-    go [] = []
-
--- | Break text into lines of a width at most, between words where it can. There is at least
--- one line.
-wrap :: Int -> String -> [String]
-wrap width text = case lines text of
-    [] -> [""]
-    given -> concatMap broken given
-  where
-    broken whole
-        | widthOf whole <= width = [whole]
-        | null fitting = if width < 1 then [""] else broken (drop 1 rest)
-        | " " `isPrefixOf` rest || null (trimmed atSpace) = trimmed fitting : next rest
-        | otherwise = trimmed atSpace : next (drop (length atSpace) whole)
-      where
-        (fitting, rest) = splitWidth width whole
-        atSpace = reverse (dropWhile (/= ' ') (reverse fitting))
-    next left = case dropWhile (== ' ') left of
-        "" -> []
-        more -> broken more
-    trimmed = reverse . dropWhile (== ' ') . reverse
-
-cut :: Int -> String -> String
-cut width = fst . splitWidth width
-
--- | The longest start of a text that is no wider than this, and the rest.
-splitWidth :: Int -> String -> (String, String)
-splitWidth room text = case text of
-    char : more | safeWcwidth char <= room -> let (start, rest) = splitWidth (room - safeWcwidth char) more in (char : start, rest)
-    _ -> ("", text)
-
-widthOf :: String -> Int
-widthOf = sum . map safeWcwidth
-
--- | Text from anywhere, on one line and without anything that could control a terminal.
--- What is only a hint about its layout is left out, for terminals differ in what they make
--- of it.
-clean :: String -> String
-clean = concatMap $ \char -> case generalCategory char of
-    category | category `elem` [Control, LineSeparator, ParagraphSeparator, Surrogate] -> "?"
-    Format -> ""
-    _ -> [char]
 
 usedFrame, otherFrame, selected, dimmed, heading, barDone, barLeft :: AttrName
 usedFrame = attrName "usedFrame"

@@ -60,11 +60,11 @@ executable akous
     import: language
     hs-source-dirs: command
     main-is: Main.hs
-    other-modules: Player, Playing, Replacing, Report, Screen, TrackList
+    other-modules: Layout, Player, Playing, Replacing, Report, Screen, TrackList
     ghc-options: -threaded
     if !flag(command)
         buildable: False
-    build-depends: base >=4.22 && <4.23, akous, akous:files, brick ^>=2.13, containers, deepseq, directory, filepath, unix, vty ^>=6.6, vty-crossplatform ^>=0.5
+    build-depends: base >=4.22 && <4.23, akous, akous:files, akous:live, brick ^>=2.13, containers, deepseq, directory, filepath, unix, vty ^>=6.6, vty-crossplatform ^>=0.5
 
 executable first-listen
     import: language
@@ -93,7 +93,7 @@ test-suite akous-test
     type: exitcode-stdio-1.0
     hs-source-dirs: test, first-listen, command, stand-ins
     main-is: Main.hs
-    other-modules: Chokes, Controls, Engines, FirstListen, Formants, HeldUp, InstrumentFiles, Kits, Live, Loadings, Loops, Mono, Places, Placing, Player, Players, Playing, Portfolio, Ranges, Report, SampleFiles, Scores, Screen, Screens, StandIn, Temporary, Terminals, Titles, TrackList, TrackLists, Tracks
+    other-modules: Chokes, Controls, Engines, FirstListen, Formants, HeldUp, InstrumentFiles, Kits, Layout, Live, Loadings, Loops, Mono, Places, Placing, Player, Players, Playing, Portfolio, Ranges, Report, SampleFiles, Scores, Screen, Screens, StandIn, Temporary, Terminals, Titles, TrackList, TrackLists, Tracks
     ghc-options: -threaded
     c-sources: test/card.c, test/engine.c, test/moving.c, test/orchestra.c, test/places.c, test/reading.c, test/ringing.c
     include-dirs: cbits, test

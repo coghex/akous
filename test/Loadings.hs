@@ -2,12 +2,15 @@
 module Loadings (spec) where
 
 import Akous
+import Control.Concurrent (threadDelay)
 import Control.Monad
 import Data.IORef
 import qualified Graphics.Vty as Vty
 import Player (Event (..), Key (..), Known (..), Player (..), Seen (..), begin)
 import Playing
+import Live (countMaterial, eventually)
 import Scores (endAt, midi, track)
+import System.Mem (performMajorGC)
 import System.FilePath ((</>))
 import Temporary (inTemporaryDirectory)
 import Test.Hspec
@@ -60,6 +63,30 @@ spec = do
             gives [Restart] ((== Playing) . statusMusic)
             happens (Pressed Leave) `shouldReturn` False
 
+    it "lets go of the recordings of each track that is replaced, also if it was stopped at once" $ inTemporaryDirectory $ \directory -> do
+        let file = directory </> "one.toml"
+        putBytes (directory </> "score.mid") (midi 480 [track [endAt 0]])
+        put (directory </> "tone.toml") tone
+        put file ["score = 'score.mid'", "tail_seconds = 60", "[channels]", "1 = { instrument = 'tone.toml' }"]
+        withAkous defaultSettings {settingsOutput = Silence} $ \akous -> do
+            freed <- newIORef (0 :: Int)
+            player <- newIORef (begin directory ([Track (Listed "One" file Nothing)], []))
+            let happens event = readIORef player >>= \now -> follow akous (const (pure ())) now event >>= writeIORef player . fst
+                again = do
+                    happens (Pressed Enter)
+                    event <- loadFile akous file
+                    case event of
+                        Ready _ _ (_, prepared) -> countMaterial freed prepared
+                        _ -> fail "Not loaded"
+                    -- Stopped before a look could see it move, and never drawn.
+                    happens event >> happens (Pressed StopKey)
+            replicateM_ 10 again
+            eventually "freed" (performMajorGC >> threadDelay 1000 >> (== 9) <$> readIORef freed)
+            -- The player is still in use, and still has the last.
+            happens (Pressed Space)
+            statusMusic <$> status akous `shouldReturn` Playing
+            readIORef freed `shouldReturn` 9
+
     it "loads a track with all that its details show" $ inTemporaryDirectory $ \directory -> do
         let file = directory </> "deep-blue_wall.toml"
             channels = ["[channels]", "2 = { instrument = 'tone.toml' }", "1 = { instrument = 'kit.v2.toml' }", "3 = { instrument = 'plain' }"]
@@ -69,7 +96,7 @@ spec = do
         put (directory </> "kit.v2.toml") ["[keys]", "C1 = { instrument = 'tone.toml' }"]
         akous <- withAkous defaultSettings {settingsOutput = Silence} $ \akous -> do
             let gives expected = do
-                    Ready path facts prepared <- loadFile akous file
+                    Ready path facts (_, prepared) <- loadFile akous file
                     (path, facts) `shouldBe` (file, expected)
                     play akous prepared `shouldReturn` Accepted
                     now <- status akous
@@ -86,4 +113,5 @@ spec = do
             Failed _ missing <- loadFile akous (directory </> "none.toml")
             missing `shouldBe` directory </> "none.toml: cannot be read: does not exist (No such file or directory)"
             akous <$ write []
-        loadFile akous file `shouldReturn` Failed file (file ++ ": cannot be played: the Akous is closed")
+        Failed path closed <- loadFile akous file
+        (path, closed) `shouldBe` (file, file ++ ": cannot be played: the Akous is closed")
