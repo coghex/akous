@@ -7,7 +7,6 @@ module Akous.Fault
     , within
     , finite
     , framesIn
-    , nearWhole
     ) where
 
 import Control.Monad (unless)
@@ -41,16 +40,13 @@ within lo hi value = value >= lo && value <= hi
 finite :: Double -> Bool
 finite x = not (isNaN x || isInfinite x)
 
--- | Convert milliseconds to frames.
+-- | Convert milliseconds to frames. Few whole numbers of frames are an exact
+-- 'Double' in milliseconds, so a result as near to a whole number as the
+-- rounding of the time can bring it is taken as that number.
 framesIn :: Int -> Double -> Double
-framesIn rate ms = fromRational (nearWhole (toRational ms * fromIntegral rate / 1000))
-
--- | Few times that are a whole number of frames are an exact 'Double' in seconds or
--- milliseconds, so a result as near to a whole number as the rounding of the time
--- can bring it is taken as that number.
-nearWhole :: Rational -> Rational
-nearWhole x
-    | abs (x - whole) * 2 ^ (51 :: Int) <= x = whole
-    | otherwise = x
+framesIn rate ms
+    | abs (frames - fromInteger whole) * 2 ^ (51 :: Int) <= frames = fromInteger whole
+    | otherwise = fromRational frames
   where
-    whole = fromInteger (round x)
+    frames = toRational ms * fromIntegral rate / 1000
+    whole = round frames :: Integer

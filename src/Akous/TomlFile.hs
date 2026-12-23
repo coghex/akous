@@ -27,8 +27,8 @@ module Akous.TomlFile
 
 import Akous.Fault (Fault (..))
 import Akous.LoadError
-import Control.Exception (evaluate, try)
-import Control.Monad (forM_, unless, zipWithM)
+import Control.Exception (evaluate)
+import Control.Monad (forM_, unless, zipWithM, (>=>))
 import Data.Bifunctor (first)
 import qualified Data.ByteString as Bytes
 import Data.List (intercalate)
@@ -45,9 +45,8 @@ import Toml.Syntax (Located (..), Position (..), parseRawToml)
 -- | Read a file with a reader of its top level, whose fields have no prefix.
 readToml :: FilePath -> (Table' Position -> Load a) -> IO (Either LoadError a)
 readToml path reader = do
-    contents <- try (Bytes.readFile path)
-    parsed <- evaluate (first (flip unreadable) contents >>= parse >>= reader)
-    pure (first ($ path) parsed)
+    contents <- readOrdinary Bytes.readFile path
+    evaluate (contents >>= first ($ path) . (parse >=> reader))
 
 -- | A result, or an error that lacks only the name of the file.
 type Load = Either (FilePath -> LoadError)

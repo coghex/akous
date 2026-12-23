@@ -348,15 +348,15 @@ spec = do
     it "reports a file that cannot be read" $ inTemporaryDirectory $ \directory -> do
         let failing path problem = do
                 result <- loadInstrument path
-                (path, result) `fails` (Nothing, Nothing, "cannot be read: " ++ problem)
-        failing (directory </> "missing.toml") "does not exist"
-        failing directory "inappropriate type"
-        failing "a\0b" "invalid argument"
+                (path, result) `fails` (Nothing, Nothing, problem)
+        failing (directory </> "missing.toml") "cannot be read: does not exist"
+        failing directory "is not an ordinary file"
+        failing "a\0b" "cannot be read: invalid argument"
         let locked = directory </> "locked.toml"
         Bytes.writeFile locked (Text.pack (unlines (tone ++ steady)))
         original <- getPermissions locked
         setPermissions locked emptyPermissions
         -- The superuser can read it all the same.
         canRead <- readable <$> getPermissions locked
-        when (not canRead) $ failing locked "permission denied"
+        when (not canRead) $ failing locked "cannot be read: permission denied"
         setPermissions locked original

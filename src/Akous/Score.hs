@@ -9,9 +9,8 @@ module Akous.Score
     ) where
 
 import Akous.LoadError
-import Control.Exception (evaluate, try)
+import Control.Exception (evaluate)
 import Control.Monad (when)
-import Data.Bifunctor (first)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
@@ -20,7 +19,6 @@ import Data.List (sortOn)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64, Word8)
-import System.IO (IOMode (ReadMode), hFileSize, withBinaryFile)
 
 -- | Frame zero is the first sample; channels are numbered from one in the
 -- order of the supplied instruments. Events at one frame follow list order.
@@ -71,11 +69,9 @@ playedChannels (Score _ _ actions) = Set.fromList [channel | Timed _ channel (No
 -- it fits. A header may be longer than six bytes, and the rest is skipped.
 loadScore :: FilePath -> IO (Either LoadError Score)
 loadScore path = do
-    contents <- first (unreadable path) <$> try (withBinaryFile path ReadMode whole)
+    contents <- readOrdinary Bytes.readFile path
     evaluate (contents >>= either (Left . inFile) Right . score)
   where
-    -- Asking for the size refuses a device, which may never end.
-    whole file = hFileSize file >>= Bytes.hGet file . fromInteger
     inFile (Fault track offset problem) =
         (loadError path problem) {loadErrorTrack = track, loadErrorOffset = Just offset}
 

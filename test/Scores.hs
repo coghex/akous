@@ -322,12 +322,12 @@ scoreTests = do
                     Right _ -> expectationFailure ("Read " ++ show path)
                     Left err -> do
                         err `shouldBe` LoadError path Nothing Nothing Nothing Nothing (loadErrorProblem err)
-                        loadErrorProblem err `shouldSatisfy` (\problem -> all (`isInfixOf` problem) ["cannot be read", words'])
-            refuses (directory </> "missing.mid") "does not exist"
-            refuses directory "directory"
-            refuses "/dev/zero" "not a regular file"
-            refuses "a\0b" ""
-            refuses "" ""
+                        loadErrorProblem err `shouldSatisfy` (\problem -> words' `isInfixOf` problem)
+            refuses (directory </> "missing.mid") "cannot be read: does not exist"
+            refuses directory "is not an ordinary file"
+            refuses "/dev/zero" "is not an ordinary file"
+            refuses "a\0b" "cannot be read: "
+            refuses "" "cannot be read: "
 
         it "are refused in one readable line" $ inTemporaryDirectory $ \directory -> do
             let path = directory </> "score.mid"

@@ -1,12 +1,13 @@
 module Tracks (spec) where
 
 import Akous
+import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (bracket_, displayException)
 import Control.Monad (forM, forM_, unless, when)
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
 import Data.List (isInfixOf, isPrefixOf, sort, stripPrefix)
-import Data.Ratio ((%))
+import Data.Ratio (denominator, (%))
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64, Word8)
 import InstrumentFiles (above, below, decimal, largest, notFinite)
@@ -17,6 +18,7 @@ import System.Directory
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeFileName, (</>))
+import System.IO (IOMode (ReadWriteMode), withBinaryFile)
 import System.Process (callProcess, readProcess, readProcessWithExitCode)
 import System.Timeout (timeout)
 import Temporary (inTemporaryDirectory)
@@ -492,6 +494,34 @@ spec = do
         it "are read only when the track file is right" $
             refuses ("score = 'none.mid'" : drop 1 smallest ++ ["[music]", "level = 5"]) "music.level" "must be from 0 to 4"
 
+        it "must be ordinary, and nothing else is opened" $ withFiles $ \directory -> do
+            let pipe = directory </> "pipe"
+                wall score patch = put (directory </> "track.toml") ["score = '" ++ score ++ "'", "[channels]", "1 = { instrument = '" ++ patch ++ "' }"]
+                problem = "is not an ordinary file"
+                named path = path ++ ": " ++ problem
+                -- In a thread of its own, so that a wait inside a system call still
+                -- ends the test.
+                message :: IO (Either LoadError a) -> IO String
+                message load = do
+                    done <- newEmptyMVar
+                    _ <- forkIO (load >>= putMVar done . either displayException (const "loaded"))
+                    timeout 10000000 (takeMVar done) >>= maybe (fail "Still waiting") pure
+                refused path = do
+                    message (loadTrack path) >>= (`shouldBe` named path)
+                    message (loadInstrument path) >>= (`shouldBe` named path)
+                    message (loadScore path) >>= (`shouldBe` named path)
+                    wall path "tone.toml"
+                    message (loadTrack (directory </> "track.toml")) >>= (`shouldBe` (directory </> "track.toml: score: ") ++ named path)
+                    wall "score.mid" path
+                    message (loadTrack (directory </> "track.toml")) >>= (`shouldBe` (directory </> "track.toml: channels.1.instrument: ") ++ named path)
+                    failsWith' ["render", path, directory </> "out.wav"] (named path)
+                failsWith' arguments wanted = akous arguments >>= (`shouldBe` (ExitFailure 1, "", wanted ++ "\n"))
+            callProcess "mkfifo" [pipe]
+            createFileLink "pipe" (directory </> "link")
+            mapM_ refused [pipe, directory </> "link", "/dev/zero", "/dev/null", directory]
+            -- And with a writer that never writes, so that a reader would wait.
+            withBinaryFile pipe ReadWriteMode $ \_ -> refused pipe
+
     describe "the length of a track" $ do
         it "is the score's and the tail's, to the nearest frame, and the later of two" $ withFiles $ \directory -> do
             let tails = [("0", 0), ("0.0", 0), ("1.23456", 123456 % 100000), ("0.1", 1 % 10), ("599.995", 599995 % 1000), ("600", 600), ("600.0", 600)
@@ -505,6 +535,18 @@ spec = do
                 forM_ [44100, 48000, 96000] $ \rate -> do
                     (_, end) <- musicAt rate found
                     (text, rate, end) `shouldBe` (text, rate, fromIntegral (rate `div` 2) + floor (seconds * fromIntegral rate + 1 / 2 :: Rational))
+
+        it "goes up from exactly half a frame, and down from the next number below it" $ withFiles $ \directory -> do
+            -- The least time that is half a frame over and also a decimal.
+            forM_ [(44100, 1 % 200), (48000, 1 % 32000), (96000, 1 % 64000)] $ \(rate, least) ->
+                forM_ (takeWhile (<= 600) [least * fromInteger (2 * n + 1) | n <- [0 .. 40] ++ [62] ++ map (^ (2 :: Int)) [7, 60 .. 4400]]) $ \tie -> do
+                    let frames = floor (tie * fromIntegral rate) :: Word64
+                        half = fromRational tie :: Double
+                    denominator (tie * fromIntegral rate) `shouldBe` 2
+                    forM_ [(half, frames + 1), (below half, frames), (above half, frames + 1)] $ \(seconds, added) -> do
+                        found <- loadLines directory (("tail_seconds = " ++ decimal seconds) : smallest) >>= loaded
+                        (_, end) <- musicAt rate found
+                        (rate, seconds, end) `shouldBe` (rate, seconds, fromIntegral (rate `div` 2) + added)
 
         it "reaches the last frame a Word64 can hold, and is an error beyond it" $ withFiles $ \directory -> do
             -- At this rate a tail of 2.5e-10 is one frame, and a tick at a tempo of 1
@@ -521,9 +563,9 @@ spec = do
                     putBytes (directory </> "score.mid") (ending frames)
                     either (\(RenderError problem) -> Left problem) (Right . toInteger . snd) . trackMusic rate
                         <$> (loadLines directory (("tail_seconds = " ++ tail') : smallest) >>= loaded)
-            forM_ [(lastFrame, "0", 0), (lastFrame, "1.2e-10", 0), (lastFrame - 1, "2.5e-10", 1), (lastFrame - 1, "1.25e-10", 1), (lastFrame - 600 * toInteger rate, "600", 600 * toInteger rate)] $
+            forM_ [(lastFrame, "0", 0), (lastFrame, "1.2e-10", 0), (lastFrame - 1, "2.5e-10", 1), (lastFrame - 1, "1.25e-10", 1), (lastFrame, decimal (below 1.25e-10), 0), (lastFrame - 1, decimal (above 1.25e-10), 1), (lastFrame - 1, decimal (below 3.75e-10), 1), (lastFrame - 600 * toInteger rate, "600", 600 * toInteger rate)] $
                 \(frames, tail', added) -> long frames tail' >>= (`shouldBe` Right (frames + added))
-            forM_ [(lastFrame, "1.25e-10"), (lastFrame, "10"), (lastFrame - 1, "5e-10"), (lastFrame - 600 * toInteger rate + 1, "600")] $ \(frames, tail') ->
+            forM_ [(lastFrame, "1.25e-10"), (lastFrame, decimal (above 1.25e-10)), (lastFrame - 1, "3.75e-10"), (lastFrame, "10"), (lastFrame - 1, "5e-10"), (lastFrame - 600 * toInteger rate + 1, "600")] $ \(frames, tail') ->
                 long frames tail' >>= either (`shouldSatisfy` isInfixOf "the track is too long") (const (expectationFailure "Accepted a track that is too long"))
             long (lastFrame + 1) "0" >>= either (`shouldSatisfy` isInfixOf "the score is too long") (const (expectationFailure "Accepted a score that is too long"))
 
@@ -574,6 +616,14 @@ spec = do
             -- Nothing can be made in the root directory, unless by the superuser.
             (code, _, problems) <- withCurrentDirectory "/" (akous ("render" : rendered directory))
             (code, problems) `shouldBe` (ExitSuccess, "")
+
+        it "replaces a pipe without waiting for a reader" $ withFiles $ \directory -> do
+            put (directory </> "track.toml") ("tail_seconds = 0" : smallest)
+            callProcess "mkfifo" [directory </> "out.wav"]
+            (code, _, problems) <- akous ("render" : rendered directory)
+            (code, problems) `shouldBe` (ExitSuccess, "")
+            doesFileExist (directory </> "out.wav") >>= (`shouldBe` True)
+            Bytes.length <$> Bytes.readFile (directory </> "out.wav") >>= (`shouldBe` 44 + 6 * 24000)
 
         it "renders a track of no length" $ withFiles $ \directory -> do
             putBytes (directory </> "score.mid") (midi 480 [track [endAt 0]])

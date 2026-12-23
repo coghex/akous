@@ -6,7 +6,7 @@ module Akous.InstrumentFile (loadInstrument, loadInstrumentFiles) where
 import Akous.Instrument
 import Akous.LoadError
 import Akous.TomlFile
-import Akous.WavFile (isOrdinaryFile, readWav)
+import Akous.WavFile (readWav)
 import Control.Exception (throwIO, try)
 import Control.Monad (when)
 import qualified Data.Map.Strict as Map

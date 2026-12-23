@@ -42,7 +42,8 @@ data Track = Track
 -- | Read a track file, and the score and instruments that it names by paths
 -- relative to it. A field that is not known, a value that 'render' would refuse at
 -- every sample rate, a group that is not in the file, and a note on a channel that
--- the track does not list are errors.
+-- the track does not list are errors. So is a file that is not an ordinary one, such
+-- as a pipe or a device, which is not opened.
 --
 -- An error in a file that the track names is an error in the track, at the field
 -- that names it, and its problem is the whole message for that file.

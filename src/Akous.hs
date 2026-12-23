@@ -48,7 +48,7 @@ module Akous
     ) where
 
 import Akous.Audio (Audio (..), audioPeak, audioSamples, foldPieces, writeWav)
-import Akous.Fault (Fault (..), framesIn, nearWhole, validTime, within)
+import Akous.Fault (Fault (..), framesIn, validTime, within)
 import Akous.Instrument
 import Akous.InstrumentFile (loadInstrument)
 import Akous.LoadError (LoadError (..))
@@ -68,6 +68,7 @@ import Foreign.Marshal.Array (advancePtr)
 import Foreign.Marshal.Utils (fromBool)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (sizeOf)
+import Numeric (floatToDigits)
 
 -- | Music and effects have separate pools of voices. When the music's is full
 -- a new note takes the voice of another. When the effects' is full a new effect
@@ -151,8 +152,7 @@ scoreEvents rate score = do
 trackMusic :: Int -> Track -> Either RenderError (Music, Word64)
 trackMusic rate track = do
     (events, end) <- scoreEvents rate (trackScore track)
-    let twice = nearWhole (2 * toRational (trackTailSeconds track) * fromIntegral rate)
-        total = toInteger end + floor ((twice + 1) / 2)
+    let total = toInteger end + floor (asWritten (trackTailSeconds track) * fromIntegral rate + 1 / 2)
     when (total > toInteger (maxBound :: Word64)) $
         Left (RenderError "the track is too long: its tail ends beyond the last frame at this sampleRate")
     pure (Music
@@ -164,6 +164,11 @@ trackMusic rate track = do
         }, fromInteger total)
   where
     places = Map.fromList (zip (Map.keys (trackChannels track)) [1 ..])
+    -- The shortest decimal that gives this Double, exactly. A time of half a frame
+    -- is rarely a Double itself, but it is the decimal in the file.
+    asWritten seconds =
+        let (digits, point) = floatToDigits 10 seconds
+        in toRational (foldl' (\whole digit -> 10 * whole + toInteger digit) 0 digits) * 10 ^^ (point - length digits)
 
 data Core
 
