@@ -16,6 +16,7 @@ import FirstListen
 import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32)
 import qualified InstrumentFiles
+import Report (report)
 import qualified SampleFiles
 import Scores
 import System.Exit (ExitCode (..))
@@ -25,6 +26,7 @@ import System.IO.Error (isDoesNotExistError)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, readProcessWithExitCode, waitForProcess)
 import Temporary (inTemporaryDirectory)
 import Test.Hspec
+import qualified Tracks
 
 settings :: RenderSettings
 settings = RenderSettings 48000 8 4 12345
@@ -302,6 +304,8 @@ main = hspec $ do
     describe "instrument files" InstrumentFiles.spec
 
     describe "sample files" SampleFiles.spec
+
+    describe "tracks" Tracks.spec
 
     describe "synthesized voices" $ do
         it "plays a sine at the expected pitch, footage and detune within one cent" $

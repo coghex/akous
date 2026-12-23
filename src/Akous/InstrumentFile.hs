@@ -1,28 +1,23 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Reading an instrument from a TOML file.
-module Akous.InstrumentFile (loadInstrument) where
+module Akous.InstrumentFile (loadInstrument, loadInstrumentFiles) where
 
 import Akous.Instrument
 import Akous.LoadError
+import Akous.TomlFile
 import Akous.WavFile (isOrdinaryFile, readWav)
-import Control.Exception (evaluate, throwIO, try)
-import Control.Monad (forM_, unless, when, zipWithM)
-import Data.Bifunctor (first)
-import qualified Data.ByteString as Bytes
-import Data.List (intercalate)
+import Control.Exception (throwIO, try)
+import Control.Monad (when)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Data.Text.Encoding (decodeUtf8')
 import Data.Traversable (mapAccumM)
 import System.Directory (canonicalizePath)
 import System.FilePath (takeDirectory, (</>))
-import Toml.Pretty (prettySimpleKey)
-import Toml.Semantics (SemanticError (..), Table' (..), Value' (..), semantics)
-import Toml.Semantics.Types (valueType)
-import Toml.Syntax (Located (..), Position (..), parseRawToml)
+import Toml.Semantics (Table', Value' (..))
+import Toml.Syntax (Position)
 
 -- | Read an instrument file, and the WAV files that its samples name by paths
 -- relative to it. A field that is not known, and a value that 'render' would
@@ -34,25 +29,28 @@ import Toml.Syntax (Located (..), Position (..), parseRawToml)
 -- 384000 Hz, and have at most 2^26 samples. A file named more than once is read
 -- and held once.
 loadInstrument :: FilePath -> IO (Either LoadError Instrument)
-loadInstrument path = do
-    contents <- try (Bytes.readFile path)
-    parsed <- evaluate (first (flip unreadable) contents >>= parse >>= instrument)
-    either (pure . Left . ($ path)) (try . addSamples path) parsed
+loadInstrument path = fmap fst <$> loadInstrumentFiles path
+
+-- | An instrument, and the path of each take in the order that they are written.
+loadInstrumentFiles :: FilePath -> IO (Either LoadError (Instrument, [FilePath]))
+loadInstrumentFiles path = readToml path instrument >>= either (pure . Left) (try . addSamples)
+  where
+    addSamples (patch, unread) = do
+        let found = [(sample', [(field, takeDirectory path </> name) | (field, name) <- names]) | (sample', names) <- unread]
+        samples <- readSamples path found
+        pure (patch {instrumentSamples = samples}, concatMap (map snd . snd) found)
 
 -- | A sample without its takes, and the field and path of each.
 type Unread = (Sample, [(String, FilePath)])
 
--- | Read the takes of each sample, once the rest of the file is known to be
--- right. Throws a 'LoadError'.
-addSamples :: FilePath -> (Instrument, [Unread]) -> IO Instrument
-addSamples path (patch, unread) = do
-    (_, complete) <- mapAccumM addTakes Map.empty unread
-    pure patch {instrumentSamples = complete}
+-- | Read the takes of each sample, once the rest of the instrument file, whose path
+-- comes first, is known to be right. Throws a 'LoadError'.
+readSamples :: FilePath -> [Unread] -> IO [Sample]
+readSamples path unread = snd <$> mapAccumM addTakes Map.empty unread
   where
     addTakes known (recorded, names) =
         fmap (\takes -> recorded {sampleTakes = takes}) <$> mapAccumM addTake known names
-    addTake known (field, name) = do
-        let file = takeDirectory path </> name
+    addTake known (field, file) = do
         result <- try $ do
             -- Another path to a file already read can still be wrong itself.
             ordinary <- isOrdinaryFile file
@@ -65,22 +63,6 @@ addSamples path (patch, unread) = do
         case either (Left . loadErrorProblem . unreadable file) id result of
             Left problem -> throwIO (wrong Nothing (Just field) (file ++ ": " ++ problem) path)
             Right (whole, recording) -> pure (Map.insert whole recording known, recording)
-
--- | A result, or an error that lacks only the name of the file.
-type Load = Either (FilePath -> LoadError)
-
-wrong :: Maybe Int -> Maybe String -> String -> FilePath -> LoadError
-wrong line field problem file = (loadError file problem) {loadErrorLine = line, loadErrorField = field}
-
-refuse :: String -> String -> Load a
-refuse field = Left . wrong Nothing (Just field)
-
-parse :: Bytes.ByteString -> Load (Table' Position)
-parse contents = do
-    text <- first (const (wrong Nothing Nothing "is not UTF-8 text")) (decodeUtf8' contents)
-    expressions <- first (\(Located at problem) -> wrong (Just (posLine at)) Nothing problem) (parseRawToml text)
-    first (\(SemanticError at key _) -> wrong (Just (posLine at)) Nothing (keyName key ++ " is defined more than once"))
-        (semantics expressions)
 
 instrument :: Table' Position -> Load (Instrument, [Unread])
 instrument contents = do
@@ -144,67 +126,6 @@ envelope field value = do
         <*> required entry "sustain" number <*> required entry "release_ms" number
     result <$ obey entry (checkEnvelope Nothing result)
 
--- | A table, and what comes before the names of its fields in an error.
-data Section = Section String (Map.Map Text (Position, Value' Position))
-
--- | Reads a value, given the name of its field for errors.
-type Reader a = String -> Value' Position -> Load a
-
-section :: String -> [Text] -> Table' Position -> Load Section
-section prefix known (MkTable values) = do
-    let entry = Section prefix values
-    forM_ (Map.keys values) $ \key ->
-        unless (key `elem` known) (refuse (fieldIn entry key) "is not a known field")
-    pure entry
-
-fieldIn :: Section -> Text -> String
-fieldIn (Section prefix _) key = prefix ++ keyName key
-
--- | Quoted and escaped if it needs to be, so that it stays on one line.
-keyName :: Text -> String
-keyName = show . prettySimpleKey
-
-obey :: Section -> Either Fault () -> Load ()
-obey (Section prefix _) = first (\fault -> wrong Nothing (Just (prefix ++ faultKey fault)) (faultProblem fault))
-
-optional :: Section -> Text -> Reader a -> Load (Maybe a)
-optional entry@(Section _ values) key reader =
-    traverse (reader (fieldIn entry key) . snd) (Map.lookup key values)
-
-required :: Section -> Text -> Reader a -> Load a
-required entry key reader =
-    optional entry key reader >>= maybe (refuse (fieldIn entry key) "is required") pure
-
-numberOr :: Double -> Section -> Text -> Load Double
-numberOr absent entry key = fromMaybe absent <$> optional entry key number
-
-entries :: Section -> Text -> Reader a -> Load [a]
-entries entry key reader =
-    fromMaybe [] <$> optional entry key (list ("a list of tables, written [[" ++ keyName key ++ "]]") reader)
-
--- | Each value in a list is named by its position, counted from one.
-list :: String -> Reader a -> Reader [a]
-list _ reader field (List' _ values) =
-    zipWithM (\n -> reader (field ++ " " ++ show n)) [1 :: Int ..] values
-list expected _ field value = mismatch expected field value
-
-table :: String -> [Text] -> Reader Section
-table prefix known _ (Table' _ values) = section prefix known values
-table _ _ field value = mismatch "a table" field value
-
-number :: Reader Double
-number _ (Double' _ value) = Right value
-number _ (Integer' _ value) = Right (fromInteger value)
-number field value = mismatch "a number" field value
-
-boolean :: Reader Bool
-boolean _ (Bool' _ value) = Right value
-boolean field value = mismatch "true or false" field value
-
-string :: Reader String
-string _ (Text' _ value) = Right (Text.unpack value)
-string field value = mismatch "a string" field value
-
 -- | A key by its number or its name. C3 is middle C, key 60.
 noteKey :: Reader Int
 noteKey field value = case value of
@@ -226,13 +147,3 @@ keyNames =
     , (sign, shift) <- [("", 0), ("#", 1), ("b", -1)]
     , let key = 12 * (octave + 2) + above + shift
     , key >= 0 && key <= 127 ]
-
-choice :: [(Text, a)] -> Reader a
-choice choices field (Text' _ name) = maybe (refuse field problem) Right (lookup name choices)
-  where
-    problem = "must be " ++ intercalate " or " (map (show . fst) choices)
-        ++ " (found " ++ show (Text.unpack name) ++ ")"
-choice _ field value = mismatch "a string" field value
-
-mismatch :: String -> Reader a
-mismatch expected field value = refuse field ("must be " ++ expected ++ " (found " ++ valueType value ++ ")")

@@ -1,4 +1,4 @@
-module SampleFiles (spec, wav, pcm16, le, sparse, sampleLines) where
+module SampleFiles (spec, wav, pcm16, le, sparse, sampleLines, shared) where
 
 import Akous
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)

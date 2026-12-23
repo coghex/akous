@@ -1,4 +1,4 @@
-module InstrumentFiles (spec) where
+module InstrumentFiles (spec, decimal, above, below, notFinite, largest) where
 
 import Akous
 import Control.Exception (displayException)

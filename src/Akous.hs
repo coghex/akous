@@ -1,4 +1,4 @@
--- | Read instruments, their recordings and MIDI scores from files, prepare
+-- | Read tracks, instruments, their recordings and MIDI scores from files, prepare
 -- synthesized and sampled instruments, render timed notes and effects to stereo
 -- memory, and write the result to a WAV file.
 --
@@ -21,6 +21,10 @@ module Akous
     , Score
     , loadScore
     , scoreEvents
+    , Track
+    , loadTrack
+    , trackFiles
+    , trackMusic
     , LoadError (..)
     , Music (..)
     , Channel (..)
@@ -44,10 +48,13 @@ module Akous
     ) where
 
 import Akous.Audio (Audio (..), audioPeak, audioSamples, foldPieces, writeWav)
+import Akous.Fault (Fault (..), framesIn, nearWhole, validTime, within)
 import Akous.Instrument
 import Akous.InstrumentFile (loadInstrument)
 import Akous.LoadError (LoadError (..))
+import Akous.Mix
 import Akous.Score (Action (..), Event (..), Score, eventsAt, loadScore)
+import Akous.TrackFile (Track (..), loadTrack)
 import Control.Exception (Exception, bracket, catch, throwIO)
 import Control.Monad (foldM, forM_, unless, when)
 import Data.Bifunctor (first)
@@ -86,61 +93,6 @@ data Channel = Channel
     { channelInstrument :: Instrument
     , channelGroup :: Maybe Int
     } deriving (Eq, Show)
-
--- | Processing applied in this order to the sum of a group's instruments.
--- 'Nothing' leaves the signal unchanged. Drive ranges from zero to one.
-data Group = Group
-    { groupDrive :: Maybe Double
-    , groupCompressor :: Maybe Compressor
-    , groupReverb :: Maybe Reverb
-    } deriving (Eq, Show)
-
--- | A level above the threshold rises by only one decibel for each 'ratio'
--- decibels of input. Levels are peaks relative to full scale. The threshold
--- ranges from -100 to 0, and the ratio is at least one. Both channels are turned
--- down together. No gain is added to make up for the reduction.
-data Compressor = Compressor
-    { thresholdDb :: Double
-    , ratio :: Double
-    , compressorAttackMs :: Double
-    , compressorReleaseMs :: Double
-    } deriving (Eq, Show)
-
--- | An amount of zero is dry and one is only reverb. The tail falls by 60 dB in
--- the decay time, from 0.1 to 60 seconds.
-data Reverb = Reverb
-    { reverbAmount :: Double
-    , reverbDecaySeconds :: Double
-    } deriving (Eq, Show)
-
--- | Processing of all the music, applied in this order. For the first three,
--- 'Nothing' leaves the signal unchanged.
-data MusicBus = MusicBus
-    { musicCompressor :: Maybe Compressor
-    , musicSaturation :: Maybe Double
-    -- ^ From zero to one, as for drive.
-    , musicTopHz :: Maybe Double
-    -- ^ Where the softened top end begins, from 20 to 20000 and below half the
-    -- sample rate. Sound above it falls away by 12 dB an octave, so a lower
-    -- frequency removes more.
-    , musicLevel :: Double
-    -- ^ From zero to four. Above one makes up for the level lost to compression.
-    , musicCeiling :: Double
-    -- ^ The highest sample value the music can reach, from zero to one. It
-    -- always applies, and what is left above it is room for effects.
-    } deriving (Eq, Show)
-
--- | Starting values, to be settled by listening: compression of 4 to 1 above
--- -18 dB, with an attack of 10 ms and a release of 250 ms, saturation of 0.3, a
--- top end softened from 6000 Hz, a level of 1 and a ceiling of 0.5 (-6 dB).
-defaultMusicBus :: MusicBus
-defaultMusicBus = MusicBus
-    { musicCompressor = Just (Compressor (-18) 4 10 250)
-    , musicSaturation = Just 0.3
-    , musicTopHz = Just 6000
-    , musicLevel = 1
-    , musicCeiling = 0.5
-    }
 
 -- | The effects level ranges from zero to four. One leaves them unchanged.
 data Effects = Effects
@@ -188,6 +140,30 @@ scoreEvents rate score = do
     validateRate "sampleRate" rate
     maybe (Left (RenderError "the score is too long: it ends beyond the last frame at this sampleRate"))
         Right (eventsAt rate score)
+
+-- | The music of a track at a sample rate, and its length in frames: that of the
+-- score, and then the tail, rounded to the nearest frame as the score is. A length
+-- beyond the last frame that a 'Word64' can hold is an error.
+--
+-- 'musicChannels' holds only the channels that the track lists, in the order of
+-- their MIDI numbers, and the events are numbered to match. Controller changes on
+-- other channels are dropped. The groups are in the order of their names.
+trackMusic :: Int -> Track -> Either RenderError (Music, Word64)
+trackMusic rate track = do
+    (events, end) <- scoreEvents rate (trackScore track)
+    let twice = nearWhole (2 * toRational (trackTailSeconds track) * fromIntegral rate)
+        total = toInteger end + floor ((twice + 1) / 2)
+    when (total > toInteger (maxBound :: Word64)) $
+        Left (RenderError "the track is too long: its tail ends beyond the last frame at this sampleRate")
+    pure (Music
+        { musicChannels = [Channel patch group | (patch, group) <- Map.elems (trackChannels track)]
+        , musicGroups = trackGroups track
+        , musicEvents = [event {eventChannel = place} | event <- events
+                                                     , Just place <- [Map.lookup (eventChannel event) places]]
+        , musicBus = trackBus track
+        }, fromInteger total)
+  where
+    places = Map.fromList (zip (Map.keys (trackChannels track)) [1 ..])
 
 data Core
 
@@ -402,12 +378,11 @@ validate settings music effects blocks = do
         forM_ (channelGroup channel) $ \group ->
             check "channelGroup" (group >= 1 && group <= length (musicGroups music))
     forM_ (musicGroups music) $ \group -> do
-        forM_ (groupDrive group) (range "groupDrive" 0 1)
-        forM_ (groupCompressor group) (validateCompressor rate "groupCompressor")
-        forM_ (groupReverb group) $ \reverb -> do
-            range "reverbAmount" 0 1 (reverbAmount reverb)
-            range "reverbDecaySeconds" 0.1 60 (reverbDecaySeconds reverb)
-    validateMusicBus rate (musicBus music)
+        named "" (checkGroup group)
+        forM_ (groupCompressor group) (named "groupCompressor." . checkCompressor (Just rate))
+        forM_ (groupReverb group) (named "" . checkReverb)
+    forM_ (musicCompressor (musicBus music)) (named "musicCompressor." . checkCompressor (Just rate))
+    named "" (checkMusicBus (Just rate) (musicBus music))
     _ <- foldM validateEvent 0 (musicEvents music)
     forM_ (effectInstruments effects) (validateInstrument rate)
     range "effectsLevel" 0 4 (effectsLevel effects)
@@ -443,23 +418,6 @@ validate settings music effects blocks = do
         pure (total + frames)
     maxFrames = maxBound `div` (2 * sizeOf (undefined :: CFloat))
 
-validateMusicBus :: Int -> MusicBus -> Either RenderError ()
-validateMusicBus rate bus = do
-    forM_ (musicCompressor bus) (validateCompressor rate "musicCompressor")
-    forM_ (musicSaturation bus) (range "musicSaturation" 0 1)
-    forM_ (musicTopHz bus) $ \hz -> do
-        range "musicTopHz" 20 20000 hz
-        check "musicTopHz (Nyquist)" (hz < fromIntegral rate / 2)
-    range "musicLevel" 0 4 (musicLevel bus)
-    range "musicCeiling" 0 1 (musicCeiling bus)
-
-validateCompressor :: Int -> String -> Compressor -> Either RenderError ()
-validateCompressor rate field compressor = do
-    range (field ++ ".thresholdDb") (-100) 0 (thresholdDb compressor)
-    check (field ++ ".ratio") (finite (ratio compressor) && ratio compressor >= 1)
-    validateTime rate (field ++ ".compressorAttackMs") (compressorAttackMs compressor)
-    validateTime rate (field ++ ".compressorReleaseMs") (compressorReleaseMs compressor)
-
 validateInstrument :: Int -> Instrument -> Either RenderError ()
 validateInstrument rate instrument = do
     forM_ (oscillators instrument) (named "" . checkOscillator (Just rate))
@@ -475,8 +433,9 @@ validateInstrument rate instrument = do
         named "" (checkFilter (Just rate) filt)
         named "filterEnvelope." (checkEnvelope (Just rate) (filterEnvelope filt))
     named "" (checkOutput instrument)
-  where
-    named prefix = first (RenderError . (prefix ++) . faultField)
+
+named :: String -> Either Fault () -> Either RenderError ()
+named prefix = first (RenderError . (prefix ++) . faultField)
 
 validateRate :: String -> Int -> Either RenderError ()
 validateRate field rate =

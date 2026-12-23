@@ -6,12 +6,12 @@ module FirstListen
     , pieceEffects
     , renderPiece
     , firstListen
-    , report
     ) where
 
 import Akous
 import Control.Exception (IOException, try)
 import Data.Word (Word64)
+import Report (report)
 import StandIn (chordTake, strikeTake)
 import System.Console.GetOpt
 import Text.Printf (printf)
@@ -186,13 +186,3 @@ save path rendering = do
     case written of
         Left problem -> pure (Left ("first-listen: cannot write the file: " ++ show (problem :: IOException)))
         Right () -> Right <$> report rendering
-
--- | The length, peak level and whether the safety clamp was reached.
-report :: Rendering -> IO String
-report rendering = do
-    let audio = renderedAudio rendering
-        seconds = fromIntegral (audioFrames audio) / fromIntegral (audioRate audio) :: Double
-    peak <- realToFrac <$> audioPeak audio :: IO Double
-    pure (printf "Length: %.1f seconds\nPeak level: %.3f of full scale (%.1f dB)\nSafety clamp: %s\n"
-        seconds peak (20 * logBase 10 peak)
-        (if outputClamped rendering then "REACHED" else "not reached"))

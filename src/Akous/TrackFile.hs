@@ -1,0 +1,155 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | Reading a track from a TOML file, with the files that it names.
+module Akous.TrackFile (Track (..), loadTrack) where
+
+import Akous.Fault (range)
+import Akous.Instrument (Instrument)
+import Akous.InstrumentFile (loadInstrumentFiles)
+import Akous.LoadError
+import Akous.Mix
+import Akous.Score (Score, loadScore, playedChannels)
+import Akous.TomlFile
+import Control.Applicative ((<|>))
+import Control.Exception (displayException, throwIO, try)
+import Control.Monad (forM_, when)
+import Data.Containers.ListUtils (nubOrd)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (catMaybes, fromMaybe)
+import qualified Data.Set as Set
+import Data.Text (Text)
+import qualified Data.Text as Text
+import Data.Traversable (mapAccumM)
+import System.FilePath (replaceFileName)
+import Toml.Semantics (Table')
+import Toml.Syntax (Position)
+
+-- | A score, its instruments and the way they are mixed, ready for any sample
+-- rate.
+data Track = Track
+    { trackScore :: Score
+    , trackTailSeconds :: Double
+    , trackChannels :: Map.Map Int (Instrument, Maybe Int)
+    -- ^ By MIDI channel, each with the number of its group.
+    , trackGroups :: [Group]
+    , trackBus :: MusicBus
+    , trackFiles :: [FilePath]
+    -- ^ Every file that the track was loaded from, each path once: the track, the
+    -- score, the instruments and their recordings. A relative path starts where the
+    -- one given to 'loadTrack' does.
+    }
+
+-- | Read a track file, and the score and instruments that it names by paths
+-- relative to it. A field that is not known, a value that 'render' would refuse at
+-- every sample rate, a group that is not in the file, and a note on a channel that
+-- the track does not list are errors.
+--
+-- An error in a file that the track names is an error in the track, at the field
+-- that names it, and its problem is the whole message for that file.
+--
+-- Channels that give the same instrument path, written the same way, share its
+-- recordings. The file is read once.
+loadTrack :: FilePath -> IO (Either LoadError Track)
+loadTrack path = readToml path trackFrom >>= either (pure . Left) (try . addFiles path)
+
+-- | A track without what its files hold.
+data Unread = Unread
+    { unreadScore :: FilePath
+    , unreadTail :: Double
+    , unreadChannels :: Map.Map Int (Named, Maybe Int)
+    , unreadGroups :: [Group]
+    , unreadBus :: MusicBus
+    }
+
+-- | A path as it is written, and its field.
+type Named = (String, FilePath)
+
+-- | Read the files, once the track file is known to be right. Throws a 'LoadError'.
+addFiles :: FilePath -> Unread -> IO Track
+addFiles path unread = do
+    score <- named ("score", unreadScore unread) loadScore
+    forM_ (Set.lookupMin (playedChannels score `Set.difference` Map.keysSet (unreadChannels unread))) $ \channel ->
+        throwIO (wrong Nothing (Just "channels")
+            ("must list channel " ++ show channel ++ ", because the score has notes on it") path)
+    (loaded, channels) <- mapAccumM addInstrument Map.empty (unreadChannels unread)
+    let instruments = Map.toList loaded
+    pure Track
+        { trackScore = score
+        , trackTailSeconds = unreadTail unread
+        , trackChannels = channels
+        , trackGroups = unreadGroups unread
+        , trackBus = unreadBus unread
+        , trackFiles = nubOrd (path : map beside (unreadScore unread : map fst instruments)
+            ++ concatMap (snd . snd) instruments)
+        }
+  where
+    beside = replaceFileName path
+    named :: Named -> (FilePath -> IO (Either LoadError a)) -> IO a
+    named (field, name) load = load (beside name) >>= either (throwIO . inside) pure
+      where inside err = wrong Nothing (Just field) (displayException err) path
+    addInstrument known (file@(_, name), number') = do
+        found <- maybe (named file loadInstrumentFiles) pure (Map.lookup name known)
+        pure (Map.insert name found known, (fst found, number'))
+
+trackFrom :: Table' Position -> Load Unread
+trackFrom contents = do
+    top <- section "" ["score", "tail_seconds", "channels", "groups", "music"] contents
+    score <- required top "score" string
+    tailSeconds <- numberOr 10 top "tail_seconds"
+    obey top (range "trackTailSeconds" "tail_seconds" 0 600 tailSeconds)
+    groups <- fromMaybe Map.empty <$> optional top "groups" (tableOf group)
+    channels <- required top "channels" (channelsIn (Map.keys groups))
+    bus <- fromMaybe defaultMusicBus <$> optional top "music" music
+    pure (Unread score tailSeconds channels (Map.elems groups) bus)
+
+-- | Channels by number, given the names of the groups in order.
+channelsIn :: [Text] -> Reader (Map.Map Int (Named, Maybe Int))
+channelsIn groups field value = do
+    entry <- table (field ++ ".") (map (Text.pack . show) numbers) field value
+    found <- traverse (\n -> fmap ((,) n) <$> optional entry (Text.pack (show n)) (channelIn groups)) numbers
+    when (null (catMaybes found)) $ refuse field "must list at least one channel"
+    pure (Map.fromList (catMaybes found))
+  where
+    numbers = [1 .. 16 :: Int]
+
+channelIn :: [Text] -> Reader (Named, Maybe Int)
+channelIn groups field value = do
+    entry <- table (field ++ ".") ["instrument", "group"] field value
+    (,) <$> required entry "instrument" (\name path -> (,) name <$> string name path)
+        <*> optional entry "group" groupNumber
+  where
+    groupNumber name chosen = do
+        wanted <- string name chosen
+        maybe (refuse name ("must be the name of a group in this file (found " ++ show wanted ++ ")")) pure
+            (lookup (Text.pack wanted) (zip groups [1 ..]))
+
+group :: Reader Group
+group field value = do
+    entry <- table (field ++ ".") ["drive", "compress", "reverb"] field value
+    result <- Group <$> optional entry "drive" number <*> optional entry "compress" compressor
+        <*> optional entry "reverb" reverb
+    result <$ obey entry (checkGroup result)
+
+compressor :: Reader Compressor
+compressor field value = do
+    entry <- table (field ++ ".") ["threshold_db", "ratio", "attack_ms", "release_ms"] field value
+    result <- Compressor <$> required entry "threshold_db" number <*> required entry "ratio" number
+        <*> required entry "attack_ms" number <*> required entry "release_ms" number
+    result <$ obey entry (checkCompressor Nothing result)
+
+reverb :: Reader Reverb
+reverb field value = do
+    entry <- table (field ++ ".") ["amount", "decay_seconds"] field value
+    result <- Reverb <$> required entry "amount" number <*> required entry "decay_seconds" number
+    result <$ obey entry (checkReverb result)
+
+music :: Reader MusicBus
+music field value = do
+    entry <- table (field ++ ".") ["compress", "saturation", "top_hz", "level", "ceiling"] field value
+    result <- MusicBus
+        <$> ((<|> musicCompressor defaultMusicBus) <$> optional entry "compress" compressor)
+        <*> ((<|> musicSaturation defaultMusicBus) <$> optional entry "saturation" number)
+        <*> ((<|> musicTopHz defaultMusicBus) <$> optional entry "top_hz" number)
+        <*> numberOr (musicLevel defaultMusicBus) entry "level"
+        <*> numberOr (musicCeiling defaultMusicBus) entry "ceiling"
+    result <$ obey entry (checkMusicBus Nothing result)
