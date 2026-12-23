@@ -86,5 +86,9 @@ void akous_engine_render(AkousEngine *engine, size_t frames, float *output);
 /* The same for frames that belong to a time that may have passed. Requests from after that
  * time are left for later, with all behind them. */
 void akous_engine_render_at(AkousEngine *engine, uint64_t time, size_t frames, float *output);
+/* For the audio thread: until when nothing happens, which is the time of the next request, or
+ * UINT64_MAX if none waits. Frames before that would change nothing that anybody can see, and
+ * can be left out if nobody hears them. It is zero while something plays or fades. */
+uint64_t akous_engine_idle_until(const AkousEngine *engine);
 
 #endif

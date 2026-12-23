@@ -310,3 +310,15 @@ void akous_engine_render_at(AkousEngine *engine, uint64_t time, size_t frames, f
     report(engine);
     clear_faded(engine);
 }
+
+uint64_t akous_engine_idle_until(const AkousEngine *engine)
+{
+    uint64_t taken = atomic_load_explicit(&engine->taken, memory_order_relaxed);
+    int fades = engine->fading
+        || (engine->state == AKOUS_FINISHED && engine->parts[0].performance);
+    if (engine->state == AKOUS_PLAYING || fades)
+        return 0;
+    if (taken == atomic_load_explicit(&engine->sent, memory_order_acquire))
+        return UINT64_MAX;
+    return engine->requests[taken % AKOUS_REQUESTS].time;
+}

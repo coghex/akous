@@ -13,12 +13,13 @@
 #define SECOND UINT64_C(1000000000)
 /* How often the thread looks at the clock, or at the sound card. */
 #define NAP (SECOND / 100)
-/* The most that the clock makes up for at once. After more than that, it goes on from now. */
-#define LONGEST_LAG (10 * SECOND)
 #define BLOCK 512
 
 struct AkousOutput {
     unsigned rate, patience;
+    uint64_t (*clock)(void);
+    /* When it was started. Its thread may only come to run later. */
+    uint64_t begun;
     /* Whether the device is open. Only the thread changes it once that runs. */
     int card;
     ma_device device;
@@ -73,7 +74,7 @@ static void ask(ma_device *device, void *frames, const void *input, ma_uint32 co
     (void)input;
     if (engine)
         akous_engine_render(engine, count, frames);
-    atomic_store_explicit(&output->asked, akous_now(), memory_order_release);
+    atomic_store_explicit(&output->asked, output->clock(), memory_order_release);
 }
 
 static ma_result open_card(AkousOutput *output, const AkousCards *cards)
@@ -108,10 +109,11 @@ void akous_output_open(AkousOutput *output, int wanted, const AkousCards *cards)
     static const ma_backend backends[] = {ma_backend_pulseaudio, ma_backend_alsa};
 #endif
     /* Long enough for a change to another sound card, which can take seconds. */
-    static const AkousCards usual = {backends, sizeof(backends) / sizeof(backends[0]), NULL, 5000};
+    static const AkousCards usual = {backends, sizeof(backends) / sizeof(backends[0]), NULL, 5000, NULL};
     memset(output, 0, sizeof(*output));
     atomic_init(&output->engine, NULL);
-    atomic_init(&output->asked, akous_now());
+    output->clock = cards && cards->clock ? cards->clock : akous_now;
+    atomic_init(&output->asked, output->clock());
     atomic_init(&output->closing, 0);
     atomic_init(&output->has_problem, 0);
     output->rate = AKOUS_SILENT_RATE;
@@ -164,24 +166,32 @@ static void watch_card(AkousOutput *output)
     }
 }
 
+/* The first frame that is not before a time, at a rate and from a start. */
+static uint64_t frame_at(uint64_t time, uint64_t start, uint64_t rate)
+{
+    uint64_t elapsed = time > start ? time - start : 0;
+    return elapsed / SECOND * rate + (elapsed % SECOND * rate + SECOND - 1) / SECOND;
+}
+
 /* Ask for frames as the time for them comes, from a time on. It may be long after that time,
- * when a sound card has gone or the machine is busy. Music that played then goes on by all
- * of it, and a request only counts from when it was made. */
+ * when a sound card has gone, the machine is busy or the program was suspended. Music that
+ * played then goes on by all of it, and a request only counts from when it was made. */
 static void keep_time(AkousOutput *output, uint64_t start)
 {
     AkousEngine *engine = atomic_load_explicit(&output->engine, memory_order_acquire);
-    uint64_t done = 0;
+    uint64_t rate = output->rate, done = 0;
     while (!closing(output)) {
-        uint64_t time = akous_now(), elapsed = time - start;
-        uint64_t due = elapsed / SECOND * output->rate + elapsed % SECOND * output->rate / SECOND;
-        if (due - done > LONGEST_LAG / SECOND * output->rate) {
-            start = time;
-            due = done = 0;
-        }
+        uint64_t due = frame_at(output->clock(), start, rate);
         while (done < due && !closing(output)) {
+            /* Or a long time without music would take long to make up for. */
+            uint64_t next = frame_at(akous_engine_idle_until(engine), start, rate);
+            if (next > done) {
+                done = next < due ? next : due;
+                continue;
+            }
             size_t count = due - done < BLOCK ? (size_t)(due - done) : BLOCK;
-            uint64_t time_of = start + done / output->rate * SECOND + done % output->rate * SECOND / output->rate;
-            akous_engine_render_at(engine, time_of, count, output->unheard);
+            uint64_t time = start + done / rate * SECOND + done % rate * SECOND / rate;
+            akous_engine_render_at(engine, time, count, output->unheard);
             done += count;
         }
         nap();
@@ -191,7 +201,7 @@ static void keep_time(AkousOutput *output, uint64_t start)
 static void *run(void *argument)
 {
     AkousOutput *output = argument;
-    uint64_t start = akous_now();
+    uint64_t start = output->begun;
     if (output->card) {
         watch_card(output);
         if (closing(output))
@@ -208,6 +218,7 @@ static void *run(void *argument)
 int akous_output_start(AkousOutput *output, AkousEngine *engine)
 {
     sigset_t all, before;
+    output->begun = output->clock();
     atomic_store_explicit(&output->engine, engine, memory_order_release);
     /* Signals are for the program's own threads. */
     sigfillset(&all);

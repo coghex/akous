@@ -32,6 +32,12 @@ import Tracks (loaded, musicAt, put, putBytes)
 foreign import ccall unsafe "akous_resume" cResume :: Ptr Performance -> IO ()
 foreign import ccall safe "akous_render" cRender :: Ptr Performance -> Ptr () -> CSize -> Ptr CFloat -> IO CInt
 
+foreign import ccall unsafe "test_no_cards_or_time" cNoCardsOrTime :: IO (Ptr Cards)
+foreign import ccall unsafe "test_card_stop_time" cCardStopTime :: Ptr Card -> IO ()
+foreign import ccall unsafe "test_clock" cClock :: IO Word64
+foreign import ccall unsafe "test_clock_move" cClockMove :: Word64 -> IO ()
+foreign import ccall unsafe "test_clock_hold" cClockHold :: CInt -> IO ()
+
 data Card
 foreign import ccall unsafe "test_no_cards" cNoCards :: IO (Ptr Cards)
 foreign import ccall unsafe "test_card_create" cCard :: CInt -> CInt -> CInt -> CSize -> IO (Ptr Card)
@@ -79,12 +85,18 @@ data Hooks = Hooks
     -- ^ The first is done at the next gap between two reads of what other threads change, the
     -- second at the one after that, and so on.
     , madeCount, freedCount :: IORef Int
+    , timedCount :: IORef Int
+    -- ^ How many requests have got their time.
     }
 
 -- | All performances must be freed when this returns, however it does.
 counting :: (Output -> IO Driver) -> Settings -> (Hooks -> Akous -> IO a) -> IO a
-counting open settings action = do
-    hooks <- Hooks <$> newIORef (pure True) <*> newIORef (pure ()) <*> newIORef [] <*> newIORef 0 <*> newIORef 0
+counting = countingBy (readClock usualMeans)
+
+-- | With another clock.
+countingBy :: IO Word64 -> (Output -> IO Driver) -> Settings -> (Hooks -> Akous -> IO a) -> IO a
+countingBy time open settings action = do
+    hooks <- Hooks <$> newIORef (pure True) <*> newIORef (pure ()) <*> newIORef [] <*> newIORef 0 <*> newIORef 0 <*> newIORef 0
     let means = Means
             { openDriver = open
             , makePerformance = \material number place -> do
@@ -94,6 +106,7 @@ counting open settings action = do
                     createPerformance material number place
             , freePerformance = \performance -> count (freedCount hooks) >> destroyPerformance performance
             , beforeCollecting = join (readIORef (collecting hooks))
+            , readClock = time <* count (timedCount hooks)
             , betweenReads = join (atomicModifyIORef' (between hooks) (\acts -> (drop 1 acts, sequence_ (take 1 acts))))
             }
         count counter = atomicModifyIORef' counter (\n -> (n + 1, ()))
@@ -941,53 +954,115 @@ spec = around withTracks $ do
                     eventually "going on" ((> before + 0.1) . statusPosition <$> status akous)
                     statusMusic <$> status akous `shouldReturn` Playing
 
-        it "a request counts from when it was made, also if the sound card had gone by then" $ \Tracks' {second, minute} -> do
-            -- The card says nothing any more, and that is noticed after three seconds. The music
-            -- that plays goes on by all of them, and what comes in between starts in between.
-            let outage requests check = bracket (cCard 44100 0 3000 0) cCardDestroy $ \card -> do
-                    cards <- cCards card
-                    counting (\_ -> outputDriver True cards) defaultSettings $ \_ akous -> do
-                        long <- prepared akous minute
-                        short <- prepared akous second
-                        play akous long `shouldReturn` Accepted
-                        eventually "played" ((> 0.1) . statusPosition <$> status akous)
-                        begun <- getMonotonicTime
-                        cCardFault card 3
+        -- The clock of these only goes on when they say so. So a slow machine changes nothing, and
+        -- a position is exact, but for a request that waits for the next block of 512 frames.
+        let -- Requests, and how much time goes by after them. The output only sees the time at the end.
+            suspended hooks akous parts = (`finally` cClockHold 0) $ do
+                cClockHold 1
+                -- It may just have looked at the clock before that, which has not moved yet.
+                forM_ parts $ \(gone, requests) -> do
+                    earlier <- readIORef (timedCount hooks)
+                    -- A request gets its time just before it is sent. They are sent in order, so when
+                    -- one more has its time, which changes no position, the others are sent.
+                    let more = [setMusicLevel akous 1 | not (null requests)]
+                    forM_ (requests ++ more) (`shouldReturn` Accepted)
+                    eventually "handed on" ((== earlier + length (requests ++ more)) <$> readIORef (timedCount hooks))
+                    cClockMove (round (gone * 1e9 :: Double))
+            -- Whatever is wrong is reported with the name of the case and what was found.
+            comesTo akous name state (from, to) = do
+                let right now = statusMusic now == state && statusPosition now >= from - 1e-6 && statusPosition now <= to + 1e-6
+                    waiting = status akous >>= \now -> unless (right now) (threadDelay 500 >> waiting)
+                timeout 30000000 waiting >>= \done -> when (null done) $ do
+                    now <- status akous
+                    expectationFailure (name ++ ": " ++ show now ++ " and should be " ++ show state ++ " from " ++ show from ++ " to " ++ show to)
+                -- The same a little later, for nothing goes on without the clock.
+                threadDelay 20000
+                now <- status akous
+                unless (right now) $ expectationFailure (name ++ ", later: " ++ show now)
+                pure (statusPosition now)
+            block = 512 / 44100
+            exactly place = (place - 1 / 44100, place + 1 / 44100)
+            -- A request can be that late, so what it starts is behind by as much.
+            within place = (place - block, place + 1 / 44100)
+
+        it "a request counts from when it was made, also if the sound card had gone by then" $ \Tracks' {second, minute} ->
+            -- The card says nothing any more, and that is noticed later. The music that plays goes on
+            -- by all of the time, and what comes in between starts in between.
+            forM_ [3, 14 :: Double] $ \gone -> do
+                -- It is noticed after the clock has moved, unless the machine is very slow.
+                let outage name requests expected = bracket (cCard 44100 0 600 0) cCardDestroy $ \card -> do
+                        cCardStopTime card
+                        cards <- cCards card
+                        countingBy cClock (\_ -> outputDriver True cards) defaultSettings $ \hooks akous -> do
+                            long <- prepared akous minute
+                            short <- prepared akous second
+                            play akous long `shouldReturn` Accepted
+                            eventually "played" ((> 0.1) . statusPosition <$> status akous)
+                            cCardFault card 3
+                            still <- standing akous
+                            suspended hooks akous [(gone - 1.25, []), (1.25, map ($ (short, akous)) requests)]
+                            eventually "noticed" (not . null . statusProblems <$> status akous)
+                            let (state, places) = expected still
+                            void (comesTo akous (name ++ ", " ++ show gone ++ " s") state places)
+                    -- Where it stands since the card has said nothing.
+                    standing akous = do
+                        found <- statusPosition <$> status akous
                         threadDelay 50000
-                        still <- statusPosition <$> status akous
-                        threadDelay 1500000
-                        asked <- getMonotonicTime
-                        forM_ requests $ \wanted -> wanted short akous `shouldReturn` Accepted
-                        done <- getMonotonicTime
-                        gone <- null . statusProblems <$> status akous
-                        eventually "noticed" (not . null . statusProblems <$> status akous)
-                        -- Unless the machine was so busy that it was noticed before.
-                        when gone $ check akous still begun asked done
-                now = getMonotonicTime
-            -- At the same time, for each takes seconds.
-            ends <- forM
-                [ outage [\short akous -> play akous short] $ \akous _ _ asked _ -> do
-                    -- It lasts for more than a second and a half, and three have gone by.
-                    found <- status akous
-                    late <- now
-                    statusPosition found `shouldSatisfy` (<= late - asked + 0.02)
-                    eventually "finished" ((== Finished) . statusMusic <$> status akous)
-                    now >>= (`shouldSatisfy` (>= asked + statusLength found - 0.02))
-                , outage [\_ akous -> seek akous 30] $ \akous _ _ asked _ -> do
-                    found <- status akous
-                    late <- now
-                    statusPosition found `shouldSatisfy` (\position -> position >= 30 && position <= 30 + late - asked + 0.02)
-                    -- It has made up for the time since then.
-                    eventually "in step" ((\position time -> position > 30 + time - asked - 0.3) . statusPosition <$> status akous <*> now)
-                , outage [\_ -> pause] $ \akous still begun asked _ -> do
-                    eventually "caught up" ((> still + 0.5) . statusPosition <$> status akous)
-                    threadDelay 100000
-                    position <- statusPosition <$> status akous
-                    position `shouldSatisfy` (\found -> found >= still + asked - begun - 0.2 && found <= still + 2.8)
-                , outage [] $ \akous still begun _ _ ->
-                    eventually "in step" ((\position time -> abs (position - still - (time - begun)) < 0.2) . statusPosition <$> status akous <*> now)
-                ] $ \one -> newEmptyMVar >>= \ended -> ended <$ forkFinally one (putMVar ended)
-            forM_ ends (takeMVar >=> either throwIO pure)
+                        later <- statusPosition <$> status akous
+                        if found == later then pure found else standing akous
+                outage "nothing" [] $ \still -> (Playing, exactly (still + gone))
+                outage "a play" [\(short, akous) -> play akous short] $ const (Playing, within 1.25)
+                outage "a seek" [\(_, akous) -> seek akous 30] $ const (Playing, within 31.25)
+                outage "a pause" [\(_, akous) -> pause akous] $ \still ->
+                    (Paused, (still + gone - 1.25 - 1 / 44100, still + gone - 1.25 + block))
+
+        it "music makes up for any time, and a request only for what came after it" $ \Tracks' {second, minute} -> do
+            cards <- cNoCardsOrTime
+            countingBy cClock (\_ -> outputDriver True cards) defaultSettings $ \hooks akous -> do
+                long <- prepared akous minute
+                short <- prepared akous second
+                let total = 60
+                    after' name parts state places = suspended hooks akous parts >> comesTo akous name state places
+                void $ after' "no track" [(36000, [])] Stopped (0, 0)
+                begun <- after' "a play after ten hours" [(36000, [setMusicLevel akous 0.5]), (20, [play akous long])] Playing (within 20)
+                void $ after' "no request" [(25, [])] Playing (exactly (begun + 25))
+                void $ after' "two seeks" [(12, [seek akous 5]), (15, [seek akous 30])] Playing (within 45)
+                still <- after' "a play and a pause" [(11, [play akous long]), (13, [pause akous])] Paused (11 - block, 11 + block)
+                void $ after' "a pause" [(36000, [])] Paused (still, still)
+                void $ after' "a resume" [(36000, [setMusicLevel akous 1]), (20, [resume akous])] Playing (within (still + 20))
+                void $ after' "the end" [(36000, [])] Finished (total, total)
+                void $ after' "a finished track" [(36000, []), (15, [seek akous 10])] Playing (within 25)
+                void $ after' "a stopped track" [(11, [stop akous]), (36000, [seek akous 7]), (15, [resume akous])] Playing (within 22)
+                void $ after' "a stop and a play" [(11, [stop akous]), (1, [play akous short])] Playing (within 1)
+
+        it "music keeps the time from before the output's thread runs" $ \Tracks' {minute} -> do
+            cards <- cNoCardsOrTime
+            -- The thread is seldom that late, so this is done many times.
+            forM_ [1 .. 100 :: Int] $ \turn ->
+                countingBy cClock (\_ -> outputDriver True cards) defaultSettings $ \hooks akous -> do
+                    long <- prepared akous minute
+                    suspended hooks akous [(0.5, [play akous long])]
+                    comesTo akous ("turn " ++ show turn) Playing (within 0.5)
+
+        it "it can end while music still makes up for ten hours" $ \_ -> inTemporaryDirectory $ \directory -> do
+            putBytes (directory </> "day.mid") (midi 480 [track [at 0 [0x90, 69, 100], endAt (960 * 36000)]])
+            put (directory </> "sine.toml") ["[[oscillator]]", "waveform = 'sine'", "[envelope]", "attack_ms = 0", "decay_ms = 0", "sustain = 1", "release_ms = 100"]
+            put (directory </> "day.toml") ["score = 'day.mid'", "[channels]", "1 = { instrument = 'sine.toml' }"]
+            day <- loadTrack (directory </> "day.toml") >>= loaded
+            cards <- cNoCardsOrTime
+            (rest, start) <- countingBy cClock (\_ -> outputDriver True cards) defaultSettings $ \hooks akous -> do
+                file <- prepared akous day
+                suspended hooks akous [(35000, [play akous file])]
+                eventually "making up" ((> 10) . statusPosition <$> status akous)
+                let look = (,) . statusPosition <$> status akous <*> getMonotonicTime
+                (place1, time1) <- look
+                threadDelay 100000
+                (place2, time2) <- look
+                place2 `shouldSatisfy` (< 34000)
+                -- How long the rest would take at that speed.
+                pure ((35000 - place2) * (time2 - time1) / (place2 - place1), time2)
+            took <- subtract start <$> getMonotonicTime
+            took `shouldSatisfy` (< rest / 4)
 
     it "keeps its rate, time and pitch when the sound card changes to another rate" $ \Tracks' {minute} ->
         bracket (cCard 44100 0 5000 400000) cCardDestroy $ \card -> do
@@ -1003,10 +1078,11 @@ spec = around withTracks $ do
                 -- The change comes with the next block at the latest.
                 let from = changed + 2000 :: Int
                 eventually "a second more" ((> from + 48000) . fromIntegral <$> cCardCount card)
+                before' <- fromIntegral <$> cCardCount card
                 position <- statusPosition <$> status akous
-                given <- fromIntegral <$> cCardCount card
+                given <- fromIntegral <$> cCardCount card :: IO Int
                 -- Some of what was given came before the change, and the start of the track after it began.
-                position `shouldSatisfy` (> fromIntegral (given - changed - 6000) / 48000)
+                position `shouldSatisfy` (> fromIntegral (before' - changed - 6000) / 48000)
                 position `shouldSatisfy` (< fromIntegral given / 44100 + 0.1)
                 statusProblems <$> status akous `shouldReturn` []
                 heard <- cCardHeard card >>= peekArray (2 * (from + 48000))

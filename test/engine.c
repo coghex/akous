@@ -382,6 +382,14 @@ static void block(Rig *rig, size_t frames, const char *what)
     }
     free(output);
     expect_report(rig, what);
+    int idle = rig->state != AKOUS_PLAYING;
+    /* Without a time a request has that of zero. */
+    uint64_t next = rig->ask_count ? rig->asks[0].time : UINT64_MAX;
+    for (size_t i = 0; i < rig->sounding_count; ++i)
+        idle = idle && (rig->sounding[i].fade == NO_FADE || is_over(rig, &rig->sounding[i]));
+    EXPECT(akous_engine_idle_until(rig->engine) == (idle ? next : 0),
+           "%s, frame %llu: idle until %llu", what, (unsigned long long)rig->frame,
+           (unsigned long long)akous_engine_idle_until(rig->engine));
 }
 
 static void run(Rig *rig, size_t frames, const char *what)

@@ -141,6 +141,8 @@ data Means = Means
     -- ^ The worker does this each time before it frees what the engine gave back.
     , betweenReads :: IO ()
     -- ^ A request and 'status' do this between any two reads of what other threads change.
+    , readClock :: IO Word64
+    -- ^ The time of a request, by the clock of the output.
     }
 
 -- | What asks the engine for frames, at a rate that does not change. After it is closed, it
@@ -159,6 +161,7 @@ usualMeans = Means
     , freePerformance = destroyPerformance
     , beforeCollecting = pure ()
     , betweenReads = pure ()
+    , readClock = clock
     }
 
 outputDriver :: Bool -> Ptr Cards -> IO Driver
@@ -260,7 +263,7 @@ work means akous engine alive discard = do
           where
             plain kind frame level = hand kind nullPtr frame level
             hand kind performance frame level = do
-                sent <- clock >>= send engine number kind performance frame level
+                sent <- readClock means >>= send engine number kind performance frame level
                 unless sent (collectAll >> threadDelay 2000 >> hand kind performance frame level)
             -- With a performance that begins at a place, unless the track has no length.
             starting kind track place frame

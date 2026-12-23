@@ -21,11 +21,48 @@ typedef struct {
 /* It cannot be started, it stops with an error, or it asks for no more and says nothing. */
 enum { NO_FAULT, WONT_START, BREAKS, FALLS_SILENT };
 
+/* A clock that only goes on when a test moves it, so that a slow machine changes nothing.
+ * While it is held, the output waits for the time, as in a program that is suspended. */
+uint64_t test_clock(void);
+void test_clock_move(uint64_t nanoseconds);
+void test_clock_hold(int hold);
+
+/* It starts at some time that is not zero. */
+static _Atomic uint64_t clock_time = 5000000000;
+static atomic_int clock_held;
+
+uint64_t test_clock(void)
+{
+    return atomic_load(&clock_time);
+}
+
+void test_clock_move(uint64_t nanoseconds)
+{
+    atomic_fetch_add(&clock_time, nanoseconds);
+}
+
+void test_clock_hold(int hold)
+{
+    atomic_store(&clock_held, hold);
+}
+
+static uint64_t output_clock(void)
+{
+    static const struct timespec moment = {0, 1000000};
+    while (atomic_load(&clock_held))
+        nanosleep(&moment, NULL);
+    return test_clock();
+}
+
 /* How to look for a sound card without finding any: by miniaudio's null backend alone, which
  * plays to nothing, and which must have been left out. */
 const AkousCards *test_no_cards(void);
+/* The same with the clock above. */
+const AkousCards *test_no_cards_or_time(void);
 
 Card *test_card_create(int rate, int fault, int patience, size_t room);
+/* Before it is opened: the output has the clock above. */
+void test_card_stop_time(Card *card);
 void test_card_destroy(Card *card);
 const AkousCards *test_card_cards(const Card *card);
 void test_card_change(Card *card, int rate);
@@ -39,7 +76,14 @@ const float *test_card_heard(const Card *card);
 const AkousCards *test_no_cards(void)
 {
     static const ma_backend backends[] = {ma_backend_null};
-    static const AkousCards cards = {backends, 1, NULL, 1000};
+    static const AkousCards cards = {backends, 1, NULL, 1000, NULL};
+    return &cards;
+}
+
+const AkousCards *test_no_cards_or_time(void)
+{
+    static const ma_backend backends[] = {ma_backend_null};
+    static const AkousCards cards = {backends, 1, NULL, 1000, output_clock};
     return &cards;
 }
 
@@ -137,8 +181,13 @@ Card *test_card_create(int rate, int fault, int patience, size_t room)
     card->config.custom.onDeviceUninit = close_device;
     card->config.custom.onDeviceStart = start_device;
     card->config.custom.onDeviceDataLoop = play_device;
-    card->cards = (AkousCards){backends, 1, &card->config, (unsigned)patience};
+    card->cards = (AkousCards){backends, 1, &card->config, (unsigned)patience, NULL};
     return card;
+}
+
+void test_card_stop_time(Card *card)
+{
+    card->cards.clock = output_clock;
 }
 
 void test_card_destroy(Card *card)
