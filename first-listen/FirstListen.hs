@@ -91,7 +91,7 @@ guitar :: Int -> Instrument
 guitar count = Instrument
     { oscillators = []
     , noises = []
-    , instrumentSamples = [Sample root False (root, root) (0, 127) level pans takes | (root, takes) <- chordTakes]
+    , instrumentSamples = [Sample root False (root, root) (0, 127) level pans Nothing takes | (root, takes) <- chordTakes]
     , ladderFilter = Nothing
     , amplitudeEnvelope = Envelope 60 0 1 (1000 * releaseSeconds)
     , instrumentDrive = 0
@@ -130,7 +130,7 @@ pieceEffects = Effects
     , effectsLevel = 0.48
     }
   where
-    strike = Instrument [] [] [Sample 64 True (0, 127) (0, 127) 1 [0] [strikeTake n (frequencyOf 64) | n <- [1, 2, 3]]]
+    strike = Instrument [] [] [Sample 64 True (0, 127) (0, 127) 1 [0] Nothing [strikeTake n (frequencyOf 64) | n <- [1, 2, 3]]]
         Nothing (Envelope 0 0 1 10) 0 1 0 Poly
 
 renderPiece :: Options -> IO (Either RenderError Rendering)
