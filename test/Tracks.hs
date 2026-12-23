@@ -216,6 +216,9 @@ failsWith :: FilePath -> [String] -> String -> Expectation
 failsWith directory arguments message =
     unchanged directory (akous arguments) >>= (`shouldBe` (ExitFailure 1, "", message ++ "\n"))
 
+tooManyLinks :: String
+tooManyLinks = "invalid argument (Too many levels of symbolic links)"
+
 -- Other paths to a folder, which links do not explain. macOS has two: one through
 -- the volume that holds every user's files, and one by the folder's number. Linux
 -- has none that a test can make, since a bind mount needs the superuser. The
@@ -837,10 +840,77 @@ spec = do
                     else akous ["render", directory </> "track.toml", directory </> "locked" </> "out.wav"]
             (code, output, problems) `shouldBe` (ExitFailure 1, "", "akous: cannot write OUTPUT: permission denied (Permission denied)\n")
             Bytes.readFile (directory </> "locked" </> "out.wav") >>= (`shouldBe` Text.pack "old")
-            -- A link that leads nowhere is no input, so nothing stands in the way of it.
+            -- Links in a circle, which look the same as too many links in a row.
             createFileLink "loop.wav" (directory </> "loop.wav")
-            failsWith directory ["render", directory </> "track.toml", directory </> "loop.wav"]
+            createFileLink "there.wav" (directory </> "back.wav")
+            createFileLink "back.wav" (directory </> "there.wav")
+            forM_ ["loop.wav", "back.wav", "there.wav"] $ \name -> failing name tooManyLinks
+            createFileLink "tone.toml/out.wav" (directory </> "through.wav")
+            failing "through.wav" "inappropriate type (Not a directory)"
+            -- A link to what is not there is no input, so nothing stands in the way of it.
+            createFileLink "nowhere.wav" (directory </> "dangling.wav")
+            failsWith directory ["render", directory </> "track.toml", directory </> "dangling.wav"]
                 "akous: cannot render the track: musicCompressor.compressorAttackMs"
+
+        it "fails before it renders if it cannot list a folder to tell two hard links apart" $ withFiles $ \directory -> do
+            let folder = directory </> "folder"
+            createDirectory folder
+            Bytes.writeFile (folder </> "take.wav") (wav pcm16 (le 2 5))
+            callProcess "ln" [folder </> "take.wav", folder </> "hard.wav"]
+            put (directory </> "chord.toml") (sampleLines ["folder/take.wav"])
+            put (directory </> "track.toml") (take 2 smallest ++ ["1 = { instrument = 'chord.toml' }"]
+                ++ ["[music]", "compress = { threshold_db = 0, ratio = 1, attack_ms = 1.7e308, release_ms = 0 }"])
+            let render' name = akous ["render", directory </> "track.toml", folder </> name]
+                failed problem = (ExitFailure 1, "", "akous: " ++ problem ++ "\n")
+            before <- everything directory
+            original <- getPermissions folder
+            (superuser, results) <- bracket_ (setPermissions folder (setOwnerReadable False original)) (setPermissions folder original) $
+                (,) <$> (readable <$> getPermissions folder) <*> mapM render' ["hard.wav", "take.wav"]
+            results `shouldBe`
+                [ failed (if superuser then "cannot render the track: musicCompressor.compressorAttackMs" else "cannot write OUTPUT: permission denied (Permission denied)")
+                , failed "OUTPUT is one of the files that the track was loaded from" ]
+            everything directory >>= \after -> (after == before) `shouldBe` True
+
+        it "fails before it renders if there are too many links on the way to say what OUTPUT is" $ withFiles $ \temporary -> do
+            directory <- canonicalizePath temporary
+            createDirectory (directory </> "assets")
+            putBytes (directory </> "assets" </> "score.wav") halfSecond
+            put (directory </> "assets" </> "chord.wav") (sampleLines ["last.wav", "twice.wav"])
+            Bytes.writeFile (directory </> "assets" </> "take.wav") (wav pcm16 (le 2 5))
+            -- Each link, and how many it takes to follow it. The track names them all,
+            -- or is loaded through them.
+            let links = [("last.wav", "take.wav", 1), ("twice.wav", "last.wav", 2), ("folder.wav", ".", 1), ("again.wav", "folder.wav", 2)
+                    , ("notes.wav", "score.wav", 1), ("sound.wav", "chord.wav", 1), ("song.wav", "track.wav", 1)] :: [(FilePath, FilePath, Int)]
+                track' = directory </> "assets" </> "song.wav"
+            put (directory </> "assets" </> "track.wav") ["score = 'folder.wav/notes.wav'", "[channels]", "1 = { instrument = 'again.wav/sound.wav' }"]
+            forM_ links $ \(name, target, _) -> createFileLink target (directory </> "assets" </> name)
+            -- Links in a row, each to the one before. The system says how many are too many.
+            let chain = directory </> "chain"
+                parent count = chain </> show count
+                most = 100 :: Int
+            createDirectory chain
+            forM_ [1 .. most] $ \count -> createDirectoryLink (if count == 1 then "../assets" else show (count - 1)) (parent count)
+            limit <- length . takeWhile id <$> mapM (doesDirectoryExist . parent) [1 .. most]
+            (limit > 3, limit < most) `shouldBe` (True, True)
+            let refused name
+                    | name `elem` ["folder.wav", "again.wav"] = "akous: OUTPUT is a folder, or a link to one"
+                    | otherwise = "akous: OUTPUT is one of the files that the track was loaded from"
+            forM_ [limit - 2 .. limit + 1] $ \count -> do
+                forM_ links $ \(name, _, more) ->
+                    failsWith directory ["render", track', parent count </> name]
+                        (if count + more > limit then "akous: cannot write OUTPUT: " ++ tooManyLinks else refused name)
+                forM_ ["take.wav", "score.wav", "chord.wav", "track.wav"] $ \name ->
+                    failsWith directory ["render", track', parent count </> name]
+                        (if count > limit then "akous: cannot write OUTPUT: " ++ tooManyLinks else refused name)
+            -- The other way round, a track loaded at the limit and a plain OUTPUT.
+            put (directory </> "assets" </> "plain.wav") ["score = 'score.wav'", "[channels]", "1 = { instrument = 'tone.wav' }"]
+            put (directory </> "assets" </> "tone.wav") (sampleLines ["take.wav"])
+            forM_ ["plain.wav", "score.wav", "tone.wav", "take.wav", "last.wav", "twice.wav", "notes.wav", "folder.wav"] $ \name ->
+                failsWith directory ["render", parent limit </> "plain.wav", directory </> "assets" </> name] (refused name)
+            -- At the limit, a name that is free can still be written.
+            (code, _, problems) <- akous ["render", track', parent limit </> "out.wav"]
+            (code, problems) `shouldBe` (ExitSuccess, "")
+            doesFileExist (directory </> "assets" </> "out.wav") >>= (`shouldBe` True)
 
         it "replaces a link and not the file it leads to, and gives the file the usual permissions" $ withFiles $ \directory -> do
             put (directory </> "track.toml") ("tail_seconds = 0" : smallest)

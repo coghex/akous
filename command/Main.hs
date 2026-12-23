@@ -7,8 +7,8 @@ import Control.Monad (when)
 import Data.List (isSuffixOf)
 import GHC.IO.Exception (IOException (..))
 import Report (report)
-import Replacing (replacesOneOf)
-import System.Directory (doesDirectoryExist, removeFile, renameFile)
+import Replacing (obstacle)
+import System.Directory (removeFile, renameFile)
 import System.Environment (getArgs)
 import System.Exit (die)
 import System.FilePath (takeDirectory)
@@ -44,11 +44,7 @@ settings = RenderSettings {sampleRate = 48000, voiceCount = 64, effectVoiceCount
 renderTrack :: FilePath -> FilePath -> IO String
 renderTrack path output = do
     track <- loadTrack path >>= either (failure . displayException) pure
-    -- A link to a folder could be on the way to an input, or to anything else.
-    folder <- doesDirectoryExist output
-    when folder $ failure "akous: OUTPUT is a folder, or a link to one"
-    replaced <- writing (output `replacesOneOf` trackFiles track)
-    when replaced $ failure "akous: OUTPUT is one of the files that the track was loaded from"
+    writing (output `obstacle` trackFiles track) >>= mapM_ (failure . ("akous: OUTPUT is " ++))
     (music, frames) <- rendered (trackMusic (sampleRate settings) track)
     when (frames > 3600 * second) $ failure "akous: the track is longer than one hour, with its tail"
     let (seconds, rest) = fromIntegral frames `divMod` second
