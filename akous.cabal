@@ -10,7 +10,7 @@ category: Sound
 build-type: Simple
 tested-with: GHC ==9.14.1
 extra-doc-files: README.md
-extra-source-files: portfolio/first-wall/*.mid, portfolio/first-wall/*.toml, cbits/akous_core.h, cbits/akous_formant.h, cbits/akous_mix.h, cbits/akous_sample.h, cbits/akous_setting.h, test/orchestra.h
+extra-source-files: portfolio/first-wall/*.mid, portfolio/first-wall/*.toml, cbits/*.h, cbits/miniaudio/miniaudio.h, cbits/miniaudio/LICENSE, test/*.h
 
 source-repository head
     type: git
@@ -28,17 +28,26 @@ library files
     exposed-modules: Akous.Fault, Akous.LoadError, Akous.TomlFile, Akous.TrackText
     build-depends: base >=4.22 && <4.23, bytestring, containers, text, toml-parser ^>=2.0.2
 
+-- The C core and what plays it live, for the library. Games do not see it.
+library live
+    import: language
+    hs-source-dirs: live
+    exposed-modules: Akous.Engine, Akous.Live, Akous.RenderError, Akous.Request
+    build-depends: base >=4.22 && <4.23, containers
+    c-sources: cbits/akous_core.c, cbits/akous_engine.c, cbits/akous_formant.c, cbits/akous_mix.c, cbits/akous_output.c, cbits/akous_sample.c, cbits/akous_setting.c
+    include-dirs: cbits
+    includes: akous_output.h
+    cc-options: -std=c11 -Wall -Wextra -Wpedantic
+    extra-libraries: m
+    if os(linux)
+        extra-libraries: dl, pthread
+
 library
     import: language
     hs-source-dirs: src
     exposed-modules: Akous
     other-modules: Akous.Audio, Akous.Instrument, Akous.InstrumentFile, Akous.KitFile, Akous.Mix, Akous.Score, Akous.TrackFile, Akous.WavFile
-    build-depends: base >=4.22 && <4.23, akous:files, bytestring, containers, directory, filepath, text, toml-parser ^>=2.0.2, vector
-    c-sources: cbits/akous_core.c, cbits/akous_formant.c, cbits/akous_mix.c, cbits/akous_sample.c, cbits/akous_setting.c
-    include-dirs: cbits
-    includes: akous_core.h
-    cc-options: -std=c11 -Wall -Wextra -Wpedantic
-    extra-libraries: m
+    build-depends: base >=4.22 && <4.23, akous:files, akous:live, bytestring, containers, directory, filepath, text, toml-parser ^>=2.0.2, vector
 
 executable akous
     import: language
@@ -61,15 +70,23 @@ executable stand-ins
     other-modules: Placing, StandIn
     build-depends: base >=4.22 && <4.23, akous, bytestring, directory, filepath, vector
 
+-- For checking the engine without a sound card.
+executable rehearsal
+    import: language
+    hs-source-dirs: rehearsal
+    main-is: Main.hs
+    ghc-options: -threaded
+    build-depends: base >=4.22 && <4.23, akous, akous:live, bytestring
+
 test-suite akous-test
     import: language
     type: exitcode-stdio-1.0
     hs-source-dirs: test, first-listen, command, stand-ins
     main-is: Main.hs
-    other-modules: Chokes, Controls, FirstListen, Formants, InstrumentFiles, Kits, Loops, Mono, Places, Placing, Portfolio, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Titles, TrackList, TrackLists, Tracks
+    other-modules: Chokes, Controls, Engines, FirstListen, Formants, HeldUp, InstrumentFiles, Kits, Live, Loops, Mono, Places, Placing, Portfolio, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Titles, TrackList, TrackLists, Tracks
     ghc-options: -threaded
-    c-sources: test/moving.c, test/orchestra.c, test/places.c, test/reading.c, test/ringing.c
+    c-sources: test/card.c, test/engine.c, test/moving.c, test/orchestra.c, test/places.c, test/reading.c, test/ringing.c
     include-dirs: cbits, test
     cc-options: -std=c11 -Wall -Wextra
     build-tool-depends: akous:akous, akous:first-listen, akous:stand-ins
-    build-depends: base >=4.22 && <4.23, akous, akous:files, bytestring, containers, directory, filepath, hspec, process, vector
+    build-depends: base >=4.22 && <4.23, akous, akous:files, akous:live, bytestring, containers, directory, filepath, hspec, process, vector

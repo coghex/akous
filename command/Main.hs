@@ -39,7 +39,9 @@ usage = "Usage: akous render TRACK OUTPUT.wav\n\n\
     \Render a track file to a 48 kHz, 24-bit stereo WAV file. No sound is played."
 
 settings :: RenderSettings
-settings = RenderSettings {sampleRate = 48000, voiceCount = 64, effectVoiceCount = 1, noiseSeed = 1}
+settings = RenderSettings
+    { sampleRate = 48000, voiceCount = settingsVoices defaultSettings, effectVoiceCount = 1
+    , noiseSeed = settingsSeed defaultSettings }
 
 renderTrack :: FilePath -> FilePath -> IO String
 renderTrack path output = do

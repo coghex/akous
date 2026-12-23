@@ -3,23 +3,22 @@ module Main (main) where
 import Akous
 import qualified Chokes
 import qualified Controls
-import Control.Concurrent (forkIO, killThread, threadDelay)
-import Control.Exception (bracket)
-import Control.Monad (forM, forM_, forever)
+import Control.Monad (forM, forM_)
 import Data.Bits (shiftL, shiftR, xor, (.|.))
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
 import Data.Either (isLeft)
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, nub, sort, sortOn, tails)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import FirstListen
+import qualified Engines
 import qualified Formants
-import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32)
+import HeldUp (heldUp)
 import qualified InstrumentFiles
 import qualified Kits
+import qualified Live
 import qualified Loops
 import qualified Mono
 import Mono (seat)
@@ -126,24 +125,6 @@ sharesTime work = attempts (10 :: Int)
     attempts left' = do
         share <- heldUp work
         if share < 0.5 || left' == 1 then share `shouldSatisfy` (< 0.5) else attempts (left' - 1)
-
--- The longest time another thread was held up, as a share of the whole.
-heldUp :: IO () -> IO Double
-heldUp work = do
-    latest <- getMonotonicTime >>= newIORef
-    longest <- newIORef 0
-    let note = do
-            now <- getMonotonicTime
-            previous <- readIORef latest
-            writeIORef latest now
-            modifyIORef' longest (max (now - previous))
-    bracket (forkIO (forever (threadDelay 200 >> note))) killThread $ \_ -> do
-        start <- getMonotonicTime
-        writeIORef latest start
-        work
-        note
-        finish <- getMonotonicTime
-        (/ (finish - start)) <$> readIORef longest
 
 -- Rates, times in milliseconds and the whole number of frames they stand for.
 -- Hardly any is exact in milliseconds, and each is worked out in several ways.
@@ -477,6 +458,8 @@ main = hspec $ do
     describe "channels with a place and a choke" Chokes.spec
 
     describe "a performance" Places.spec
+    describe "the engine" Engines.spec
+    describe "playing live" Live.spec
 
     describe "samples with ranges" Ranges.spec
 

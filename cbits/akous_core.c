@@ -1423,6 +1423,17 @@ static void finish_instrument(const Instrument *patch, const Player *player,
     *right *= player->right;
 }
 
+/* Decaying state would otherwise reach subnormal numbers, which are slow enough on some
+ * processors to make a paused track miss its deadline. A score that plays is left alone,
+ * so that nothing here can change what it sounds like. */
+static void settle_ladder(double *state)
+{
+    for (size_t i = 0; i < 4; ++i) {
+        if (fabs(state[i]) < 1e-100)
+            state[i] = 0.0;
+    }
+}
+
 static void mix_music(AkousPerformance *performance, double *out_left, double *out_right)
 {
     const AkousMaterial *material = performance->material;
@@ -1435,6 +1446,10 @@ static void mix_music(AkousPerformance *performance, double *out_left, double *o
         Player *player = &ensemble->players[voice->instrument];
         double l, r;
         voice_sample(ensemble, voice, &l, &r);
+        if (performance->paused) {
+            settle_ladder(voice->ladder_left);
+            settle_ladder(voice->ladder_right);
+        }
         player->sum_left += l;
         player->sum_right += r;
     }
@@ -1567,18 +1582,85 @@ static float clamp_output(double sample, int *clamped)
     return sample > 0.0 ? 1.0f : -1.0f;
 }
 
-int akous_render(AkousPerformance *performance, AkousEffects *effects, size_t frames,
-                 float *output)
+AkousLine akous_line(unsigned rate, double value)
+{
+    return (AkousLine){value, value, rate / 20.0, 0};
+}
+
+int akous_line_over(const AkousLine *line)
+{
+    return (double)line->gone >= line->length;
+}
+
+static double line_value(const AkousLine *line)
+{
+    if (akous_line_over(line))
+        return line->to;
+    return line->from + (line->to - line->from) * (double)line->gone / line->length;
+}
+
+void akous_line_go(AkousLine *line, double to)
+{
+    line->from = line_value(line);
+    line->to = to;
+    line->gone = 0;
+}
+
+static double next_of_line(AkousLine *line)
+{
+    double value = line_value(line);
+    ++line->gone;
+    return value;
+}
+
+/* Leaves a value within the limit as it is, to the bit. */
+static double limited(double value, double limit)
+{
+    return value > limit ? limit : value < -limit ? -limit : value;
+}
+
+/* The next frame of all music. */
+static void next_parts(AkousPart *parts, size_t part_count, double *out_left, double *out_right)
+{
+    /* Adding to these changes nothing, not even the sign of a zero. */
+    double left = -0.0, right = -0.0, ceiling = 0.0;
+    for (size_t i = 0; i < part_count; ++i) {
+        AkousPart *part = &parts[i];
+        if (part->gain.to == 0.0 && akous_line_over(&part->gain))
+            continue;
+        double l, r, gain = next_of_line(&part->gain);
+        next_music(part->performance, &l, &r);
+        left += l * gain;
+        right += r * gain;
+        ceiling = fmax(ceiling, part->performance->bus.ceiling);
+    }
+    *out_left = limited(left, ceiling);
+    *out_right = limited(right, ceiling);
+}
+
+int akous_block(AkousPart *parts, size_t part_count, AkousLine *level, AkousEffects *effects,
+                size_t frames, float *output)
 {
     int clamped = 0;
     for (size_t f = 0; f < frames; ++f) {
-        double music_left, music_right, effects_left, effects_right;
-        next_music(performance, &music_left, &music_right);
-        next_effects(effects, &effects_left, &effects_right);
-        output[2 * f] = clamp_output(music_left + effects_left, &clamped);
-        output[2 * f + 1] = clamp_output(music_right + effects_right, &clamped);
+        double music_left, music_right, effects_left = 0.0, effects_right = 0.0;
+        double gain = next_of_line(level);
+        next_parts(parts, part_count, &music_left, &music_right);
+        if (effects)
+            next_effects(effects, &effects_left, &effects_right);
+        output[2 * f] = clamp_output(music_left * gain + effects_left, &clamped);
+        output[2 * f + 1] = clamp_output(music_right * gain + effects_right, &clamped);
     }
     return clamped;
+}
+
+int akous_render(AkousPerformance *performance, AkousEffects *effects, size_t frames,
+                 float *output)
+{
+    unsigned rate = performance->material->set.rate;
+    AkousPart part = {performance, akous_line(rate, 1.0)};
+    AkousLine level = akous_line(rate, 1.0);
+    return akous_block(&part, 1, &level, effects, frames, output);
 }
 
 double akous_setting(const AkousPerformance *performance, size_t instrument, int setting)

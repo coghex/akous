@@ -3,8 +3,13 @@
 
 #include "akous_core.h"
 
-/* What the checks in places.c play: instruments, scores and performances of them. All
- * times are in frames. Running out of memory aborts. */
+/* What the checks in places.c and engine.c play: instruments, scores and performances of
+ * them. All times are in frames. Running out of memory aborts. */
+
+/* What went wrong first in the check that runs, or nothing. Only its own thread fails it. */
+extern char problem[400];
+void fail(const char *format, ...);
+#define EXPECT(condition, ...) do { if (!(condition)) fail(__VA_ARGS__); } while (0)
 
 #define NEVER UINT64_MAX
 #define RATE 8010
@@ -78,10 +83,12 @@ void free_score(Score *score);
 int comes_back(const Orchestra *orchestra, const Score *score, size_t item, uint64_t frame);
 int has_a_source(const Patch *patch, unsigned key, unsigned velocity);
 
-/* How the music is mixed: with nothing in the way, or with groups that drive, compress
- * and have reverbs, and the default music bus. */
-enum { BARE, MIXED };
+/* How the music is mixed: with nothing in the way, quietly or at full level, or with groups
+ * that drive, compress and have reverbs, and the default music bus. The loud ones are the same at four times the
+ * level, with a ceiling of 0.4 or 0.7 in place of 0.5. */
+enum { BARE, FULL, MIXED, LOUD, LOUDER };
 AkousMaterial *prepare(const Orchestra *orchestra, const Score *score, int mix);
+AkousMaterial *prepare_at(const Orchestra *orchestra, const Score *score, int mix, unsigned rate);
 
 /* A performance, with effects that never sound. */
 typedef struct {

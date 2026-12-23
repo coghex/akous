@@ -1,8 +1,22 @@
 #include "orchestra.h"
 
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+char problem[400];
+
+void fail(const char *format, ...)
+{
+    va_list values;
+    if (problem[0])
+        return;
+    va_start(values, format);
+    vsnprintf(problem, sizeof(problem), format, values);
+    va_end(values);
+}
 
 void *obtain(size_t size)
 {
@@ -211,7 +225,12 @@ static void set_instrument(AkousInstruments *set, size_t index, const Patch *pat
 
 AkousMaterial *prepare(const Orchestra *orchestra, const Score *score, int mix)
 {
-    AkousMaterial *material = akous_material_create(RATE, 7, orchestra->count, 2, score->count,
+    return prepare_at(orchestra, score, mix, RATE);
+}
+
+AkousMaterial *prepare_at(const Orchestra *orchestra, const Score *score, int mix, unsigned rate)
+{
+    AkousMaterial *material = akous_material_create(rate, 7, orchestra->count, 2, score->count,
                                                     score->move_count);
     check(material != NULL);
     for (size_t i = 0; i < orchestra->count; ++i)
@@ -232,7 +251,7 @@ AkousMaterial *prepare(const Orchestra *orchestra, const Score *score, int mix)
     for (size_t i = 0; i < score->move_count; ++i)
         akous_change(material, i, score->moves[i].frame, score->moves[i].instrument,
                      score->moves[i].setting, score->moves[i].value);
-    if (mix == MIXED) {
+    if (mix >= MIXED) {
         for (size_t i = 0; i < orchestra->count; ++i)
             akous_join_group(material, i, i % 3);
         akous_group_drive(material, 0, 0.3);
@@ -241,7 +260,10 @@ AkousMaterial *prepare(const Orchestra *orchestra, const Score *score, int mix)
         akous_group_reverb(material, 1, 0.6, 0.2);
         akous_music_compressor(material, -18, 4, 80, 2000);
         akous_music_softener(material, 3000);
-        akous_music_levels(material, 0.3, 1, 0.5);
+        akous_music_levels(material, 0.3, mix == MIXED ? 1 : 4,
+                           mix == MIXED ? 0.5 : mix == LOUD ? 0.4 : 0.7);
+    } else if (mix == FULL) {
+        akous_music_levels(material, 0, 1, 1);
     } else {
         /* Exact, and far from the ceiling. */
         akous_music_levels(material, 0, 0.03125, 1);

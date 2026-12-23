@@ -1,6 +1,6 @@
--- | Read tracks, instruments, their recordings and MIDI scores from files, prepare
--- synthesized and sampled instruments, render timed notes and effects to stereo
--- memory, and write the result to a WAV file.
+-- | Read tracks, instruments, their recordings and MIDI scores from files, and play a
+-- track through the sound card. Or prepare synthesized and sampled instruments, render
+-- timed notes and effects to stereo memory, and write the result to a WAV file.
 --
 -- Music and effects meet only at the output. Music instruments pass through
 -- their group, if they have one, and then the music bus. Effects have their own
@@ -52,17 +52,38 @@ module Akous
     , RenderError (..)
     , render
     , loadInstrument
+    -- * Playing live
+    , withAkous
+    , Akous
+    , Settings (..)
+    , Output (..)
+    , defaultSettings
+    , prepareTrack
+    , Prepared
+    , play
+    , pause
+    , resume
+    , stop
+    , seek
+    , setMusicLevel
+    , Accepted (..)
+    , status
+    , Status (..)
+    , MusicState (..)
     ) where
 
 import Akous.Audio (Audio (..), audioPeak, audioSamples, foldPieces, writeWav)
+import Akous.Engine (Material, Performance, createPerformance, destroyPerformance)
 import Akous.Fault (Fault (..), framesIn, validTime, within)
 import Akous.Instrument
 import Akous.InstrumentFile (loadInstrument)
+import Akous.Live
 import Akous.LoadError (LoadError (..))
 import Akous.Mix
+import Akous.RenderError (RenderError (..), allocationError)
 import Akous.Score (Action (..), Event (..), Score, eventsAt, loadScore)
 import Akous.TrackFile (Drum (..), Patch (..), Track (..), loadTrack)
-import Control.Exception (Exception, bracket, catch, throwIO)
+import Control.Exception (bracket, finally, mask, onException, throwIO, try)
 import Control.Monad (foldM, forM_, unless, when)
 import Data.Bifunctor (first)
 import Data.Containers.ListUtils (nubOrd)
@@ -71,7 +92,8 @@ import qualified Data.Sequence as Seq
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import Foreign.C.Types (CDouble (..), CFloat (..), CInt (..), CSize (..), CUInt (..))
-import Foreign.ForeignPtr (mallocForeignPtrArray, withForeignPtr)
+import Foreign.Concurrent (newForeignPtr)
+import Foreign.ForeignPtr (ForeignPtr, finalizeForeignPtr, mallocForeignPtrArray, withForeignPtr)
 import Foreign.Marshal.Array (advancePtr)
 import Foreign.Marshal.Utils (fromBool)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
@@ -142,11 +164,6 @@ data Rendering = Rendering
     , skippedEffects :: Word64
     }
 
--- | Invalid fields, a score too long to count in frames, or failure to allocate
--- the prepared core.
-newtype RenderError = RenderError String deriving (Eq, Show)
-instance Exception RenderError
-
 -- | The events of a score at a sample rate, in order, and its length in frames,
 -- which is when its last track ends. Any rate that 'render' accepts will do.
 --
@@ -209,8 +226,6 @@ trackMusic rate track = do
         (Just (Right drums), ControlChange _ _) -> [Event frame place action | (place, _) <- Map.elems drums]
 
 data Instruments
-data Material
-data Performance
 data EffectPlayer
 
 -- An unsafe call holds up every other Haskell thread, so only calls that take a
@@ -264,11 +279,9 @@ foreign import ccall unsafe "akous_music_levels" cMusicLevels
     :: Ptr Material -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall safe "akous_prepare" cPrepare :: Ptr Material -> IO CInt
 foreign import ccall safe "akous_effects_prepare" cEffectsPrepare :: Ptr EffectPlayer -> IO CInt
-foreign import ccall safe "akous_performance_create" cPerformance
-    :: Ptr Material -> CSize -> Word64 -> CInt -> IO (Ptr Performance)
-foreign import ccall safe "akous_performance_destroy" cPerformanceDestroy :: Ptr Performance -> IO ()
 foreign import ccall safe "akous_render" cRender
     :: Ptr Performance -> Ptr EffectPlayer -> CSize -> Ptr CFloat -> IO CInt
+foreign import ccall unsafe "akous_resume" cResume :: Ptr Performance -> IO ()
 foreign import ccall unsafe "akous_skipped" cSkipped :: Ptr EffectPlayer -> IO Word64
 
 -- | Render the sum of the requested block lengths. Each length must be
@@ -278,22 +291,69 @@ render :: RenderSettings -> Music -> Effects -> [Int] -> IO (Either RenderError 
 render settings music effects blocks =
     case validate settings music effects blocks of
         Left err -> pure (Left err)
-        Right frames ->
-            catch (mapM_ checkAudio recordings >> Right <$> renderAudio frames) (pure . Left)
+        Right frames -> try $ do
+            checkRecordings (effectInstruments effects)
+            material <- newMaterial (sampleRate settings) (noiseSeed settings) music
+            withForeignPtr material (renderAudio frames) `finally` finalizeForeignPtr material
   where
+    renderAudio frames material =
+        created createEffects cEffectsDestroy $ \player -> do
+            effectSet <- cEffectsInstruments player
+            forM_ (zip3 [0..] (cutGroups [(instrument, Nothing) | instrument <- effectInstruments effects]) (effectInstruments effects)) $
+                \(index, cutGroup, instrument) -> prepareInstrument effectSet (sampleRate settings) index cutGroup instrument
+            prepareTriggers player settings (effectTriggers effects)
+            requireAllocation (cEffectsPrepare player)
+            created (createPerformance material (voiceCount settings) 0) destroyPerformance $ \performance -> do
+                cResume performance
+                buffer <- mallocForeignPtrArray (2 * frames)
+                (_, clamped) <- withForeignPtr buffer $ \samples ->
+                    foldM (renderBlock performance player) (samples, False) blocks
+                Rendering (Audio (sampleRate settings) frames buffer) clamped <$> cSkipped player
+    created create = bracket (allocated create)
+    createEffects = cEffects (fromIntegral (sampleRate settings)) (noiseSeed settings) (fromIntegral (effectVoiceCount settings))
+        (count (effectInstruments effects)) (count (effectTriggers effects)) (realToFrac (effectsLevel effects))
+    renderBlock performance player (samples, clamped) frames = do
+        now <- cRender performance player (fromIntegral frames) samples
+        pure (samples `advancePtr` (2 * frames), clamped || now /= 0)
+
+-- | Prepare a track to be played by an 'Akous', at the rate of its output. This does the slow
+-- work, so that 'play' does not have to, and no other call waits for it. The track is held
+-- to the rules of 'render' at that rate: one that could be loaded can still be wrong for it,
+-- such as one with a cutoff above half of it. It is also an error if the 'Akous' is closed,
+-- or is by the time that the track is ready.
+--
+-- The result can be played any number of times. It keeps the track's recordings in memory
+-- until nothing refers to it any more.
+prepareTrack :: Akous -> Track -> IO (Either RenderError Prepared)
+prepareTrack akous track = prepareWith akous $ \rate voices seed ->
+    case trackMusic rate track of
+        Left err -> pure (Left err)
+        Right (music, frames) -> case validate (RenderSettings rate voices 1 seed) music (Effects [] [] 1) [] of
+            Left err -> pure (Left err)
+            Right _ -> try ((, frames) <$> newMaterial rate seed music)
+
+-- | Everything about valid music that does not change while it plays. It is freed when
+-- nothing refers to it any more.
+newMaterial :: Int -> Word64 -> Music -> IO (ForeignPtr Material)
+newMaterial rate seed music = do
+    checkRecordings instruments
+    mask $ \restore -> do
+        made <- allocated $ cMaterial (fromIntegral rate) seed (count (musicChannels music))
+            (count (musicGroups music)) (count notes) (count changes)
+        material <- newForeignPtr made (cMaterialDestroy made)
+        restore (withForeignPtr material fill) `onException` finalizeForeignPtr material
+        pure material
+  where
+    fill material = do
+        set <- cMaterialInstruments material
+        forM_ (zip3 [0..] (cutGroups [(channelInstrument channel, channelChoke channel) | channel <- musicChannels music]) instruments) $
+            \(index, cutGroup, instrument) -> prepareInstrument set rate index cutGroup instrument
+        prepareEvents material notes
+        forM_ (zip [0..] changes) $ \(index, (frame, channel, setting, value)) ->
+            cChange material index frame (fromIntegral (channel - 1)) (fromIntegral (fromEnum setting)) value
+        prepareMix material set rate music
+        requireAllocation (cPrepare material)
     instruments = map channelInstrument (musicChannels music)
-    -- The cut group of each instrument, as the core counts them. Channels with one
-    -- choke number share the group of the first of them.
-    cutGroups = zipWith3 cutGroupOf [1 ..] instruments chokes
-    effectCutGroups = zipWith3 cutGroupOf [1 ..] (effectInstruments effects) (repeat Nothing)
-    cutGroupOf own instrument choke = case choke of
-        Just shared -> chokeGroups Map.! shared
-        Nothing | instrumentMode instrument == Mono -> own
-                | otherwise -> 0
-    chokes = map channelChoke (musicChannels music)
-    chokeGroups = Map.fromListWith min [(shared, own) | (own, Just shared) <- zip [1 ..] chokes]
-    recordings = [recordingAudio take' | instrument <- instruments ++ effectInstruments effects
-                                       , sample <- instrumentSamples instrument, take' <- sampleTakes sample]
     -- Notes are numbered by their place in this list, and their noise depends on
     -- the number, so what makes no sound stays out of it.
     notes = filter (not . isControl . eventAction) (musicEvents music)
@@ -306,56 +366,43 @@ render settings music effects blocks =
     controls = Map.fromList [ ((channel, controlNumber control), control)
                             | (channel, seat) <- zip [1 ..] (musicChannels music)
                             , control <- instrumentControls (channelInstrument seat) ]
-    -- Long enough to need foldPieces, so not part of validate.
-    checkAudio audio = do
-        valid <- foldPieces (\ok piece -> ok && Vector.all (\x -> x >= -1 && x <= 1) piece) True audio
-        unless valid (throwIO (RenderError "recordingAudio"))
-    renderAudio frames =
-        created createMaterial cMaterialDestroy $ \material ->
-        created createEffects cEffectsDestroy $ \player -> do
-            set <- cMaterialInstruments material
-            forM_ (zip3 [0..] cutGroups instruments) $ \(index, cutGroup, instrument) ->
-                prepareInstrument set settings index cutGroup instrument
-            prepareEvents material notes
-            forM_ (zip [0..] changes) $ \(index, (frame, channel, setting, value)) ->
-                cChange material index frame (fromIntegral (channel - 1)) (fromIntegral (fromEnum setting)) value
-            prepareMix material set settings music
-            requireAllocation (cPrepare material)
-            effectSet <- cEffectsInstruments player
-            forM_ (zip3 [0..] effectCutGroups (effectInstruments effects)) $ \(index, cutGroup, instrument) ->
-                prepareInstrument effectSet settings index cutGroup instrument
-            prepareTriggers player settings (effectTriggers effects)
-            requireAllocation (cEffectsPrepare player)
-            created (cPerformance material (fromIntegral (voiceCount settings)) 0 1) cPerformanceDestroy $ \performance -> do
-                buffer <- mallocForeignPtrArray (2 * frames)
-                (_, clamped) <- withForeignPtr buffer $ \samples ->
-                    foldM (renderBlock performance player) (samples, False) blocks
-                Rendering (Audio (sampleRate settings) frames buffer) clamped <$> cSkipped player
-    created create = bracket (create >>= \made -> made <$ when (made == nullPtr) allocationError)
-    createMaterial = cMaterial rate (noiseSeed settings) (count (musicChannels music))
-        (count (musicGroups music)) (count notes) (count changes)
-    createEffects = cEffects rate (noiseSeed settings) (fromIntegral (effectVoiceCount settings))
-        (count (effectInstruments effects)) (count (effectTriggers effects)) (realToFrac (effectsLevel effects))
-    rate = fromIntegral (sampleRate settings)
-    count :: [a] -> CSize
-    count = fromIntegral . length
-    renderBlock performance player (samples, clamped) frames = do
-        now <- cRender performance player (fromIntegral frames) samples
-        pure (samples `advancePtr` (2 * frames), clamped || now /= 0)
+
+-- The cut group of each instrument, as the core counts them, given its choke number.
+-- Those with one choke number share the group of the first of them.
+cutGroups :: [(Instrument, Maybe Int)] -> [CSize]
+cutGroups seats = zipWith cutGroupOf [1 ..] seats
+  where
+    cutGroupOf own (instrument, choke) = case choke of
+        Just shared -> chokeGroups Map.! shared
+        Nothing | instrumentMode instrument == Mono -> own
+                | otherwise -> 0
+    chokeGroups = Map.fromListWith min [(shared, own) | (own, (_, Just shared)) <- zip [1 ..] seats]
+
+-- Long enough to need foldPieces, so not part of validate.
+checkRecordings :: [Instrument] -> IO ()
+checkRecordings instruments = forM_ audios $ \audio -> do
+    valid <- foldPieces (\ok piece -> ok && Vector.all (\x -> x >= -1 && x <= 1) piece) True audio
+    unless valid (throwIO (RenderError "recordingAudio"))
+  where
+    audios = [ recordingAudio take' | instrument <- instruments
+                                    , sample <- instrumentSamples instrument, take' <- sampleTakes sample ]
+
+count :: [a] -> CSize
+count = fromIntegral . length
 
 -- What a controller's value asks its setting to be.
 askedOf :: Control -> Int -> CDouble
 askedOf (Control _ setting from to) value =
     cBetween (realToFrac from) (realToFrac to) (fromBool (setting == FilterCutoff)) (fromIntegral value / 127)
 
-allocationError :: IO a
-allocationError = throwIO (RenderError "core allocation failed")
+allocated :: IO (Ptr a) -> IO (Ptr a)
+allocated create = create >>= \made -> made <$ when (made == nullPtr) allocationError
 
 requireAllocation :: IO CInt -> IO ()
 requireAllocation action = action >>= \ok -> when (ok == 0) allocationError
 
-prepareInstrument :: Ptr Instruments -> RenderSettings -> CSize -> CSize -> Instrument -> IO ()
-prepareInstrument set settings index cutGroup instrument = do
+prepareInstrument :: Ptr Instruments -> Int -> CSize -> CSize -> Instrument -> IO ()
+prepareInstrument set rate index cutGroup instrument = do
     requireAllocation $
         cInstrument set index (fromIntegral (length (oscillators instrument)))
             (fromIntegral (length (noises instrument)))
@@ -384,7 +431,7 @@ prepareInstrument set settings index cutGroup instrument = do
     prepareEnvelope kind env =
         cEnvelope set index kind (frames (attackMs env)) (frames (decayMs env))
             (realToFrac (sustain env)) (frames (releaseMs env))
-    frames = realToFrac . framesIn (sampleRate settings)
+    frames = realToFrac . framesIn rate
 
 prepareSample :: Ptr Instruments -> CSize -> CSize -> Sample -> IO ()
 prepareSample set instrument index sample = do
@@ -408,8 +455,8 @@ prepareSample set instrument index sample = do
     (lowestKey, highestKey) = sampleKeys sample
     (lowestVelocity, highestVelocity) = sampleVelocities sample
 
-prepareMix :: Ptr Material -> Ptr Instruments -> RenderSettings -> Music -> IO ()
-prepareMix material set settings music = do
+prepareMix :: Ptr Material -> Ptr Instruments -> Int -> Music -> IO ()
+prepareMix material set rate music = do
     forM_ (zip [0..] (musicChannels music)) $ \(index, channel) -> do
         cPlace set index (realToFrac (channelLevel channel)) (realToFrac (channelPan channel))
         forM_ (channelGroup channel) (cJoinGroup material index . fromIntegral)
@@ -424,7 +471,7 @@ prepareMix material set settings music = do
         (realToFrac (musicCeiling bus))
   where
     bus = musicBus music
-    frames = realToFrac . framesIn (sampleRate settings)
+    frames = realToFrac . framesIn rate
     prepareCompressor send compressor =
         send (realToFrac (thresholdDb compressor)) (realToFrac (ratio compressor))
             (frames (compressorAttackMs compressor)) (frames (compressorReleaseMs compressor))

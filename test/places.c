@@ -18,20 +18,6 @@ const char *test_place(size_t index);
 /* The rendering that Places.hs describes, by a performance made paused at its start. */
 int test_place_render(size_t frames, float *output);
 
-static char problem[400];
-
-static void fail(const char *format, ...)
-{
-    va_list values;
-    if (problem[0])
-        return;
-    va_start(values, format);
-    vsnprintf(problem, sizeof(problem), format, values);
-    va_end(values);
-}
-
-#define EXPECT(condition, ...) do { if (!(condition)) fail(__VA_ARGS__); } while (0)
-
 /* Bit for bit. Frees both. */
 static int same(float *actual, float *expected, size_t frames, const char *format, ...)
 {

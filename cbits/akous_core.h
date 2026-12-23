@@ -18,9 +18,10 @@
  * Effects are played over a performance, and belong to neither. They have instruments and
  * voices of their own, and only one thread at a time may use them.
  *
- * The render thread may call akous_render, akous_pause, akous_resume and the functions
- * that only read. None of these allocates. Everything else allocates or takes long, and
- * belongs on another thread. Inputs are validated by the caller. */
+ * The render thread may call akous_block, akous_render, akous_pause, akous_resume, the
+ * functions of a line and those that only read. None of these allocates. Everything else
+ * allocates or takes long, and belongs on another thread. Inputs are validated by the
+ * caller. */
 typedef struct AkousInstruments AkousInstruments;
 typedef struct AkousMaterial AkousMaterial;
 typedef struct AkousPerformance AkousPerformance;
@@ -141,7 +142,35 @@ void akous_resume(AkousPerformance *performance);
  * there: the events there are performed once, no setting moves, and what sounds goes on. */
 uint64_t akous_position(const AkousPerformance *performance);
 
-/* Interleaved stereo. Returns whether any of it had to be clamped to full scale. */
+/* A gain that goes to a value in a straight line over 50 ms. With the length of that in
+ * frames, not rounded, as N, it is from + (to - from) k / N at the kth frame, counted from
+ * zero, and exactly to from the first whole k that is N or more. */
+typedef struct {
+    double from, to, length;
+    uint64_t gone;
+} AkousLine;
+/* One that stays at a value. */
+AkousLine akous_line(unsigned rate, double value);
+/* From the next frame, go to a value from where the line is by then. */
+void akous_line_go(AkousLine *line, double to);
+/* Whether it has come to its value. */
+int akous_line_over(const AkousLine *line);
+
+/* A performance and its gain. One whose gain has come to zero is not rendered any more. */
+typedef struct {
+    AkousPerformance *performance;
+    AkousLine gain;
+} AkousPart;
+
+/* The next block of output, which is interleaved stereo. This is the only function that
+ * makes any. It adds the performances, each after its own gain, and limits the sum of each
+ * channel to the highest ceiling of those that it adds. Then come the level of all music,
+ * the effects, which may be null, and the safety clamp. The performances have one rate.
+ * Returns whether any of the output had to be clamped to full scale. */
+int akous_block(AkousPart *parts, size_t part_count, AkousLine *level, AkousEffects *effects,
+                size_t frames, float *output);
+
+/* A block of one performance alone, at a gain and a level of one. */
 int akous_render(AkousPerformance *performance, AkousEffects *effects, size_t frames,
                  float *output);
 

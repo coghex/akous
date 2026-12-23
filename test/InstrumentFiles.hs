@@ -1,6 +1,6 @@
 module InstrumentFiles (spec, decimal, above, below, notFinite, largest) where
 
-import Akous
+import Akous hiding (play)
 import Control.Exception (displayException)
 import Control.Monad (forM_, when)
 import qualified Data.ByteString as Bytes
