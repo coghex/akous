@@ -4,7 +4,7 @@ import Akous
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (bracket)
 import Control.Monad (forM, forM_, forever)
-import Data.Bits (shiftL, (.|.))
+import Data.Bits (shiftL, shiftR, xor, (.|.))
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
 import Data.Either (isLeft)
@@ -16,6 +16,7 @@ import FirstListen
 import GHC.Clock (getMonotonicTime)
 import GHC.Float (castFloatToWord32)
 import qualified InstrumentFiles
+import Scores
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hGetContents')
@@ -201,6 +202,18 @@ recovery rate compressor end = do
 -- White noise, and nothing else.
 hiss :: Instrument
 hiss = sine {oscillators = [], noises = [Noise White 0.3]}
+
+-- The white noise of a numbered note, worked out here so that a change to the
+-- numbers, or to what they seed, is noticed.
+whiteNoise :: Word64 -> Word64 -> [Float]
+whiteNoise seed number =
+    [ realToFrac (fromIntegral (mix state `shiftR` 11) * 2 ** (-52) - 1 :: Double)
+    | state <- drop 1 (iterate (+ 0x9e3779b97f4a7c15) (mix (seed `xor` (number * 0xd1b54a32d192ed03)))) ]
+  where
+    mix z0 = z2 `xor` (z2 `shiftR` 31)
+      where
+        z1 = (z0 `xor` (z0 `shiftR` 30)) * 0xbf58476d1ce4e5b9
+        z2 = (z1 `xor` (z1 `shiftR` 27)) * 0x94d049bb133111eb
 
 -- Neither sequence is the other, even moved by a frame or two.
 unrelated :: [Float] -> [Float] -> Expectation
@@ -514,6 +527,56 @@ main = hspec $ do
         it "uses the chosen sample rate" $ do
             wave <- left <$> samples settings {sampleRate = 24000} [sine] [on 0 69 127] [2]
             near wave [0, realToFrac (sin (2 * pi * 440 / 24000 :: Double))]
+
+    scoreTests
+
+    describe "scores and controller changes" $ do
+        it "renders a score read from a file as the same events written in Haskell" $ do
+            let file = midi 480
+                    [ track [at 0 (tempo 200000), at 960 (tempo 100000), endAt 0]
+                    , track [at 0 [0x90, 45, 127], at 24 [52, 100], at 0 [0xb0, 74, 9], at 960 [45, 0], at 0 [0x80, 52, 0], endAt 0]
+                    , track [at 48 [0x91, 57, 80], at 100 [0x92, 33, 127], at 900 [0x81, 57, 64], endAt 9] ]
+                -- A tick is 20 frames, and from tick 960 on it is 10.
+                events =
+                    [ on 0 45 127, on 480 52 100, Event 480 1 (ControlChange 74 9), Event 960 2 (NoteOn 57 80)
+                    , Event 2960 3 (NoteOn 33 127), Event 19440 1 (ControlChange 45 0), off 19440 52
+                    , Event 20080 2 (NoteOff 57) ]
+            (read', end) <- eventsOf 48000 file
+            (read', end) `shouldBe` (events, 20170)
+            expected <- perform settings wall {musicEvents = events} strikes [fromIntegral end]
+            actual <- perform settings wall {musicEvents = read'} strikes [fromIntegral end]
+            sameResult actual expected
+            peak (heard actual) `shouldSatisfy` (> 0.1)
+
+        it "alters no sample of the music with controller changes anywhere in it" $ do
+            let layered = (sampled [-1, 1] [grit 300, grit 900, flat 500 0.4, flat 700 (-0.3)])
+                    {noises = [Noise White 0.2, Noise Pink 0.3], amplitudeEnvelope = Envelope 1 5 0.6 8}
+                music = (plain [layered, hiss] notes) {musicBus = defaultMusicBus}
+                notes = concat
+                    [ [ Event (400 * n) (1 + fromIntegral (n `mod` 3) `div` 2) (NoteOn 69 (90 + fromIntegral n))
+                      , Event (400 * n + 250) (1 + fromIntegral (n `mod` 3) `div` 2) (NoteOff 69) ] | n <- [0 .. 11] ]
+                changes frame = [Event frame channel (ControlChange controller value)
+                    | (channel, controller, value) <- [(1, 0, 127), (2, 7, 0), (1, 64, 127), (2, 123, 0), (1, 69, 90)]]
+                -- With one voice, a note takes that of the one still fading.
+                run events = perform settings {voiceCount = 1} music {musicEvents = events} noEffects [2500, 2500]
+            expected <- run notes
+            length (nub (heard expected)) `shouldSatisfy` (> 1000)
+            forM_ [0 .. length notes] $ \place -> do
+                let (earlier, later) = splitAt place notes
+                    frame = if null later then 4999 else minimum (map eventFrame later)
+                run (earlier ++ changes frame ++ later) >>= (`sameResult` expected)
+            run (concat [changes (eventFrame note) ++ [note] ++ changes (eventFrame note + 1) | note <- notes]) >>= (`sameResult` expected)
+            quiet <- perform settings (plain [hiss, hiss] (changes 0)) noEffects [10]
+            quiet `shouldBe` Result (replicate 20 0) False 0
+
+        it "numbers a note by its place among note-ons and note-offs" $
+            forM_ [0, 12345, maxBound] $ \seed -> do
+                let patch = hiss {noises = [Noise White 1]}
+                    -- Interleaved, overlapping, and with a note-off that ends nothing.
+                    score = [on 0 60 127, off 100 60, off 100 61, on 100 62 127, on 200 63 0, off 300 62, off 300 63, on 300 64 127]
+                output <- left <$> samples settings {noiseSeed = seed} [patch] score [400]
+                let expected = concat [take 100 (whiteNoise seed 1), take 200 (whiteNoise seed 4), take 100 (whiteNoise seed 8)]
+                near output expected
 
     describe "samples" $ do
         it "plays a take exactly as recorded on its own key and at its own rate" $
@@ -1653,6 +1716,8 @@ main = hspec $ do
                     , ("key", \v -> (settings, plain [sine] [on 0 v 127], noEffects))
                     , ("key", \v -> (settings, plain [sine] [off 0 v], noEffects))
                     , ("velocity", \v -> (settings, plain [sine] [on 0 69 v], noEffects))
+                    , ("controller", \v -> (settings, plain [sine] [Event 0 1 (ControlChange v 0)], noEffects))
+                    , ("value", \v -> (settings, plain [sine] [Event 0 1 (ControlChange 0 v)], noEffects))
                     , ("triggerKey", struck (\v -> trigger {triggerKey = v}))
                     , ("triggerVelocity", struck (\v -> trigger {triggerVelocity = v})) ]
             forM_ ranges $ \(field, low, high, input) -> do
@@ -1699,6 +1764,16 @@ main = hspec $ do
                 patch = sine {oscillators = [Oscillator Saw 8 0 1 0], amplitudeEnvelope = Envelope 0 0 1 100}
             sharesTime $ () <$ perform settings (plain [patch] score) noEffects [1]
 
+        it "lets other threads run while it reads a long score, whether it is kept or skipped" $
+            forM_ [(10000, [0, 0xe0, 0, 64]), (600, [0, 0x90, 60, 1]), (600, 0 : tempo 65793)] $ \(thousands, event) ->
+              inTemporaryDirectory $ \directory -> do
+                let path = directory </> "long.mid"
+                    many n = Bytes.concat . replicate n
+                    body = many thousands (many 1000 (Bytes.pack event)) <> Bytes.pack (endAt 0)
+                    size = Bytes.pack [fromIntegral (Bytes.length body `shiftR` place) | place <- [24, 16, 8, 0]]
+                Bytes.writeFile path (Bytes.take 14 (Bytes.pack (midi 480 [track []])) <> Text.pack "MTrk" <> size <> body)
+                sharesTime $ loadScore path >>= either (expectationFailure . show) (const (pure ()))
+
         it "lets other threads run while it checks a long recording" $ do
             let long = Vector.replicate 14400000 0.5 Vector.// [(14399999, 2)]
             peak' <- pure $! Vector.maximum long
@@ -1733,6 +1808,10 @@ main = hspec $ do
                 render settings (plain [patch] []) noEffects [1] >>= refused field
             render settings (plain [sine] [on 1 69 127, on 0 69 127]) noEffects [2] >>= refused "eventFrame"
             render settings (plain [sine] [Event 0 2 (NoteOn 69 127)]) noEffects [2] >>= refused "eventChannel"
+            forM_ [0, 2] $ \channel ->
+                render settings (plain [sine] [Event 0 channel (ControlChange 1 1)]) noEffects [2] >>= refused "eventChannel"
+            render settings (plain [sine] [on 1 69 127, Event 0 1 (ControlChange 1 1)]) noEffects [2] >>= refused "eventFrame"
+            render settings (plain [sine] [Event 1 1 (ControlChange 1 1), on 0 69 127]) noEffects [2] >>= refused "eventFrame"
             render settings (plain [sine] [on 0 128 127]) noEffects [2] >>= refused "key"
             render settings (plain [sine] [on 0 69 128]) noEffects [2] >>= refused "velocity"
             render settings (plain [sine] []) noEffects [0] >>= refused "block length"

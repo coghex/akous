@@ -37,7 +37,8 @@ fails (path, result) (line, field, problem) = case result of
         (loadErrorFile err, loadErrorLine err, loadErrorField err) `shouldBe` (path, line, field)
         loadErrorProblem err `shouldSatisfy` isInfixOf problem
         let message = displayException err
-        message `shouldBe` path ++ ": " ++ maybe "" (\n -> "line " ++ show n ++ ": ") line
+            shown = concatMap (\char -> if char == '\0' then "\\NUL" else [char]) path
+        message `shouldBe` shown ++ ": " ++ maybe "" (\n -> "line " ++ show n ++ ": ") line
             ++ maybe "" (++ ": ") field ++ loadErrorProblem err
         lines message `shouldBe` [message]
 

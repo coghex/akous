@@ -1,13 +1,11 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Reading an instrument from a TOML file.
-module Akous.InstrumentFile
-    ( loadInstrument
-    , LoadError (..)
-    ) where
+module Akous.InstrumentFile (loadInstrument) where
 
 import Akous.Instrument
-import Control.Exception (Exception (..), evaluate, try)
+import Akous.LoadError
+import Control.Exception (evaluate, try)
 import Control.Monad (forM_, unless, when, zipWithM)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as Bytes
@@ -17,27 +15,10 @@ import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (decodeUtf8')
-import GHC.IO.Exception (IOException (..))
 import Toml.Pretty (prettySimpleKey)
 import Toml.Semantics (SemanticError (..), Table' (..), Value' (..), semantics)
 import Toml.Semantics.Types (valueType)
 import Toml.Syntax (Located (..), Position (..), parseRawToml)
-
--- | Why a file could not be loaded. 'displayException' gives it as one readable
--- line.
-data LoadError = LoadError
-    { loadErrorFile :: FilePath
-    , loadErrorLine :: Maybe Int
-    -- ^ Counted from one, where the file is not valid TOML.
-    , loadErrorField :: Maybe String
-    -- ^ As it is named in the file, for example @filter.cutoff_hz@. An entry in a
-    -- list is named by its position, counted from one: @oscillator 2: waveform@.
-    , loadErrorProblem :: String
-    } deriving (Eq, Show)
-
-instance Exception LoadError where
-    displayException (LoadError file line field problem) = intercalate ": " $
-        [file] ++ ["line " ++ show n | Just n <- [line]] ++ [name | Just name <- [field]] ++ [problem]
 
 -- | Read an instrument file. A field that is not known, and a value that 'render'
 -- would refuse at every sample rate, are errors. So are an instrument with no
@@ -45,16 +26,13 @@ instance Exception LoadError where
 loadInstrument :: FilePath -> IO (Either LoadError Instrument)
 loadInstrument path = do
     contents <- try (Bytes.readFile path)
-    evaluate (first ($ path) (first unreadable contents >>= parse >>= instrument))
-  where
-    unreadable err = wrong Nothing Nothing
-        ("cannot be read: " ++ show err {ioe_location = "", ioe_filename = Nothing})
+    evaluate (first ($ path) (first (flip unreadable) contents >>= parse >>= instrument))
 
 -- | A result, or an error that lacks only the name of the file.
 type Load = Either (FilePath -> LoadError)
 
 wrong :: Maybe Int -> Maybe String -> String -> FilePath -> LoadError
-wrong line field problem file = LoadError file line field problem
+wrong line field problem file = (loadError file problem) {loadErrorLine = line, loadErrorField = field}
 
 refuse :: String -> String -> Load a
 refuse field = Left . wrong Nothing (Just field)
