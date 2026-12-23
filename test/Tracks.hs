@@ -1,13 +1,14 @@
 module Tracks (spec) where
 
 import Akous
-import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, tryTakeMVar)
 import Control.Exception (bracket_, displayException)
 import Control.Monad (forM, forM_, unless, when)
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Char8 as Text
-import Data.List (isInfixOf, isPrefixOf, sort, stripPrefix)
+import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort, stripPrefix)
 import Data.Ratio (denominator, (%))
+import qualified Data.Set as Set
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64, Word8)
 import InstrumentFiles (above, below, decimal, largest, notFinite)
@@ -523,34 +524,42 @@ spec = do
             withBinaryFile pipe ReadWriteMode $ \_ -> refused pipe
 
     describe "the length of a track" $ do
-        it "is the score's and the tail's, to the nearest frame, and the later of two" $ withFiles $ \directory -> do
-            let tails = [("0", 0), ("0.0", 0), ("1.23456", 123456 % 100000), ("0.1", 1 % 10), ("599.995", 599995 % 1000), ("600", 600), ("600.0", 600)
-                        -- Half a frame at 96000 and at 48000 Hz, and at 44100 Hz.
-                        , ("0.000015625", 15625 % 10 ^ (9 :: Int)), ("0.00003125", 3125 % 10 ^ (8 :: Int)), ("0.005", 5 % 1000), ("0.015", 15 % 1000)
-                        -- And a little less.
-                        , ("0.0149999999999", 149999999999 % 10 ^ (13 :: Int)), ("0.0000312499999", 312499999 % 10 ^ (13 :: Int)) ]
-                    ++ [(show n ++ "e-3", toInteger n % 1000) | n <- [1 :: Int, 8 .. 2000]] ++ [(show n ++ "e-7", toInteger n % 10000000) | n <- [1 :: Int, 9973 .. 9999999]]
-            forM_ tails $ \(text, seconds) -> do
+        it "is the score's and the tail's, to the nearest frame" $ withFiles $ \directory -> do
+            let tails = ["0", "0.0", "1.23456", "0.1", "599.995", "600", "600.0"]
+                    ++ [show n ++ "e-3" | n <- [1 :: Int, 8 .. 2000]] ++ [show n ++ "e-7" | n <- [1 :: Int, 9973 .. 9999999]]
+            forM_ tails $ \text -> do
                 found <- loadLines directory (("tail_seconds = " ++ text) : smallest) >>= loaded
                 forM_ [44100, 48000, 96000] $ \rate -> do
                     (_, end) <- musicAt rate found
-                    (text, rate, end) `shouldBe` (text, rate, fromIntegral (rate `div` 2) + floor (seconds * fromIntegral rate + 1 / 2 :: Rational))
+                    let exact = toRational (read text :: Double) * fromIntegral rate
+                        added = toRational end - fromIntegral (rate `div` 2)
+                    (text, rate, abs (added - exact) <= 1 / 2) `shouldBe` (text, rate, True)
 
-        it "goes up from exactly half a frame, and down from the next number below it" $ withFiles $ \directory -> do
-            -- The least time that is half a frame over and also a decimal.
-            forM_ [(44100, 1 % 200), (48000, 1 % 32000), (96000, 1 % 64000)] $ \(rate, least) ->
-                forM_ (takeWhile (<= 600) [least * fromInteger (2 * n + 1) | n <- [0 .. 40] ++ [62] ++ map (^ (2 :: Int)) [7, 60 .. 4400]]) $ \tie -> do
-                    let frames = floor (tie * fromIntegral rate) :: Word64
+        it "rounds the exact value of the tail's Double, up from half a frame" $ withFiles $ \directory -> do
+            let adds rate text added = do
+                    found <- loadLines directory (("tail_seconds = " ++ text) : smallest) >>= loaded
+                    (_, end) <- musicAt rate found
+                    (rate, text, end) `shouldBe` (rate, text, fromIntegral (rate `div` 2) + added)
+            adds 32768 "100.0000152587890625" 3276801
+            adds 48000 "0.0039062499999999996" 187
+            adds 48000 "0.00390625" 188
+            -- Written as half a frame, but a little less and a little more as a Double.
+            adds 44100 "0.015" 661
+            adds 44100 "0.005" 221
+            -- The least time that is half a frame over and also a Double. All of its
+            -- odd multiples are too.
+            forM_ [(32768, 1 % 65536), (44100, 1 % 8), (48000, 1 % 256), (96000, 1 % 512)] $ \(rate, least) ->
+                forM_ (takeWhile (<= 600) [least * fromInteger (2 * n + 1) | n <- [0 .. 40] ++ map (^ (2 :: Int)) [7, 40 .. 4430]]) $ \tie -> do
+                    let frames = floor (tie * fromIntegral rate)
                         half = fromRational tie :: Double
-                    denominator (tie * fromIntegral rate) `shouldBe` 2
-                    forM_ [(half, frames + 1), (below half, frames), (above half, frames + 1)] $ \(seconds, added) -> do
-                        found <- loadLines directory (("tail_seconds = " ++ decimal seconds) : smallest) >>= loaded
-                        (_, end) <- musicAt rate found
-                        (rate, seconds, end) `shouldBe` (rate, seconds, fromIntegral (rate `div` 2) + added)
+                    (toRational half == tie, denominator (tie * fromIntegral rate)) `shouldBe` (True, 2)
+                    adds rate (decimal half) (frames + 1)
+                    adds rate (decimal (below half)) frames
+                    adds rate (decimal (above half)) (frames + 1)
 
         it "reaches the last frame a Word64 can hold, and is an error beyond it" $ withFiles $ \directory -> do
-            -- At this rate a tail of 2.5e-10 is one frame, and a tick at a tempo of 1
-            -- is half of one.
+            -- At this rate a tail of 2.5e-10 is one frame, one of 1/4096 is exactly
+            -- 976562.5, and a tick at a tempo of 1 is half of one.
             let rate = 4000000000
                 slowest = 16777215
                 ending frames = midi 8000 [track ([at 0 (tempo slowest)] ++ replicate (fromInteger jumps) (at longest [0xff, 1, 0]) ++ [at more (tempo 1), at few [0x90, 60, 1], endAt 0])]
@@ -563,9 +572,9 @@ spec = do
                     putBytes (directory </> "score.mid") (ending frames)
                     either (\(RenderError problem) -> Left problem) (Right . toInteger . snd) . trackMusic rate
                         <$> (loadLines directory (("tail_seconds = " ++ tail') : smallest) >>= loaded)
-            forM_ [(lastFrame, "0", 0), (lastFrame, "1.2e-10", 0), (lastFrame - 1, "2.5e-10", 1), (lastFrame - 1, "1.25e-10", 1), (lastFrame, decimal (below 1.25e-10), 0), (lastFrame - 1, decimal (above 1.25e-10), 1), (lastFrame - 1, decimal (below 3.75e-10), 1), (lastFrame - 600 * toInteger rate, "600", 600 * toInteger rate)] $
+            forM_ [(lastFrame, "0", 0), (lastFrame, "1.2e-10", 0), (lastFrame - 1, "2.5e-10", 1), (lastFrame - 976562, decimal (below (1 / 4096)), 976562), (lastFrame - 976563, decimal (1 / 4096), 976563), (lastFrame - 976563, decimal (above (1 / 4096)), 976563), (lastFrame - 600 * toInteger rate, "600", 600 * toInteger rate)] $
                 \(frames, tail', added) -> long frames tail' >>= (`shouldBe` Right (frames + added))
-            forM_ [(lastFrame, "1.25e-10"), (lastFrame, decimal (above 1.25e-10)), (lastFrame - 1, "3.75e-10"), (lastFrame, "10"), (lastFrame - 1, "5e-10"), (lastFrame - 600 * toInteger rate + 1, "600")] $ \(frames, tail') ->
+            forM_ [(lastFrame, "1.3e-10"), (lastFrame - 976562, decimal (1 / 4096)), (lastFrame - 976562, decimal (above (1 / 4096))), (lastFrame, "10"), (lastFrame - 1, "5e-10"), (lastFrame - 600 * toInteger rate + 1, "600")] $ \(frames, tail') ->
                 long frames tail' >>= either (`shouldSatisfy` isInfixOf "the track is too long") (const (expectationFailure "Accepted a track that is too long"))
             long (lastFrame + 1) "0" >>= either (`shouldSatisfy` isInfixOf "the score is too long") (const (expectationFailure "Accepted a score that is too long"))
 
@@ -616,6 +625,25 @@ spec = do
             -- Nothing can be made in the root directory, unless by the superuser.
             (code, _, problems) <- withCurrentDirectory "/" (akous ("render" : rendered directory))
             (code, problems) `shouldBe` (ExitSuccess, "")
+
+        it "never shows an unfinished file by a name that an output could have" $ withFiles $ \directory -> do
+            -- Long enough to be seen while it is written.
+            put (directory </> "track.toml") ("tail_seconds = 60" : smallest)
+            done <- newEmptyMVar
+            _ <- forkIO (akous ("render" : rendered directory) >>= putMVar done)
+            let size = 44 + 6 * (24000 + 60 * 48000)
+                usual = ["score.mid", "tone.toml", "track.toml"]
+                watch seen = do
+                    result <- tryTakeMVar done
+                    names <- filter (`notElem` usual) <$> listDirectory directory
+                    when ("out.wav" `elem` names) $ getFileSize (directory </> "out.wav") >>= (`shouldBe` size)
+                    let new = seen <> Set.fromList names
+                    maybe (watch new) (pure . (,) new) result
+            (seen, (code, _, problems)) <- timeout 30000000 (watch Set.empty) >>= maybe (fail "Still running") pure
+            (code, problems) `shouldBe` (ExitSuccess, "")
+            let others = filter (/= "out.wav") (Set.toList seen)
+            length others `shouldBe` 1
+            others `shouldSatisfy` all (isSuffixOf ".tmp")
 
         it "replaces a pipe without waiting for a reader" $ withFiles $ \directory -> do
             put (directory </> "track.toml") ("tail_seconds = 0" : smallest)

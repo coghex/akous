@@ -66,8 +66,8 @@ replaceWav output audio = try replace >>= either (failure . problem) pure
     replace = bracketOnError create removeFile $ \temporary -> do
         writeWav temporary audio
         renameFile temporary output
-    -- With the permissions that any new file has.
+    -- With the permissions that any new file has, and a name that OUTPUT cannot be.
     create = do
-        (temporary, file) <- openBinaryTempFileWithDefaultPermissions (takeDirectory output) "akous.wav"
+        (temporary, file) <- openBinaryTempFileWithDefaultPermissions (takeDirectory output) "akous.tmp"
         temporary <$ hClose file
     problem err = "akous: cannot write OUTPUT: " ++ show (err :: IOException) {ioe_handle = Nothing, ioe_location = "", ioe_filename = Nothing}

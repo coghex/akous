@@ -68,7 +68,6 @@ import Foreign.Marshal.Array (advancePtr)
 import Foreign.Marshal.Utils (fromBool)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (sizeOf)
-import Numeric (floatToDigits)
 
 -- | Music and effects have separate pools of voices. When the music's is full
 -- a new note takes the voice of another. When the effects' is full a new effect
@@ -143,8 +142,9 @@ scoreEvents rate score = do
         Right (eventsAt rate score)
 
 -- | The music of a track at a sample rate, and its length in frames: that of the
--- score, and then the tail, rounded to the nearest frame as the score is. A length
--- beyond the last frame that a 'Word64' can hold is an error.
+-- score, and then the tail. The exact value of the tail's 'Double' is rounded to the
+-- nearest frame, and the later of two that are equally near. A length beyond the last
+-- frame that a 'Word64' can hold is an error.
 --
 -- 'musicChannels' holds only the channels that the track lists, in the order of
 -- their MIDI numbers, and the events are numbered to match. Controller changes on
@@ -152,7 +152,7 @@ scoreEvents rate score = do
 trackMusic :: Int -> Track -> Either RenderError (Music, Word64)
 trackMusic rate track = do
     (events, end) <- scoreEvents rate (trackScore track)
-    let total = toInteger end + floor (asWritten (trackTailSeconds track) * fromIntegral rate + 1 / 2)
+    let total = toInteger end + floor (toRational (trackTailSeconds track) * fromIntegral rate + 1 / 2)
     when (total > toInteger (maxBound :: Word64)) $
         Left (RenderError "the track is too long: its tail ends beyond the last frame at this sampleRate")
     pure (Music
@@ -164,11 +164,6 @@ trackMusic rate track = do
         }, fromInteger total)
   where
     places = Map.fromList (zip (Map.keys (trackChannels track)) [1 ..])
-    -- The shortest decimal that gives this Double, exactly. A time of half a frame
-    -- is rarely a Double itself, but it is the decimal in the file.
-    asWritten seconds =
-        let (digits, point) = floatToDigits 10 seconds
-        in toRational (foldl' (\whole digit -> 10 * whole + toInteger digit) 0 digits) * 10 ^^ (point - length digits)
 
 data Core
 
