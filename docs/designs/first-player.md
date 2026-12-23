@@ -561,7 +561,10 @@ status        ∷ Akous → IO Status
 Of these, `loadTrack` exists today.
 
 `prepareTrack` does the slow work, at the rate of the sound card, so that `play` can start
-at once. A prepared track can be played any number of times.
+a few milliseconds later. A prepared track can be played any number of times.
+
+The other requests only join a queue and return. A worker in Haskell carries them out in order:
+it makes the performance that a `play` or `seek` needs, and hands each one to the audio thread.
 
 - `play` starts a track from its beginning, in place of what is playing. `seek` goes to a
   time in seconds and keeps playing, or stays paused. `stop` ends the music.
@@ -572,7 +575,7 @@ at once. A prepared track can be played any number of times.
 - `status` says whether music is stopped, playing, paused or finished, where it is and how
   long it is. A track is finished once its tail has ended.
 - A request is either accepted or refused without any effect. It is refused when the queue is
-  full, when there is no memory for it, and after `withAkous` has ended.
+  full, and after `withAkous` has ended.
 
 `Placement` holds level and pan for now and is where spatial audio will go.
 Without a sound card, `withAkous` still runs, every call works silently, music keeps its
