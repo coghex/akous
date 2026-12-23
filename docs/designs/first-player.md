@@ -121,6 +121,8 @@ These can be read today:
 | `[[sample]]` | `key` | a note name, or a whole number from 0 to 127 | required |
 | | `takes` | a list of WAV files | required |
 | | `follow_pitch` | `true` or `false` | `false` |
+| | `keys` | the lowest and highest key, each written as `key` is | every key if `follow_pitch` is true, otherwise only `key` |
+| | `velocity` | the lowest and highest velocity, whole numbers from 0 to 127 | `[0, 127]` |
 | | `lanes` | a list of pan positions, -1 to 1 | `[0.0]` |
 | | `level` | 0 to 1 | 1 |
 | `[filter]` | `kind` | `"ladder"` | required |
@@ -141,20 +143,32 @@ These can be read today:
   held or not. A cut note fades to nothing in a straight line over 5 ms, on top of
   its own envelopes and before the drive, and does not come back when the new note
   ends. Of several notes that start at one frame, only the last sounds.
-- A note with no source for its key cuts nothing, and nor does an effect that is
+- A note with no source cuts nothing, and nor does an effect that is
   skipped. Two channels with the same mono instrument do not cut each other, and
   neither do music and effects.
 - A filter's `envelope` has the same four fields, all required. It can be left
   out only when `envelope_octaves` is zero.
 - A note name is a letter from A to G, an optional `#` or `b`, and an octave. C3
   is middle C, key 60. Key 0 is C-2 and key 127 is G8.
+- A sample plays for each note whose key is in `keys` and whose velocity is in
+  `velocity`. Each is a list of exactly two values, both included, with the lower
+  first. They can be equal. Ranges choose which samples play and nothing else.
+- With `follow_pitch` a sample is transposed by the distance from `key`, which does
+  not have to be in `keys`. Without it the sample sounds as recorded on every key it
+  covers.
+- Every sample that covers a note plays, together with the oscillators and noise.
+  Oscillators and noise are sources for every note. In an instrument without them, a
+  note that no sample covers has no source: it takes no voice and no take, and an
+  effect like that is not counted as skipped.
+- A sample keeps its place in its takes for each key, and moves on only when it plays
+  there.
 - `lanes` and `takes` cannot be empty. Each take is a path relative to the
   instrument file. A file named more than once is read and held once.
 - A take is a mono RIFF WAV file of 16-bit integers, 24-bit integers or 32-bit
   float, at 1 to 384000 Hz. It has at most 2^26 samples, about 23 minutes at 48
   kHz.
-- Every number must be finite, and a whole number can stand for a decimal. A
-  `key` must be a whole number.
+- Every number must be finite, and a whole number can stand for a decimal. A key or
+  a velocity must be a whole number, so `80.0` is refused.
   `footage` and `detune_cents` must together give a finite pitch above zero at
   every key.
 - Any other field or table is an error, so a misspelling is never ignored.
@@ -165,7 +179,7 @@ These can be read today:
   for example, must be below half the rate.
 
 The examples below also show fields that are still to come: `[controls]`,
-`[[formant]]`, drum kits, and the ranges and loops of a sample.
+`[[formant]]`, drum kits, and the loops of a sample.
 Until each is built it is refused like any unknown field.
 
 ### Drone
@@ -298,8 +312,19 @@ its own pan position. Repeated notes rotate which take goes to which lane. With
 one lane, takes simply alternate, which keeps fast picking from sounding like a
 machine gun.
 
-Later, a sample can also have a `velocity` range, a range of `keys` it covers, and
-a loop:
+A sample can cover a range of keys and of velocities, so soft and hard playing can
+have recordings of their own:
+
+```toml
+[[sample]]
+key = "A1"
+follow_pitch = true
+keys = ["E1", "D2"]
+velocity = [1, 80]
+takes = ["samples/a-soft-1.wav", "samples/a-soft-2.wav"]
+```
+
+Later, a sample can also have a loop:
 
 ```toml
 loop = { start_ms = 4200, end_ms = 13800, crossfade_ms = 900 }
