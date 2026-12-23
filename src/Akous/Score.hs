@@ -123,8 +123,9 @@ data Content = Sound !Int !Action | Tempo !Int
 
 score :: Bytes.ByteString -> Parsed Score
 score contents = do
-    (kind, headerSize) <- chunkAt file 0
-    when (kind /= Text.pack "MThd") (faultAt file 0 "not a MIDI file: it does not begin with MThd")
+    kind <- chunkType file 0
+    when (kind /= headerType) (faultAt file 0 "not a MIDI file: it does not begin with MThd")
+    headerSize <- wordAt file 4 4
     when (headerSize < 6) (faultAt file 4 "the header is shorter than six bytes")
     afterHeader <- sized file 4 headerSize 8
     format <- wordAt file 2 8
@@ -142,11 +143,13 @@ score contents = do
   where
     file = Part contents (Bytes.length contents) Nothing
 
--- | The type and size of a chunk, whose data begins eight bytes further on.
-chunkAt :: Part -> Int -> Parsed (Bytes.ByteString, Int)
-chunkAt part offset = do
-    size <- wordAt part 4 (offset + 4)
-    pure (Bytes.take 4 (Bytes.drop offset (partBytes part)), size)
+-- | The first four bytes of a chunk. Its size takes the next four.
+chunkType :: Part -> Int -> Parsed Bytes.ByteString
+chunkType part offset = Bytes.take 4 (Bytes.drop offset (partBytes part)) <$ byteAt part (offset + 3)
+
+headerType, trackType :: Bytes.ByteString
+headerType = Text.pack "MThd"
+trackType = Text.pack "MTrk"
 
 -- | Every track, each with its end in ticks.
 tracks :: Part -> Int -> Int -> Parsed [(Word64, [Entry])]
@@ -156,11 +159,13 @@ tracks file count = go 1 []
         | offset == partEnd file = if number > count then Right (reverse found) else
             faultAt file offset ("the header gives " ++ show count ++ " tracks, but there are " ++ show (number - 1))
         | otherwise = do
-            (kind, size) <- chunkAt file offset
-            let isTrack = kind == Text.pack "MTrk"
+            kind <- chunkType file offset
+            let isTrack = kind == trackType
                 part = if isTrack then file {partTrack = Just number} else file
+            when (kind == headerType) (faultAt file offset "a second header")
             when (isTrack && number > count) $
                 faultAt file offset ("there are more tracks than the " ++ show count ++ " that the header gives")
+            size <- wordAt part 4 (offset + 4)
             end <- sized part (offset + 4) size (offset + 8)
             if isTrack
                 then do

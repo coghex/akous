@@ -92,7 +92,10 @@ refusedAt number offset words' bytes = inTemporaryDirectory $ \directory -> do
 
 -- One of everything that is read or skipped, in two tracks.
 varied :: File
-varied = concat
+varied = concat variedChunks
+
+variedChunks :: [File]
+variedChunks =
     [ chunk "MThd" (concatMap (big 2) [1, 2, 96] ++ [9, 9]), chunk "XFIH" [1, 2, 3]
     , track [ at 0 (tempo 400000), at 5 [0x90, 60, 100], at 200 [64, 90], at 0 [0xc0, 7], at 1 [8]
             , at 3 [0xf0, 3, 1, 2, 0xf7], at 0 [0x80, 60, 0], at 1 [0xff, 1, 2, 65, 66], endAt 300 ]
@@ -188,7 +191,11 @@ scoreTests = do
             let whole = track [endAt 0]
                 inTrack offset problem events = refusedAt (Just 1) (22 + offset) problem (midi ticks [track events])
             refusedAt Nothing 0 "does not begin with MThd" (Bytes.unpack (Text.pack "RIFF") ++ drop 4 (midi ticks [whole]))
+            refusedAt Nothing 0 "does not begin with MThd" (Bytes.unpack (Text.pack "RIFF"))
             refusedAt Nothing 0 "the file ends too soon" []
+            forM_ [(14, [header 1 1 ticks, whole]), (26, [whole, header 1 1 ticks]), (26, [whole, Bytes.unpack (Text.pack "MThd")])] $
+                \(offset, chunks) -> refusedAt Nothing offset "a second header" (header 1 1 ticks ++ concat chunks)
+            refusedAt Nothing 26 "more tracks than the 1" (midi ticks [whole] ++ take 4 whole)
             refusedAt Nothing 4 "shorter than six" (chunk "MThd" [0, 1, 0, 1, 1])
             refusedAt Nothing 8 "format 2 is not supported" (header 2 1 ticks ++ whole)
             refusedAt Nothing 8 "unknown format 3" (header 3 1 ticks ++ whole)
@@ -252,15 +259,26 @@ scoreTests = do
                 either (const (pure ())) (const (expectationFailure "Accepted a size beyond the file")) result
                 before - after `shouldSatisfy` (< 1000000)
 
-        it "are refused when cut short anywhere" $
-            forM_ [varied, header 0 1 96 ++ track [at 0 [0x90, 60, 1], at 300 [60, 0], endAt 1]] $ \bytes ->
+        it "are refused when cut short anywhere, with the track that was cut" $
+            forM_ [variedChunks, [header 0 1 96, track [at 0 [0x90, 60, 1], at 300 [60, 0], endAt 1]]] $ \chunks ->
                 inTemporaryDirectory $ \directory -> do
+                    let bytes = concat chunks
+                        isTrack = (== Bytes.unpack (Text.pack "MTrk")) . take 4
+                        -- A chunk is known by its first four bytes. Once its size
+                        -- is there too, that is what is wrong.
+                        expected size =
+                            ( if isTrack (chunks !! n) && size >= start + 4
+                                then Just (length (filter isTrack (take (n + 1) chunks))) else Nothing
+                            , Just (if size >= start + 8 then start + 4 else size) )
+                          where
+                            (n, start) = last (takeWhile ((<= size) . snd) (zip [0 ..] starts))
+                        starts = init (scanl (+) 0 (map length chunks))
                     loadIn directory bytes >>= either (expectationFailure . displayException) (const (pure ()))
                     forM_ [0 .. length bytes - 1] $ \size -> do
                         result <- loadIn directory (take size bytes)
                         case result of
                             Right _ -> expectationFailure ("Accepted the first " ++ show size ++ " bytes")
-                            Left err -> loadErrorOffset err `shouldSatisfy` maybe False (<= size)
+                            Left err -> (size, (loadErrorTrack err, loadErrorOffset err)) `shouldBe` (size, expected size)
 
         it "never cause an exception, however they are corrupted" $ inTemporaryDirectory $ \directory -> do
             let size = length varied
