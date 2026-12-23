@@ -84,7 +84,7 @@ parse contents = do
 
 instrument :: Table' Position -> Load (Instrument, [Unread])
 instrument contents = do
-    top <- section "" ["oscillator", "noise", "sample", "filter", "envelope", "drive", "level", "pan"] contents
+    top <- section "" ["mode", "oscillator", "noise", "sample", "filter", "envelope", "drive", "level", "pan"] contents
     sources <- entries top "oscillator" oscillator
     hiss <- entries top "noise" noise
     recorded <- entries top "sample" sample
@@ -94,6 +94,7 @@ instrument contents = do
     amplitude <- required top "envelope" envelope
     result <- Instrument sources hiss [] filt amplitude
         <$> numberOr 0 top "drive" <*> numberOr 1 top "level" <*> numberOr 0 top "pan"
+        <*> (fromMaybe Poly <$> optional top "mode" (choice [("poly", Poly), ("mono", Mono)]))
     (result, recorded) <$ obey top (checkOutput result)
 
 oscillator :: String -> Value' Position -> Load Oscillator
