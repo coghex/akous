@@ -91,7 +91,7 @@ In a note's first 25 ms this is an estimate, because the note has not shown its
 level yet. The estimate accounts for the filter, but may still misjudge some
 notes.
 
-A note that a mono instrument cuts (section 3) counts as fading from the frame of
+A note that a mono instrument or a choke cuts (section 3) counts as fading from the frame of
 the cut, and the cut is part of its current envelope. If it is cut in its first
 25 ms, the estimate leaves out what it would only have played after the cut had
 freed its voice.
@@ -195,8 +195,8 @@ These can be read today:
 - Limits that depend on the sample rate are checked when rendering. The cutoff,
   for example, must be below half the rate.
 
-The examples below also show fields that are still to come: `[controls]`,
-`[[formant]]` and drum kits.
+The examples below also show fields that are still to come: `[controls]` and
+`[[formant]]`.
 Until each is built it is refused like any unknown field.
 
 ### Drone
@@ -357,10 +357,40 @@ C3 as middle C, these are the usual drum keys, with the kick on key 36:
 C1  = { instrument = "kick.toml" }
 D1  = { instrument = "snare.toml", pan = 0.1 }
 "F#1" = { instrument = "hat-closed.toml", choke = "hat" }
-"A#1" = { instrument = "hat-open.toml", choke = "hat" }
+"A#1" = { instrument = "hat-open.toml", choke = "hat", level = 0.8 }
+E1  = { instrument = "tom.toml", key = "G2" }
 ```
 
-Sounds sharing a `choke` name cut each other off.
+A channel of a track can name a kit where it names an instrument. A file with a
+`keys` field at its top level is a kit, and `keys` is then its only field. Each entry
+is named by its key, a note name or a whole number from 0 to 127 written plainly. All
+of this can be read today:
+
+| Field of an entry | Value | When absent |
+| --- | --- | --- |
+| `instrument` | path of an instrument file | required |
+| `key` | the key that the instrument plays | the entry's own key |
+| `level` | 0 to 1 | 1 |
+| `pan` | -1 to 1 | 0 |
+| `choke` | a name, not empty | no choke |
+
+- A kit has at least one entry, and no two for one key, such as `C#1` and `Db1`. An
+  entry cannot name another kit.
+- Each entry is an instrument of its own, as if it had a channel to itself, even
+  where two name one file. Its level and pan apply after those of the instrument, and
+  then the sound goes to the group of the kit's channel, or to the music bus.
+- A note goes to the entry for its key, and its note-off to the same entry. A note-off
+  releases a drum like any note, so a drum that should ring on needs a long
+  `release_ms`.
+- A note on a key that the kit does not list is an error, so that no part goes missing
+  silently. A note-off alone on such a key is dropped.
+- A controller change on the kit's channel goes to every entry.
+- When a note starts on an entry with a `choke` name, every other note of the entries
+  with that name is cut, earlier notes of the same entry included. The cut is that of a
+  `"mono"` instrument, with the same rules, and an entry that is both cuts once. A name
+  belongs to its kit and channel, so two channels with one kit do not cut each other.
+- Paths are relative to the kit. An error names each file on the way:
+  `wall.toml: channels.10.instrument: kit.toml: keys."F#1".instrument: hat.toml: ...`.
 
 ## 4. Tracks and effects
 
@@ -388,7 +418,7 @@ These can be read today:
 | top level | `score` | path of a MIDI file | required |
 | | `tail_seconds` | 0 to 600 | 10 |
 | `[channels]` | a MIDI channel, `1` to `16` | a table with `instrument` and `group` | at least one channel |
-| a channel | `instrument` | path of an instrument file | required |
+| a channel | `instrument` | path of an instrument file or a drum kit | required |
 | | `group` | the name of a group in this file | no group |
 | `[groups.NAME]` | `drive` | 0 to 1 | no drive |
 | | `compress` | a compressor | no compression |
@@ -406,8 +436,10 @@ These can be read today:
   last notes and the reverb can fade.
 - `[music]` is the music bus of section 2. Its defaults are to be settled by
   listening (section 8).
-- Paths are relative to the track file. Channels that give the same instrument path,
-  written the same way, share its recordings.
+- Paths are relative to the track file. Channels that give the same path, written the
+  same way, share the instrument or kit, which is read once. So do the entries of kits,
+  where the folder that the path starts from is the same too. The folder of a kit is
+  that of its path as the track writes it.
 - A channel is written in its plain form, so `01` is an unknown field.
 - A note on a channel that the track does not list is an error, so that no part goes
   missing silently. Controller changes on such a channel are dropped.
@@ -416,8 +448,7 @@ These can be read today:
   names gives the field and then that file's whole message:
   `wall.toml: channels.3.instrument: bass.toml: oscillator 2: waveform: is required`.
 
-Drum kits, like the one on channel 10 above, are still to come, and so are effect
-files.
+Effect files are still to come.
 
 `akous render TRACK OUTPUT` writes a track to a WAV file, at 48 kHz and without
 effects. The same files give the same bytes each time. A track of more than an hour,
