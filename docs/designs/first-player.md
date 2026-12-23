@@ -50,8 +50,8 @@ What is read from a Standard MIDI File:
 | Refused | Format 2, SMPTE timing and malformed files. A file is malformed if its header, chunks, delta times, events or meta events break the structure that the standard gives them, or a chunk type is not four printable ASCII characters. The error gives the byte and the track. |
 
 Each time is worked out exactly from the start of the score, and then rounded to
-the nearest frame. Events at the same tick follow the order of the tracks. No
-instrument responds to a controller until `[controls]` is built (section 3).
+the nearest frame. Events at the same tick follow the order of the tracks. An
+instrument responds only to the controllers that its `[controls]` name (section 3).
 
 To seek, Haskell works out which notes are held and where every controller
 stands at the new position, and starts the core from there.
@@ -86,10 +86,11 @@ note already fading, then the oldest. When effects run out, the new one is
 skipped.
 
 Each fading note is judged by itself, by the highest level it has played in
-about the last 25 ms, after its filter and drive and at its current envelope.
+about the last 25 ms, after its filter and drive and at its current envelope, and
+at the level of its instrument at that frame.
 In a note's first 25 ms this is an estimate, because the note has not shown its
-level yet. The estimate accounts for the filter, but may still misjudge some
-notes.
+level yet. The estimate accounts for the filter, with its cutoff as the score will
+move it, but may still misjudge some notes.
 
 A note that a mono instrument or a choke cuts (section 3) counts as fading from the frame of
 the cut, and the cut is part of its current envelope. If it is cut in its first
@@ -139,6 +140,9 @@ These can be read today:
 | | `decay_ms` | zero or more | required |
 | | `sustain` | 0 to 1 | required |
 | | `release_ms` | zero or more | required |
+| `[controls]` | a controller, `cc0` to `cc127` | a control | no controls |
+| a control | `setting` | `"filter.cutoff_hz"` or `"level"` | required |
+| | `from`, `to` | what the setting can be | required |
 
 - An instrument needs at least one source, an `[[oscillator]]`, a `[[noise]]` or a
   `[[sample]]`, and an `[envelope]`. The filter is optional.
@@ -184,6 +188,19 @@ These can be read today:
 - A take is a mono RIFF WAV file of 16-bit integers, 24-bit integers or 32-bit
   float, at 1 to 384000 Hz. It has at most 2^26 samples, about 23 minutes at 48
   kHz.
+- A control lets the score move a setting of the instrument. The controller's value 0
+  asks for `from`, 127 for `to`, and those between for values at equal steps, which for
+  the cutoff are equal musical distances. The ends can be equal, and `to` can be the
+  lower.
+- The setting has its own value from the file until the first change of its controller.
+  From the frame of each change it takes 50 ms to move, in a straight line or for the
+  cutoff in octaves, from where it is to the value asked for. A change during a move
+  starts from where the setting is by then.
+- A control moves the whole instrument on its channel: notes that sound, notes that fade
+  and notes to come. The filter's envelope and velocity move the cutoff from there, and
+  the level comes after the drive. An effect always plays with the values in the file.
+- Two controllers cannot move one setting, and the cutoff needs a `[filter]`. A
+  controller is written in its plain form, so `cc074` is an unknown field.
 - Every number must be finite, and a whole number can stand for a decimal. A key or
   a velocity must be a whole number, so `80.0` is refused.
   `footage` and `detune_cents` must together give a finite pitch above zero at
@@ -195,9 +212,8 @@ These can be read today:
 - Limits that depend on the sample rate are checked when rendering. The cutoff,
   for example, must be below half the rate.
 
-The examples below also show fields that are still to come: `[controls]` and
-`[[formant]]`.
-Until each is built it is refused like any unknown field.
+The examples below also show a field that is still to come, `[[formant]]`.
+Until it is built it is refused like any unknown field.
 
 ### Drone
 
@@ -232,11 +248,11 @@ sustain = 1.0
 release_ms = 9000
 
 [controls]
-cc74 = "filter.cutoff"
+cc74 = { setting = "filter.cutoff_hz", from = 120, to = 2400 }
 ```
 
-`[controls]` lets the score move a setting, so a filter can open over three
-minutes. Changes are smoothed.
+Here the score can open the filter over three minutes, with a slow run of changes of
+controller 74.
 
 ### Sequence bass
 
@@ -384,7 +400,8 @@ of this can be read today:
   `release_ms`.
 - A note on a key that the kit does not list is an error, so that no part goes missing
   silently. A note-off alone on such a key is dropped.
-- A controller change on the kit's channel goes to every entry.
+- A controller change on the kit's channel goes to every entry, and moves those whose
+  instruments have a control for it.
 - When a note starts on an entry with a `choke` name, every other note of the entries
   with that name is cut, earlier notes of the same entry included. The cut is that of a
   `"mono"` instrument, with the same rules, and an entry that is both cuts once. A name
