@@ -35,7 +35,7 @@ data Action
     = NoteOn Int Int
     | NoteOff Int
     | ControlChange Int Int
-    -- ^ A controller and its new value. No instrument responds to one yet.
+    -- ^ A controller and its new value. An instrument responds if it has a control for it.
     deriving (Eq, Show)
 
 -- | The notes and controller changes of a MIDI file, at their exact times.

@@ -18,6 +18,8 @@ module Akous
     , Recording (..)
     , Envelope (..)
     , LadderFilter (..)
+    , Control (..)
+    , ControlledSetting (..)
     , Event (..)
     , Action (..)
     , Score
@@ -208,7 +210,7 @@ data Core
 -- An unsafe call holds up every other Haskell thread, so only calls that take a
 -- short, fixed time are unsafe.
 foreign import ccall safe "akous_create" cCreate
-    :: CUInt -> Word64 -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize
+    :: CUInt -> Word64 -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize
     -> IO (Ptr Core)
 foreign import ccall safe "akous_destroy" cDestroy :: Ptr Core -> IO ()
 foreign import ccall safe "akous_instrument" cInstrument
@@ -234,6 +236,9 @@ foreign import ccall unsafe "akous_event" cEvent
     :: Ptr Core -> CSize -> Word64 -> CSize -> Word64 -> CInt -> CUInt -> CUInt -> IO ()
 foreign import ccall unsafe "akous_trigger" cTrigger
     :: Ptr Core -> CSize -> Word64 -> CSize -> CUInt -> CUInt -> CDouble -> CDouble -> CDouble -> IO ()
+foreign import ccall unsafe "akous_change" cChange
+    :: Ptr Core -> CSize -> Word64 -> CSize -> CInt -> CDouble -> IO ()
+foreign import ccall unsafe "akous_between" cBetween :: CDouble -> CDouble -> CInt -> CDouble -> CDouble
 foreign import ccall unsafe "akous_join_group" cJoinGroup :: Ptr Core -> CSize -> CSize -> IO ()
 foreign import ccall unsafe "akous_group_drive" cGroupDrive :: Ptr Core -> CSize -> CDouble -> IO ()
 foreign import ccall unsafe "akous_group_compressor" cGroupCompressor
@@ -278,6 +283,12 @@ render settings music effects blocks =
     isControl action = case action of
         ControlChange _ _ -> True
         _ -> False
+    changes = [ (frame, channel, controlSetting control, askedOf control value)
+              | Event frame channel (ControlChange controller value) <- musicEvents music
+              , Just control <- [Map.lookup (channel, controller) controls] ]
+    controls = Map.fromList [ ((channel, controlNumber control), control)
+                            | (channel, seat) <- zip [1 ..] (musicChannels music)
+                            , control <- instrumentControls (channelInstrument seat) ]
     -- Long enough to need foldPieces, so not part of validate.
     checkAudio audio = do
         valid <- foldPieces (\ok piece -> ok && Vector.all (\x -> x >= -1 && x <= 1) piece) True audio
@@ -287,6 +298,8 @@ render settings music effects blocks =
             forM_ (zip3 [0..] cutGroups instruments) $ \(index, cutGroup, instrument) ->
                 prepareInstrument core settings index cutGroup instrument
             prepareEvents core notes
+            forM_ (zip [0..] changes) $ \(index, (frame, channel, setting, value)) ->
+                cChange core index frame (fromIntegral (channel - 1)) (fromIntegral (fromEnum setting)) value
             prepareMix core settings music effects
             requireAllocation (cPrepare core)
             buffer <- mallocForeignPtrArray (2 * frames)
@@ -304,6 +317,7 @@ render settings music effects blocks =
                         (count (musicGroups music))
                         (count notes)
                         (count (effectTriggers effects))
+                        (count changes)
         when (core == nullPtr) allocationError
         pure core
     count :: [a] -> CSize
@@ -311,6 +325,11 @@ render settings music effects blocks =
     renderBlock core samples frames = do
         cRender core (fromIntegral frames) samples
         pure (samples `advancePtr` (2 * frames))
+
+-- What a controller's value asks its setting to be.
+askedOf :: Control -> Int -> CDouble
+askedOf (Control _ setting from to) value =
+    cBetween (realToFrac from) (realToFrac to) (fromBool (setting == FilterCutoff)) (fromIntegral value / 127)
 
 allocationError :: IO a
 allocationError = throwIO (RenderError "core allocation failed")
@@ -496,7 +515,7 @@ validateInstrument rate instrument = do
     forM_ (ladderFilter instrument) $ \filt -> do
         named "" (checkFilter (Just rate) filt)
         named "filterEnvelope." (checkEnvelope (Just rate) (filterEnvelope filt))
-    named "" (checkOutput instrument)
+    named "" (checkOutput instrument >> checkControls (Just rate) instrument)
 
 named :: String -> Either Fault () -> Either RenderError ()
 named prefix = first (RenderError . (prefix ++) . faultField)

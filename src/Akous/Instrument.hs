@@ -11,6 +11,8 @@ module Akous.Instrument
     , Recording (..)
     , Envelope (..)
     , LadderFilter (..)
+    , Control (..)
+    , ControlledSetting (..)
     , checkOscillator
     , checkNoise
     , checkSample
@@ -20,10 +22,11 @@ module Akous.Instrument
     , checkEnvelope
     , checkFilter
     , checkOutput
+    , checkControls
     ) where
 
 import Akous.Fault
-import Control.Monad (forM_, unless, when)
+import Control.Monad (foldM_, forM_, unless, when)
 import qualified Data.Vector.Storable as Vector
 
 data Waveform = Sine | Saw | Square deriving (Eq, Show, Enum)
@@ -123,7 +126,29 @@ data Instrument = Instrument
     , instrumentLevel :: Double
     , instrumentPan :: Double
     , instrumentMode :: Mode
+    , instrumentControls :: [Control]
+    -- ^ In any order, with no two for one controller or for one setting.
     } deriving (Eq, Show)
+
+-- | A controller of the score, from 0 to 127, that moves a setting of the instrument on
+-- its channel. Its value 0 asks for the first end and 127 for the second, and those
+-- between for values at equal steps, which for the cutoff are equal musical distances.
+-- Both ends are values that the setting itself could have. They can be equal, and the
+-- second can be the lower.
+--
+-- The setting has its own value until the controller first changes. From the frame of
+-- each change it takes 50 ms to move, in a straight line or for the cutoff in octaves,
+-- from where it is to the value asked for. This moves every note of the channel, those
+-- that already sound included. Effects are not moved.
+data Control = Control
+    { controlNumber :: Int
+    , controlSetting :: ControlledSetting
+    , controlFrom :: Double
+    , controlTo :: Double
+    } deriving (Eq, Show)
+
+-- | The 'cutoffHz' of the filter, which the instrument must have, or 'instrumentLevel'.
+data ControlledSetting = FilterCutoff | InstrumentLevel deriving (Eq, Show, Enum)
 
 -- | What happens to the other notes of an instrument when one starts. 'Poly'
 -- leaves them to sound together. 'Mono' cuts them: each fades to nothing in 5 ms,
@@ -220,12 +245,16 @@ checkEnvelope rate env = do
 -- | The filter's envelope is checked by itself, as any envelope is.
 checkFilter :: Maybe Int -> LadderFilter -> Either Fault ()
 checkFilter rate filt = do
-    range "cutoffHz" "cutoff_hz" 20 20000 (cutoffHz filt)
-    forM_ rate $ \r -> number "cutoffHz (Nyquist)" "cutoff_hz" "must be below half the sample rate"
-        (< fromIntegral r / 2) (cutoffHz filt)
+    checkCutoff rate "cutoffHz" "cutoff_hz" (cutoffHz filt)
     range "resonance" "resonance" 0 1 (resonance filt)
     number "envelopeOctaves" "envelope_octaves" "must be finite" finite (envelopeOctaves filt)
     number "velocityOctaves" "velocity_octaves" "must be finite" finite (velocityOctaves filt)
+
+checkCutoff :: Maybe Int -> String -> String -> Double -> Either Fault ()
+checkCutoff rate field key value = do
+    range field key 20 20000 value
+    forM_ rate $ \r -> number (field ++ " (Nyquist)") key "must be below half the sample rate"
+        (< fromIntegral r / 2) value
 
 -- | What an instrument does to the sum of its notes.
 checkOutput :: Instrument -> Either Fault ()
@@ -233,3 +262,23 @@ checkOutput instrument = do
     range "instrumentDrive" "drive" 0 1 (instrumentDrive instrument)
     range "instrumentLevel" "level" 0 1 (instrumentLevel instrument)
     range "instrumentPan" "pan" (-1) 1 (instrumentPan instrument)
+
+-- | The controls of an instrument, each by itself and together.
+checkControls :: Maybe Int -> Instrument -> Either Fault ()
+checkControls rate instrument = foldM_ checkControl [] (instrumentControls instrument)
+  where
+    checkControl earlier control@(Control controller setting from to) = do
+        let key = "controls.cc" ++ show controller
+            refuse field name problem = Left (Fault field name problem)
+        unless (controller >= 0 && controller <= 127) $
+            refuse "controlNumber" key "must be from cc0 to cc127"
+        when (controller `elem` map controlNumber earlier) $
+            refuse "controlNumber (repeated)" key "must have only one control"
+        forM_ [other | other <- earlier, controlSetting other == setting] $ \other ->
+            refuse "controlSetting (repeated)" (key ++ ".setting") ("is already moved by cc" ++ show (controlNumber other))
+        when (setting == FilterCutoff && null (ladderFilter instrument)) $
+            refuse "controlSetting (no filter)" (key ++ ".setting") "needs a [filter] to move"
+        forM_ [("controlFrom", ".from", from), ("controlTo", ".to", to)] $ \(field, end, value) -> case setting of
+            FilterCutoff -> checkCutoff rate field (key ++ end) value
+            InstrumentLevel -> range field (key ++ end) 0 1 value
+        pure (control : earlier)

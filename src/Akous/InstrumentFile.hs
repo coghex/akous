@@ -19,7 +19,7 @@ import Control.Exception (throwIO, try)
 import Control.Monad (forM_, when)
 import Data.Bifunctor (first)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Traversable (mapAccumM)
@@ -82,7 +82,7 @@ readSamples path unread = snd <$> mapAccumM addTakes Map.empty (zip [1 :: Int ..
 
 instrument :: Table' Position -> Load UnreadInstrument
 instrument contents = do
-    top <- section "" ["mode", "oscillator", "noise", "sample", "filter", "envelope", "drive", "level", "pan"] contents
+    top <- section "" ["mode", "oscillator", "noise", "sample", "filter", "envelope", "drive", "level", "pan", "controls"] contents
     sources <- entries top "oscillator" oscillator
     hiss <- entries top "noise" noise
     recorded <- entries top "sample" sample
@@ -93,7 +93,8 @@ instrument contents = do
     result <- Instrument sources hiss [] filt amplitude
         <$> numberOr 0 top "drive" <*> numberOr 1 top "level" <*> numberOr 0 top "pan"
         <*> (fromMaybe Poly <$> optional top "mode" (choice [("poly", Poly), ("mono", Mono)]))
-    (result, recorded) <$ obey top (checkOutput result)
+        <*> (fromMaybe [] <$> optional top "controls" controls)
+    (result, recorded) <$ obey top (checkOutput result >> checkControls Nothing result)
 
 oscillator :: String -> Value' Position -> Load Oscillator
 oscillator field value = do
@@ -150,6 +151,21 @@ envelope field value = do
     result <- Envelope <$> required entry "attack_ms" number <*> required entry "decay_ms" number
         <*> required entry "sustain" number <*> required entry "release_ms" number
     result <$ obey entry (checkEnvelope Nothing result)
+
+-- | In the order of the controllers' numbers.
+controls :: Reader [Control]
+controls field value = do
+    entry <- table (field ++ ".") (map snd names) field value
+    catMaybes <$> traverse (\(controller, name) -> optional entry name (control controller)) names
+  where
+    names = [(controller, Text.pack ("cc" ++ show controller)) | controller <- [0 .. 127]]
+
+control :: Int -> Reader Control
+control controller field value = do
+    entry <- table (field ++ ".") ["setting", "from", "to"] field value
+    Control controller
+        <$> required entry "setting" (choice [("filter.cutoff_hz", FilterCutoff), ("level", InstrumentLevel)])
+        <*> required entry "from" number <*> required entry "to" number
 
 -- | A key by its number or its name. C3 is middle C, key 60.
 noteKey :: Reader Int

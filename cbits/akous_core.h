@@ -7,14 +7,15 @@
 typedef struct AkousCore AkousCore;
 
 /* Preparation takes place off the render thread. Inputs are validated by the
- * caller. Set instruments, events, triggers and levels exactly once, and groups
+ * caller. Set instruments, events, triggers, changes and levels exactly once, and groups
  * and bus processors at most once, then call akous_prepare.
  * A zero return from a preparation function means allocation failed.
  * The caller must destroy the core even after partial preparation. */
 AkousCore *akous_create(unsigned rate, uint64_t seed,
                         size_t voice_count, size_t effect_voice_count,
                         size_t music_instrument_count, size_t effect_instrument_count,
-                        size_t group_count, size_t event_count, size_t trigger_count);
+                        size_t group_count, size_t event_count, size_t trigger_count,
+                        size_t change_count);
 void akous_destroy(AkousCore *core);
 
 /* Instruments are indexed with those of the music first, then the effects'. A
@@ -58,6 +59,13 @@ void akous_event(AkousCore *core, size_t index, uint64_t frame, size_t instrumen
  * effects' own. */
 void akous_trigger(AkousCore *core, size_t index, uint64_t frame, size_t instrument,
                    unsigned key, unsigned velocity, double level, double pan, double hold);
+/* From its frame, a change moves a setting of an instrument of the music to a value, in
+ * 50 ms: the level in a straight line and the cutoff in octaves. The value is one that
+ * the setting itself could have, and only an instrument with a filter has a cutoff.
+ * Changes are in frame/list order, and come after the instrument that they move. */
+enum { AKOUS_CUTOFF, AKOUS_LEVEL };
+void akous_change(AkousCore *core, size_t index, uint64_t frame, size_t instrument,
+                  int setting, double value);
 
 /* A processor that is not set leaves its signal unchanged. A music instrument
  * joins a group numbered from one, or by default none. Groups are otherwise
@@ -78,6 +86,9 @@ int akous_prepare(AkousCore *core);
 
 /* Interleaved stereo. The core owns all of its prepared data and mutable state. */
 void akous_render(AkousCore *core, size_t frames, float *output);
+
+/* What a setting of an instrument was in the last frame rendered. */
+double akous_setting(const AkousCore *core, size_t instrument, int setting);
 
 /* What has happened so far: whether any output was clamped to full scale, and
  * how many effects found no free voice. */
