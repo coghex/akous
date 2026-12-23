@@ -4,7 +4,10 @@
 #include <stddef.h>
 
 /* The processors shared by instruments, groups and the music bus. Each works
- * on one stereo frame at a time, so its result cannot depend on block size. */
+ * on one stereo frame at a time, so its result cannot depend on block size.
+ *
+ * A processor is at rest once it is prepared. A copy of it from then can be used in its
+ * place, and any number of copies at once. */
 
 double akous_drive(double input, double amount);
 
@@ -36,6 +39,7 @@ void akous_soften(Softener *softener, double *left, double *right);
 /* Feedback delay network. An amount of zero is dry and one is only reverb. */
 #define REVERB_LINES 16
 typedef struct {
+    /* Null until the reverb is opened. */
     double *memory;
     double *lines[REVERB_LINES];
     size_t lengths[REVERB_LINES], positions[REVERB_LINES];
@@ -43,8 +47,10 @@ typedef struct {
     double input_gain, amount;
 } Reverb;
 
-/* Allocates the delay lines. Returns zero if that fails. */
-int akous_reverb_prepare(Reverb *reverb, unsigned rate, double amount, double decay_seconds);
+void akous_reverb_prepare(Reverb *reverb, unsigned rate, double amount, double decay_seconds);
+/* Allocates the delay lines, which a copy needs for itself before it is used. Returns
+ * zero if that fails. */
+int akous_reverb_open(Reverb *reverb);
 void akous_reverb_release(Reverb *reverb);
 void akous_reverberate(Reverb *reverb, double *left, double *right);
 

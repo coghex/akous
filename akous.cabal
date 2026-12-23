@@ -10,7 +10,7 @@ category: Sound
 build-type: Simple
 tested-with: GHC ==9.14.1
 extra-doc-files: README.md
-extra-source-files: portfolio/first-wall/*.mid, portfolio/first-wall/*.toml, cbits/akous_core.h, cbits/akous_formant.h, cbits/akous_mix.h, cbits/akous_sample.h, cbits/akous_setting.h
+extra-source-files: portfolio/first-wall/*.mid, portfolio/first-wall/*.toml, cbits/akous_core.h, cbits/akous_formant.h, cbits/akous_mix.h, cbits/akous_sample.h, cbits/akous_setting.h, test/orchestra.h
 
 source-repository head
     type: git
@@ -66,10 +66,10 @@ test-suite akous-test
     type: exitcode-stdio-1.0
     hs-source-dirs: test, first-listen, command, stand-ins
     main-is: Main.hs
-    other-modules: Chokes, Controls, FirstListen, Formants, InstrumentFiles, Kits, Loops, Mono, Placing, Portfolio, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Titles, TrackList, TrackLists, Tracks
+    other-modules: Chokes, Controls, FirstListen, Formants, InstrumentFiles, Kits, Loops, Mono, Places, Placing, Portfolio, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Titles, TrackList, TrackLists, Tracks
     ghc-options: -threaded
-    c-sources: test/moving.c, test/reading.c, test/ringing.c
-    include-dirs: cbits
+    c-sources: test/moving.c, test/orchestra.c, test/places.c, test/reading.c, test/ringing.c
+    include-dirs: cbits, test
     cc-options: -std=c11 -Wall -Wextra
     build-tool-depends: akous:akous, akous:first-listen, akous:stand-ins
     build-depends: base >=4.22 && <4.23, akous, akous:files, bytestring, containers, directory, filepath, hspec, process, vector

@@ -23,6 +23,7 @@ import qualified Kits
 import qualified Loops
 import qualified Mono
 import Mono (seat)
+import qualified Places
 import qualified Portfolio
 import qualified Ranges
 import Report (report)
@@ -474,6 +475,8 @@ main = hspec $ do
     describe "controls" Controls.spec
 
     describe "channels with a place and a choke" Chokes.spec
+
+    describe "a performance" Places.spec
 
     describe "samples with ranges" Ranges.spec
 

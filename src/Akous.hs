@@ -208,61 +208,72 @@ trackMusic rate track = do
             [Event frame place (NoteOff played) | Just (place, played) <- [Map.lookup key drums]]
         (Just (Right drums), ControlChange _ _) -> [Event frame place action | (place, _) <- Map.elems drums]
 
-data Core
+data Instruments
+data Material
+data Performance
+data EffectPlayer
 
 -- An unsafe call holds up every other Haskell thread, so only calls that take a
 -- short, fixed time are unsafe.
-foreign import ccall safe "akous_create" cCreate
-    :: CUInt -> Word64 -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize
-    -> IO (Ptr Core)
-foreign import ccall safe "akous_destroy" cDestroy :: Ptr Core -> IO ()
+foreign import ccall safe "akous_material_create" cMaterial
+    :: CUInt -> Word64 -> CSize -> CSize -> CSize -> CSize -> IO (Ptr Material)
+foreign import ccall safe "akous_material_destroy" cMaterialDestroy :: Ptr Material -> IO ()
+foreign import ccall unsafe "akous_material_instruments" cMaterialInstruments :: Ptr Material -> IO (Ptr Instruments)
+foreign import ccall safe "akous_effects_create" cEffects
+    :: CUInt -> Word64 -> CSize -> CSize -> CSize -> CDouble -> IO (Ptr EffectPlayer)
+foreign import ccall safe "akous_effects_destroy" cEffectsDestroy :: Ptr EffectPlayer -> IO ()
+foreign import ccall unsafe "akous_effects_instruments" cEffectsInstruments :: Ptr EffectPlayer -> IO (Ptr Instruments)
 foreign import ccall safe "akous_instrument" cInstrument
-    :: Ptr Core -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
-foreign import ccall unsafe "akous_place" cPlace :: Ptr Core -> CSize -> CDouble -> CDouble -> IO ()
+    :: Ptr Instruments -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
+foreign import ccall unsafe "akous_place" cPlace :: Ptr Instruments -> CSize -> CDouble -> CDouble -> IO ()
 foreign import ccall safe "akous_oscillator" cOscillator
-    :: Ptr Core -> CSize -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO CInt
+    :: Ptr Instruments -> CSize -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO CInt
 foreign import ccall unsafe "akous_noise" cNoise
-    :: Ptr Core -> CSize -> CSize -> CInt -> CDouble -> IO ()
+    :: Ptr Instruments -> CSize -> CSize -> CInt -> CDouble -> IO ()
 foreign import ccall safe "akous_sample" cSample
-    :: Ptr Core -> CSize -> CSize -> CUInt -> CInt -> CUInt -> CUInt -> CUInt -> CUInt
+    :: Ptr Instruments -> CSize -> CSize -> CUInt -> CInt -> CUInt -> CUInt -> CUInt -> CUInt
     -> CDouble -> CSize -> CSize -> IO CInt
 foreign import ccall unsafe "akous_lane" cLane
-    :: Ptr Core -> CSize -> CSize -> CSize -> CDouble -> IO ()
+    :: Ptr Instruments -> CSize -> CSize -> CSize -> CDouble -> IO ()
 foreign import ccall safe "akous_take" cTake
-    :: Ptr Core -> CSize -> CSize -> CSize -> CUInt -> Ptr CFloat -> CSize
+    :: Ptr Instruments -> CSize -> CSize -> CSize -> CUInt -> Ptr CFloat -> CSize
     -> CSize -> CSize -> CSize -> IO CInt
 foreign import ccall unsafe "akous_formant" cFormant
-    :: Ptr Core -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO ()
+    :: Ptr Instruments -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_envelope" cEnvelope
-    :: Ptr Core -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
+    :: Ptr Instruments -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_filter" cFilter
-    :: Ptr Core -> CSize -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
+    :: Ptr Instruments -> CSize -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_event" cEvent
-    :: Ptr Core -> CSize -> Word64 -> CSize -> Word64 -> CInt -> CUInt -> CUInt -> IO ()
+    :: Ptr Material -> CSize -> Word64 -> CSize -> Word64 -> CInt -> CUInt -> CUInt -> IO ()
 foreign import ccall unsafe "akous_trigger" cTrigger
-    :: Ptr Core -> CSize -> Word64 -> CSize -> CUInt -> CUInt -> CDouble -> CDouble -> CDouble -> IO ()
+    :: Ptr EffectPlayer -> CSize -> Word64 -> CSize -> CUInt -> CUInt -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_change" cChange
-    :: Ptr Core -> CSize -> Word64 -> CSize -> CInt -> CDouble -> IO ()
+    :: Ptr Material -> CSize -> Word64 -> CSize -> CInt -> CDouble -> IO ()
 foreign import ccall unsafe "akous_between" cBetween :: CDouble -> CDouble -> CInt -> CDouble -> CDouble
-foreign import ccall unsafe "akous_join_group" cJoinGroup :: Ptr Core -> CSize -> CSize -> IO ()
-foreign import ccall unsafe "akous_group_drive" cGroupDrive :: Ptr Core -> CSize -> CDouble -> IO ()
+foreign import ccall unsafe "akous_join_group" cJoinGroup :: Ptr Material -> CSize -> CSize -> IO ()
+foreign import ccall unsafe "akous_group_drive" cGroupDrive :: Ptr Material -> CSize -> CDouble -> IO ()
 foreign import ccall unsafe "akous_group_compressor" cGroupCompressor
-    :: Ptr Core -> CSize -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
+    :: Ptr Material -> CSize -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall safe "akous_group_reverb" cGroupReverb
-    :: Ptr Core -> CSize -> CDouble -> CDouble -> IO CInt
+    :: Ptr Material -> CSize -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_music_compressor" cMusicCompressor
-    :: Ptr Core -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
-foreign import ccall unsafe "akous_music_softener" cMusicSoftener :: Ptr Core -> CDouble -> IO ()
-foreign import ccall unsafe "akous_levels" cLevels
-    :: Ptr Core -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
-foreign import ccall unsafe "akous_clamped" cClamped :: Ptr Core -> IO CInt
-foreign import ccall unsafe "akous_skipped" cSkipped :: Ptr Core -> IO Word64
-foreign import ccall safe "akous_prepare" cPrepare :: Ptr Core -> IO CInt
-foreign import ccall safe "akous_render" cRender :: Ptr Core -> CSize -> Ptr CFloat -> IO ()
+    :: Ptr Material -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
+foreign import ccall unsafe "akous_music_softener" cMusicSoftener :: Ptr Material -> CDouble -> IO ()
+foreign import ccall unsafe "akous_music_levels" cMusicLevels
+    :: Ptr Material -> CDouble -> CDouble -> CDouble -> IO ()
+foreign import ccall safe "akous_prepare" cPrepare :: Ptr Material -> IO CInt
+foreign import ccall safe "akous_effects_prepare" cEffectsPrepare :: Ptr EffectPlayer -> IO CInt
+foreign import ccall safe "akous_performance_create" cPerformance
+    :: Ptr Material -> CSize -> Word64 -> CInt -> IO (Ptr Performance)
+foreign import ccall safe "akous_performance_destroy" cPerformanceDestroy :: Ptr Performance -> IO ()
+foreign import ccall safe "akous_render" cRender
+    :: Ptr Performance -> Ptr EffectPlayer -> CSize -> Ptr CFloat -> IO CInt
+foreign import ccall unsafe "akous_skipped" cSkipped :: Ptr EffectPlayer -> IO Word64
 
 -- | Render the sum of the requested block lengths. Each length must be
 -- positive; an empty list renders zero frames. All input is validated before
--- preparing the C core. A single core is retained across the blocks.
+-- preparing the C core. One performance goes on across the blocks.
 render :: RenderSettings -> Music -> Effects -> [Int] -> IO (Either RenderError Rendering)
 render settings music effects blocks =
     case validate settings music effects blocks of
@@ -270,17 +281,18 @@ render settings music effects blocks =
         Right frames ->
             catch (mapM_ checkAudio recordings >> Right <$> renderAudio frames) (pure . Left)
   where
-    instruments = map channelInstrument (musicChannels music) ++ effectInstruments effects
+    instruments = map channelInstrument (musicChannels music)
     -- The cut group of each instrument, as the core counts them. Channels with one
     -- choke number share the group of the first of them.
-    cutGroups = zipWith3 cutGroupOf [1 ..] instruments (chokes ++ repeat Nothing)
+    cutGroups = zipWith3 cutGroupOf [1 ..] instruments chokes
+    effectCutGroups = zipWith3 cutGroupOf [1 ..] (effectInstruments effects) (repeat Nothing)
     cutGroupOf own instrument choke = case choke of
         Just shared -> chokeGroups Map.! shared
         Nothing | instrumentMode instrument == Mono -> own
                 | otherwise -> 0
     chokes = map channelChoke (musicChannels music)
     chokeGroups = Map.fromListWith min [(shared, own) | (own, Just shared) <- zip [1 ..] chokes]
-    recordings = [recordingAudio take' | instrument <- instruments
+    recordings = [recordingAudio take' | instrument <- instruments ++ effectInstruments effects
                                        , sample <- instrumentSamples instrument, take' <- sampleTakes sample]
     -- Notes are numbered by their place in this list, and their noise depends on
     -- the number, so what makes no sound stays out of it.
@@ -299,37 +311,37 @@ render settings music effects blocks =
         valid <- foldPieces (\ok piece -> ok && Vector.all (\x -> x >= -1 && x <= 1) piece) True audio
         unless valid (throwIO (RenderError "recordingAudio"))
     renderAudio frames =
-        bracket create cDestroy $ \core -> do
+        created createMaterial cMaterialDestroy $ \material ->
+        created createEffects cEffectsDestroy $ \player -> do
+            set <- cMaterialInstruments material
             forM_ (zip3 [0..] cutGroups instruments) $ \(index, cutGroup, instrument) ->
-                prepareInstrument core settings index cutGroup instrument
-            prepareEvents core notes
+                prepareInstrument set settings index cutGroup instrument
+            prepareEvents material notes
             forM_ (zip [0..] changes) $ \(index, (frame, channel, setting, value)) ->
-                cChange core index frame (fromIntegral (channel - 1)) (fromIntegral (fromEnum setting)) value
-            prepareMix core settings music effects
-            requireAllocation (cPrepare core)
-            buffer <- mallocForeignPtrArray (2 * frames)
-            _ <- withForeignPtr buffer $ \samples ->
-                foldM (renderBlock core) samples blocks
-            clamped <- cClamped core
-            Rendering (Audio (sampleRate settings) frames buffer) (clamped /= 0) <$> cSkipped core
-    create = do
-        core <- cCreate (fromIntegral (sampleRate settings))
-                        (noiseSeed settings)
-                        (fromIntegral (voiceCount settings))
-                        (fromIntegral (effectVoiceCount settings))
-                        (count (musicChannels music))
-                        (count (effectInstruments effects))
-                        (count (musicGroups music))
-                        (count notes)
-                        (count (effectTriggers effects))
-                        (count changes)
-        when (core == nullPtr) allocationError
-        pure core
+                cChange material index frame (fromIntegral (channel - 1)) (fromIntegral (fromEnum setting)) value
+            prepareMix material set settings music
+            requireAllocation (cPrepare material)
+            effectSet <- cEffectsInstruments player
+            forM_ (zip3 [0..] effectCutGroups (effectInstruments effects)) $ \(index, cutGroup, instrument) ->
+                prepareInstrument effectSet settings index cutGroup instrument
+            prepareTriggers player settings (effectTriggers effects)
+            requireAllocation (cEffectsPrepare player)
+            created (cPerformance material (fromIntegral (voiceCount settings)) 0 1) cPerformanceDestroy $ \performance -> do
+                buffer <- mallocForeignPtrArray (2 * frames)
+                (_, clamped) <- withForeignPtr buffer $ \samples ->
+                    foldM (renderBlock performance player) (samples, False) blocks
+                Rendering (Audio (sampleRate settings) frames buffer) clamped <$> cSkipped player
+    created create = bracket (create >>= \made -> made <$ when (made == nullPtr) allocationError)
+    createMaterial = cMaterial rate (noiseSeed settings) (count (musicChannels music))
+        (count (musicGroups music)) (count notes) (count changes)
+    createEffects = cEffects rate (noiseSeed settings) (fromIntegral (effectVoiceCount settings))
+        (count (effectInstruments effects)) (count (effectTriggers effects)) (realToFrac (effectsLevel effects))
+    rate = fromIntegral (sampleRate settings)
     count :: [a] -> CSize
     count = fromIntegral . length
-    renderBlock core samples frames = do
-        cRender core (fromIntegral frames) samples
-        pure (samples `advancePtr` (2 * frames))
+    renderBlock performance player (samples, clamped) frames = do
+        now <- cRender performance player (fromIntegral frames) samples
+        pure (samples `advancePtr` (2 * frames), clamped || now /= 0)
 
 -- What a controller's value asks its setting to be.
 askedOf :: Control -> Int -> CDouble
@@ -342,10 +354,10 @@ allocationError = throwIO (RenderError "core allocation failed")
 requireAllocation :: IO CInt -> IO ()
 requireAllocation action = action >>= \ok -> when (ok == 0) allocationError
 
-prepareInstrument :: Ptr Core -> RenderSettings -> CSize -> CSize -> Instrument -> IO ()
-prepareInstrument core settings index cutGroup instrument = do
+prepareInstrument :: Ptr Instruments -> RenderSettings -> CSize -> CSize -> Instrument -> IO ()
+prepareInstrument set settings index cutGroup instrument = do
     requireAllocation $
-        cInstrument core index (fromIntegral (length (oscillators instrument)))
+        cInstrument set index (fromIntegral (length (oscillators instrument)))
             (fromIntegral (length (noises instrument)))
             (fromIntegral (length (instrumentSamples instrument)))
             (fromIntegral (length (instrumentFormants instrument)))
@@ -355,29 +367,29 @@ prepareInstrument core settings index cutGroup instrument = do
             (realToFrac (instrumentPan instrument))
     forM_ (zip [0..] (oscillators instrument)) $ \(i, osc) ->
         requireAllocation $
-            cOscillator core index i (fromIntegral (fromEnum (waveform osc)))
+            cOscillator set index i (fromIntegral (fromEnum (waveform osc)))
                 (realToFrac (footage osc)) (realToFrac (detuneCents osc))
                 (realToFrac (oscillatorLevel osc)) (realToFrac (oscillatorPan osc))
     forM_ (zip [0..] (noises instrument)) $ \(i, noise) ->
-        cNoise core index i (fromIntegral (fromEnum (noiseColor noise))) (realToFrac (noiseLevel noise))
-    forM_ (zip [0..] (instrumentSamples instrument)) $ uncurry (prepareSample core index)
+        cNoise set index i (fromIntegral (fromEnum (noiseColor noise))) (realToFrac (noiseLevel noise))
+    forM_ (zip [0..] (instrumentSamples instrument)) $ uncurry (prepareSample set index)
     forM_ (zip [0..] (instrumentFormants instrument)) $ \(i, Formant hz q gain) ->
-        cFormant core index i (realToFrac hz) (realToFrac q) (realToFrac gain)
+        cFormant set index i (realToFrac hz) (realToFrac q) (realToFrac gain)
     prepareEnvelope 0 (amplitudeEnvelope instrument)
     forM_ (ladderFilter instrument) $ \filt -> do
         prepareEnvelope 1 (filterEnvelope filt)
-        cFilter core index (realToFrac (cutoffHz filt)) (realToFrac (resonance filt))
+        cFilter set index (realToFrac (cutoffHz filt)) (realToFrac (resonance filt))
             (realToFrac (envelopeOctaves filt)) (realToFrac (velocityOctaves filt))
   where
     prepareEnvelope kind env =
-        cEnvelope core index kind (frames (attackMs env)) (frames (decayMs env))
+        cEnvelope set index kind (frames (attackMs env)) (frames (decayMs env))
             (realToFrac (sustain env)) (frames (releaseMs env))
     frames = realToFrac . framesIn (sampleRate settings)
 
-prepareSample :: Ptr Core -> CSize -> CSize -> Sample -> IO ()
-prepareSample core instrument index sample = do
+prepareSample :: Ptr Instruments -> CSize -> CSize -> Sample -> IO ()
+prepareSample set instrument index sample = do
     requireAllocation $
-        cSample core instrument index (fromIntegral (sampleKey sample))
+        cSample set instrument index (fromIntegral (sampleKey sample))
             (fromBool (sampleFollowsPitch sample))
             (fromIntegral lowestKey) (fromIntegral highestKey)
             (fromIntegral lowestVelocity) (fromIntegral highestVelocity)
@@ -385,51 +397,54 @@ prepareSample core instrument index sample = do
             (fromIntegral (length (sampleLanes sample)))
             (fromIntegral (length (sampleTakes sample)))
     forM_ (zip [0..] (sampleLanes sample)) $ \(i, pan) ->
-        cLane core instrument index i (realToFrac pan)
+        cLane set instrument index i (realToFrac pan)
     forM_ (zip [0..] (sampleTakes sample)) $ \(i, Recording rate audio) -> do
         let (start, end, crossfade) = maybe (0, 0, 0) (loopSamples rate) (sampleLoop sample)
         requireAllocation $ Vector.unsafeWith audio $ \values ->
-            cTake core instrument index i (fromIntegral rate) (castPtr values)
+            cTake set instrument index i (fromIntegral rate) (castPtr values)
                 (fromIntegral (Vector.length audio))
                 (fromInteger start) (fromInteger end) (fromInteger crossfade)
   where
     (lowestKey, highestKey) = sampleKeys sample
     (lowestVelocity, highestVelocity) = sampleVelocities sample
 
-prepareMix :: Ptr Core -> RenderSettings -> Music -> Effects -> IO ()
-prepareMix core settings music effects = do
+prepareMix :: Ptr Material -> Ptr Instruments -> RenderSettings -> Music -> IO ()
+prepareMix material set settings music = do
     forM_ (zip [0..] (musicChannels music)) $ \(index, channel) -> do
-        cPlace core index (realToFrac (channelLevel channel)) (realToFrac (channelPan channel))
-        forM_ (channelGroup channel) (cJoinGroup core index . fromIntegral)
+        cPlace set index (realToFrac (channelLevel channel)) (realToFrac (channelPan channel))
+        forM_ (channelGroup channel) (cJoinGroup material index . fromIntegral)
     forM_ (zip [0..] (musicGroups music)) $ \(index, group) -> do
-        forM_ (groupDrive group) (cGroupDrive core index . realToFrac)
-        forM_ (groupCompressor group) (prepareCompressor (cGroupCompressor core index))
+        forM_ (groupDrive group) (cGroupDrive material index . realToFrac)
+        forM_ (groupCompressor group) (prepareCompressor (cGroupCompressor material index))
         forM_ (groupReverb group) $ \reverb ->
-            requireAllocation $ cGroupReverb core index
-                (realToFrac (reverbAmount reverb)) (realToFrac (reverbDecaySeconds reverb))
-    forM_ (musicCompressor bus) (prepareCompressor (cMusicCompressor core))
-    forM_ (musicTopHz bus) (cMusicSoftener core . realToFrac)
-    cLevels core (maybe 0 realToFrac (musicSaturation bus)) (realToFrac (musicLevel bus))
-        (realToFrac (musicCeiling bus)) (realToFrac (effectsLevel effects))
-    forM_ (zip [0..] (effectTriggers effects)) $ \(index, trigger) ->
-        cTrigger core index (triggerFrame trigger)
+            cGroupReverb material index (realToFrac (reverbAmount reverb)) (realToFrac (reverbDecaySeconds reverb))
+    forM_ (musicCompressor bus) (prepareCompressor (cMusicCompressor material))
+    forM_ (musicTopHz bus) (cMusicSoftener material . realToFrac)
+    cMusicLevels material (maybe 0 realToFrac (musicSaturation bus)) (realToFrac (musicLevel bus))
+        (realToFrac (musicCeiling bus))
+  where
+    bus = musicBus music
+    frames = realToFrac . framesIn (sampleRate settings)
+    prepareCompressor send compressor =
+        send (realToFrac (thresholdDb compressor)) (realToFrac (ratio compressor))
+            (frames (compressorAttackMs compressor)) (frames (compressorReleaseMs compressor))
+
+prepareTriggers :: Ptr EffectPlayer -> RenderSettings -> [Trigger] -> IO ()
+prepareTriggers player settings triggers =
+    forM_ (zip [0..] triggers) $ \(index, trigger) ->
+        cTrigger player index (triggerFrame trigger)
             (fromIntegral (triggerInstrument trigger - 1))
             (fromIntegral (triggerKey trigger)) (fromIntegral (triggerVelocity trigger))
             (realToFrac (triggerLevel trigger)) (realToFrac (triggerPan trigger))
             (wholeFrames (triggerHoldMs trigger))
   where
-    bus = musicBus music
-    frames = realToFrac . framesIn (sampleRate settings)
     wholeFrames ms = fromInteger (round (framesIn (sampleRate settings) ms))
-    prepareCompressor send compressor =
-        send (realToFrac (thresholdDb compressor)) (realToFrac (ratio compressor))
-            (frames (compressorAttackMs compressor)) (frames (compressorReleaseMs compressor))
 
 -- Pair note-offs with note-on IDs before rendering, even if the target will
 -- already have been stolen. The render thread needs only scan its voice pool.
 -- There are no controller changes among these events.
-prepareEvents :: Ptr Core -> [Event] -> IO ()
-prepareEvents core events = go Map.empty (zip [0..] events)
+prepareEvents :: Ptr Material -> [Event] -> IO ()
+prepareEvents material events = go Map.empty (zip [0..] events)
   where
     go _ [] = pure ()
     go held ((index, Event frame channel action) : rest) =
@@ -453,7 +468,7 @@ prepareEvents core events = go Map.empty (zip [0..] events)
                                 else Map.insert address remaining held
                         go next rest
     send index frame channel noteId kind key velocity =
-        cEvent core index frame (fromIntegral (channel - 1)) noteId kind
+        cEvent material index frame (fromIntegral (channel - 1)) noteId kind
             (fromIntegral key) (fromIntegral velocity)
 
 validate :: RenderSettings -> Music -> Effects -> [Int] -> Either RenderError Int
