@@ -568,7 +568,8 @@ trigger       ∷ Akous → Effect → Placement → IO Accepted
 status        ∷ Akous → IO Status
 ```
 
-Of these, `loadTrack` exists today.
+All of these exist today except `loadEffect` and `trigger`, which come with effects in
+step 4.
 
 `prepareTrack` does the slow work, at the rate of the sound card, so that `play` can start
 a few milliseconds later. A prepared track can be played any number of times.

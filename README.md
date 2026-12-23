@@ -5,8 +5,8 @@ to perform MIDI scores live on synthesized and sampled instruments, with
 effects mixed into the same output.
 
 **Status:** early. The library loads tracks, instruments and MIDI scores from
-files, and renders music and effects to memory or a WAV file. It does not play to a
-sound card yet.
+files, and plays a track live through the sound card, with pause, seek and volume. It
+also renders music and effects to memory or a WAV file. Effects do not play live yet.
 
 The [vision](docs/vision.md) describes where it is going:
 
@@ -52,6 +52,32 @@ cabal run exe:akous -- render wall.toml wall.wav
 The design lists every field of an
 [instrument](docs/designs/first-player.md#3-instrument-files) and of a
 [track](docs/designs/first-player.md#4-tracks-and-effects).
+
+## Play a track live
+
+A program opens the system's default output and plays tracks through it. Each request
+returns at once, and `status` says where the music is:
+
+```haskell
+import Akous
+import Control.Concurrent (threadDelay)
+
+main :: IO ()
+main = withAkous defaultSettings $ \akous -> do
+    track <- loadTrack "wall.toml" >>= either (fail . show) pure
+    prepared <- prepareTrack akous track >>= either (fail . show) pure
+    _ <- play akous prepared
+    _ <- setMusicLevel akous 0.5
+    _ <- seek akous 60
+    threadDelay 10000000
+    status akous >>= print
+```
+
+Build it with GHC's `-threaded`. Without a sound card the music keeps its time in
+silence, and `status` says why. A program's own tests can ask for that with
+`defaultSettings {settingsOutput = Silence}`. [`example/`](example) is a small project
+that does so, and the design describes
+[every function](docs/designs/first-player.md#5-what-a-game-sees).
 
 ## First wall
 
