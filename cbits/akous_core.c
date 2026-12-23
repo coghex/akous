@@ -1,4 +1,5 @@
 #include "akous_core.h"
+#include "akous_formant.h"
 #include "akous_mix.h"
 #include "akous_sample.h"
 #include "akous_setting.h"
@@ -58,11 +59,12 @@ typedef struct {
 } Sample;
 
 typedef struct {
-    size_t oscillator_count, noise_count, sample_count;
+    size_t oscillator_count, noise_count, sample_count, formant_count;
     size_t cut_group;
     Oscillator *oscillators;
     Noise *noises;
     Sample *samples;
+    Formant *formants;
     Envelope amplitude, filter_envelope;
     double drive, resonance, envelope_octaves, velocity_octaves;
     Setting level, cutoff;
@@ -126,6 +128,8 @@ typedef struct {
     PinkState *pink;
     Lane *lanes;
     size_t lane_count;
+    /* The left and right of each formant. */
+    Resonance (*formants)[2];
     double ladder_left[4], ladder_right[4];
     /* Peaks of its latest spans on each side, before the envelope. */
     double heard[SPANS][2];
@@ -267,6 +271,7 @@ static void free_pool(Pool *pool)
             free(pool->voices[i].phases);
             free(pool->voices[i].pink);
             free(pool->voices[i].lanes);
+            free(pool->voices[i].formants);
         }
     }
     free(pool->voices);
@@ -280,6 +285,7 @@ void akous_destroy(AkousCore *core)
         for (size_t i = 0; i < core->instrument_count; ++i) {
             free(core->instruments[i].oscillators);
             free(core->instruments[i].noises);
+            free(core->instruments[i].formants);
             free_samples(&core->instruments[i]);
         }
     }
@@ -307,16 +313,18 @@ static void apply_level(Instrument *patch)
 }
 
 int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
-                     size_t noises, size_t samples, size_t cut_group,
+                     size_t noises, size_t samples, size_t formants, size_t cut_group,
                      double drive, double level, double pan)
 {
     Instrument *instrument = &core->instruments[index];
     instrument->oscillator_count = oscillators;
     instrument->noise_count = noises;
     instrument->sample_count = samples;
+    instrument->formant_count = formants;
     instrument->oscillators = calloc(oscillators, sizeof(Oscillator));
     instrument->noises = calloc(noises, sizeof(Noise));
     instrument->samples = calloc(samples, sizeof(Sample));
+    instrument->formants = calloc(formants, sizeof(Formant));
     instrument->cut_group = cut_group;
     instrument->drive = drive;
     akous_setting_prepare(&instrument->level, level, 0);
@@ -324,7 +332,7 @@ int akous_instrument(AkousCore *core, size_t index, size_t oscillators,
     instrument->place[0] = instrument->place[1] = 1.0;
     apply_level(instrument);
     return (!oscillators || instrument->oscillators) && (!noises || instrument->noises)
-        && (!samples || instrument->samples);
+        && (!samples || instrument->samples) && (!formants || instrument->formants);
 }
 
 void akous_place(AkousCore *core, size_t instrument, double level, double pan)
@@ -409,6 +417,12 @@ int akous_take(AkousCore *core, size_t instrument, size_t sample, size_t index,
         && akous_take_prepare(&owner->takes[index], core->kernel, core->rate, rate, audio,
                               length, (Loop){loop_start, loop_end, loop_crossfade},
                               owner->follow ? KEY_COUNT - 1 - (int)owner->key : 0);
+}
+
+void akous_formant(AkousCore *core, size_t instrument, size_t index,
+                   double hz, double q, double gain)
+{
+    akous_formant_prepare(&core->instruments[instrument].formants[index], hz, q, gain, core->rate);
 }
 
 void akous_envelope(AkousCore *core, size_t instrument, int filter,
@@ -543,13 +557,15 @@ void akous_levels(AkousCore *core, double saturation, double music_level,
  * With no instruments at all the array may be null, so only index it here. */
 static int prepare_pool(AkousCore *core, Pool *pool, size_t first, size_t end)
 {
-    size_t oscillators = 0, noises = 0, lanes = 0;
+    size_t oscillators = 0, noises = 0, lanes = 0, formants = 0;
     for (size_t i = first; i < end; ++i) {
         const Instrument *patch = &core->instruments[i];
         if (patch->oscillator_count > oscillators)
             oscillators = patch->oscillator_count;
         if (patch->noise_count > noises)
             noises = patch->noise_count;
+        if (patch->formant_count > formants)
+            formants = patch->formant_count;
         size_t total = 0;
         for (size_t s = 0; s < patch->sample_count; ++s)
             total += patch->samples[s].lane_count;
@@ -561,8 +577,9 @@ static int prepare_pool(AkousCore *core, Pool *pool, size_t first, size_t end)
         voice->phases = calloc(oscillators, sizeof(double));
         voice->pink = calloc(noises, sizeof(PinkState));
         voice->lanes = calloc(lanes, sizeof(Lane));
+        voice->formants = calloc(formants, sizeof(*voice->formants));
         if ((oscillators && !voice->phases) || (noises && !voice->pink)
-            || (lanes && !voice->lanes))
+            || (lanes && !voice->lanes) || (formants && !voice->formants))
             return 0;
     }
     return 1;
@@ -658,7 +675,7 @@ static void latest_peak(const Voice *voice, double *left, double *right)
 }
 
 /* Each fading note is judged by itself, by the highest level it has played in
- * about the last 25 ms, after its filter and drive and at its current envelope
+ * about the last 25 ms, after its formants, filter and drive and at its current envelope
  * and cut, on the louder side. A sudden drop therefore takes up to 30 ms to be
  * noticed. In its first 25 ms a note has not shown its level yet, and is judged
  * by the highest it will play in that time, found in advance. This is an estimate:
@@ -758,6 +775,8 @@ static void start_voice(AkousCore *core, Voice *voice, uint64_t note_id,
         memset(voice->phases, 0, patch->oscillator_count * sizeof(double));
     if (patch->noise_count)
         memset(voice->pink, 0, patch->noise_count * sizeof(PinkState));
+    if (patch->formant_count)
+        memset(voice->formants, 0, patch->formant_count * sizeof(*voice->formants));
     voice->lane_count = 0;
     for (size_t i = 0; i < patch->sample_count; ++i)
         start_lanes(voice, &patch->samples[i], velocity);
@@ -916,6 +935,18 @@ static double ladder(double input, double *state, double g, double resonance)
     return value;
 }
 
+/* What all the formants of a note let through together. */
+static void resonate(const Instrument *patch, Voice *voice, double *left, double *right)
+{
+    double sum_left = 0.0, sum_right = 0.0;
+    for (size_t i = 0; i < patch->formant_count; ++i) {
+        sum_left += akous_formant_next(&patch->formants[i], &voice->formants[i][0], *left);
+        sum_right += akous_formant_next(&patch->formants[i], &voice->formants[i][1], *right);
+    }
+    *left = sum_left;
+    *right = sum_right;
+}
+
 static void voice_sample(AkousCore *core, Voice *voice, double *out_left, double *out_right)
 {
     Instrument *patch = &core->instruments[voice->instrument];
@@ -943,6 +974,8 @@ static void voice_sample(AkousCore *core, Voice *voice, double *out_left, double
         left += sample * lane->left;
         right += sample * lane->right;
     }
+    if (patch->formant_count)
+        resonate(patch, voice, &left, &right);
     if (patch->cutoff.value > 0.0) {
         double g = patch->filter_gain;
         if (patch->envelope_octaves != 0.0 || patch->velocity_octaves != 0.0) {

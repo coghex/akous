@@ -1,4 +1,4 @@
-module Controls (spec, controlled, turn, course, asks) where
+module Controls (spec, controlled, turn, course, asks, filteredNote, agrees, same, lefts, rights) where
 
 import Akous
 import Control.Monad (forM_, when)

@@ -58,7 +58,7 @@ flat :: Envelope
 flat = Envelope 0 0 1 0
 
 plain :: Instrument
-plain = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing flat 0 1 0 Poly []
+plain = Instrument [Oscillator Sine 8 0 1 0] [] [] Nothing flat 0 1 0 Poly [] []
 
 -- Every field that a file can hold, with no two the same.
 full :: Instrument
@@ -68,6 +68,7 @@ full = Instrument
     (Just (LadderFilter 240.5 0.35 (Envelope 1.5 160.5 0.125 60.5) 3.5 (-1.5)))
     (Envelope 2.5 220.5 0.4 70.5) 0.3 0.9 (-0.2) Mono
     [Control 11 InstrumentLevel 0.6 0.2, Control 74 FilterCutoff 120.5 2400.5]
+    [Formant 420.5 4.25 2.125, Formant 820.5 6.5 1.45]
 
 -- An instrument as a file that gives every field.
 written :: Instrument -> [String]
@@ -78,6 +79,7 @@ written patch =
                 , "detune_cents = " ++ decimal (detuneCents o), "level = " ++ decimal (oscillatorLevel o)
                 , "pan = " ++ decimal (oscillatorPan o) ] | o <- oscillators patch ]
     ++ concat [ ["[[noise]]", "color = " ++ color (noiseColor n), "level = " ++ decimal (noiseLevel n)] | n <- noises patch ]
+    ++ concat [ ["[[formant]]", "hz = " ++ decimal hz, "q = " ++ decimal q, "gain = " ++ decimal gain] | Formant hz q gain <- instrumentFormants patch ]
     ++ concat [ [ "[filter]", "kind = \"ladder\"", "cutoff_hz = " ++ decimal (cutoffHz f), "resonance = " ++ decimal (resonance f)
                 , "envelope_octaves = " ++ decimal (envelopeOctaves f), "velocity_octaves = " ++ decimal (velocityOctaves f)
                 , "[filter.envelope]" ] ++ envelope (filterEnvelope f) | Just f <- [ladderFilter patch] ]
@@ -120,6 +122,9 @@ closed =
     , (("oscillator 2: pan", "oscillatorPan", \x -> second (\o -> o {oscillatorPan = x})), -1, 1)
     , (("pan", "instrumentPan", \x -> full {instrumentPan = x}), -1, 1)
     , (("filter.cutoff_hz", "cutoffHz", \x -> filtered (\f -> f {cutoffHz = x})), 20, 20000)
+    , (("formant 2: hz", "formantHz", \x -> vowel (\f -> f {formantHz = x})), 20, 20000)
+    , (("formant 2: q", "formantQ", \x -> vowel (\f -> f {formantQ = x})), 0.1, 100)
+    , (("formant 2: gain", "formantGain", \x -> vowel (\f -> f {formantGain = x})), 0, 8)
     , (("controls.cc11.from", "controlFrom", \x -> steered 11 (\c -> c {controlFrom = x})), 0, 1)
     , (("controls.cc11.to", "controlTo", \x -> steered 11 (\c -> c {controlTo = x})), 0, 1)
     , (("controls.cc74.from", "controlFrom", \x -> steered 74 (\c -> c {controlFrom = x})), 20, 20000)
@@ -150,6 +155,9 @@ filtered change = full {ladderFilter = change <$> ladderFilter full}
 swept, shaped :: (Envelope -> Envelope) -> Instrument
 swept change = filtered (\f -> f {filterEnvelope = change (filterEnvelope f)})
 shaped change = full {amplitudeEnvelope = change (amplitudeEnvelope full)}
+
+vowel :: (Formant -> Formant) -> Instrument
+vowel change = full {instrumentFormants = [if i == 2 then change f else f | (i, f) <- zip [1 :: Int ..] (instrumentFormants full)]}
 
 steered :: Int -> (Control -> Control) -> Instrument
 steered controller change = full {instrumentControls = [if controlNumber c == controller then change c else c | c <- instrumentControls full]}
@@ -203,7 +211,7 @@ spec = do
             , "[controls]", "cc74 = { setting = \"filter.cutoff_hz\", from = 120, to = 2400 }" ]
             (Instrument [Oscillator Saw 16 (-4) 0.5 (-0.6), Oscillator Saw 16 5 0.5 0.6] [Noise Pink 0.08] []
                 (Just (LadderFilter 240 0.35 (Envelope 0 0 1 0) 0 0)) (Envelope 4000 0 1 9000) 0 1 0 Poly
-                [Control 74 FilterCutoff 120 2400])
+                [Control 74 FilterCutoff 120 2400] [])
 
     it "loads the sequence bass of the design and plays it as the same value built in Haskell" $
         performed
@@ -214,7 +222,19 @@ spec = do
             , "envelope = { attack_ms = 1, decay_ms = 160, sustain = 0.0, release_ms = 60 }", ""
             , "[envelope]", "attack_ms = 1", "decay_ms = 220", "sustain = 0.4", "release_ms = 60" ]
             (Instrument [Oscillator Square 16 0 0.8 0] [] []
-                (Just (LadderFilter 180 0.5 (Envelope 1 160 0 60) 3 1)) (Envelope 1 220 0.4 60) 0 1 0 Mono [])
+                (Just (LadderFilter 180 0.5 (Envelope 1 160 0 60) 3 1)) (Envelope 1 220 0.4 60) 0 1 0 Mono [] [])
+
+    it "loads the choir of the design and plays it as the same value built in Haskell" $
+        performed
+            [ "[[oscillator]]", "waveform = \"saw\"", "footage = 8", "detune_cents = -7.0", "level = 0.4", "pan = -0.7", ""
+            , "[[oscillator]]", "waveform = \"saw\"", "footage = 8", "detune_cents = 6.0", "level = 0.4", "pan = 0.7", ""
+            , "[[formant]]", "hz = 420", "q = 4.2", "gain = 2.1", ""
+            , "[[formant]]", "hz = 820", "q = 6.5", "gain = 1.45", ""
+            , "[[formant]]", "hz = 2300", "q = 8.0", "gain = 0.65", ""
+            , "[envelope]", "attack_ms = 700", "decay_ms = 0", "sustain = 1.0", "release_ms = 1600" ]
+            (Instrument [Oscillator Saw 8 (-7) 0.4 (-0.7), Oscillator Saw 8 6 0.4 0.7] [] []
+                Nothing (Envelope 700 0 1 1600) 0 1 0 Poly []
+                [Formant 420 4.2 2.1, Formant 820 6.5 1.45, Formant 2300 8 0.65])
 
     it "loads every field" $ loads (written full) full
 
@@ -222,11 +242,14 @@ spec = do
         loads (tone ++ steady) plain
         loads (["[[noise]]", "color = 'white'"] ++ steady) plain {oscillators = [], noises = [Noise White 1]}
         loads (tone ++ ladder ++ steady) plain {ladderFilter = Just (LadderFilter 240 0 flat 0 0)}
+        loads (tone ++ ["[[formant]]", "hz = 420", "q = 4.2"] ++ steady) plain {instrumentFormants = [Formant 420 4.2 1]}
+        loads (["formant = []"] ++ tone ++ steady) plain
 
     it "accepts a whole number wherever a decimal is" $ do
         let whole = Instrument [Oscillator Saw 4 (-7) 1 (-1)] [Noise Pink 0] []
                 (Just (LadderFilter 300 1 (Envelope 2 3 1 4) (-2) 5)) (Envelope 6 7 0 8) 1 0 1 Mono
                 [Control 0 FilterCutoff 20 300, Control 127 InstrumentLevel 1 0]
+                [Formant 420 4 2]
             shorten line = if ".0" `isInfixOf` line then takeWhile (/= '.') line else line
             file = map shorten (written whole)
         filter (elem '.') file `shouldBe` ["[filter.envelope]", "[controls.cc0]", "setting = \"filter.cutoff_hz\"", "[controls.cc127]"]
@@ -291,20 +314,21 @@ spec = do
         let low = plain {oscillators = [Oscillator Sine 1e300 (-1200 * 71) 1 0]}
             high = plain {ladderFilter = Just (LadderFilter 20000 0 flat 0 0)}
             long = plain {amplitudeEnvelope = Envelope largest 0 1 0}
+            ringing = plain {instrumentFormants = [Formant 420 4 1, Formant 16000 4 1]}
             opening = plain {ladderFilter = Just (LadderFilter 200 0 flat 0 0), instrumentControls = [Control 1 FilterCutoff 100 20000]}
-        forM_ [(low, 1, 4294967295), (high, 48000, 40000), (opening, 48000, 40000), (long, 1000, 1001)] $ \(patch, good, bad) -> do
+        forM_ [(low, 1, 4294967295), (high, 48000, 40000), (opening, 48000, 40000), (ringing, 32001, 32000), (long, 1000, 1001)] $ \(patch, good, bad) -> do
             loads (written patch) patch
             play good patch [] 1 >>= (`shouldBe` Right [0, 0])
             play bad patch [] 1 >>= (`shouldSatisfy` isLeft)
 
     it "leaves render to accept what only a file must have" $
-        forM_ [plain {oscillators = []}, plain {ladderFilter = Just (LadderFilter 240 0 flat 3 0)}] $ \patch ->
+        forM_ [plain {oscillators = []}, plain {oscillators = [], instrumentFormants = [Formant 420 4 1]}, plain {ladderFilter = Just (LadderFilter 240 0 flat 3 0)}] $ \patch ->
             play 48000 patch [] 1 >>= (`shouldBe` Right [0, 0])
 
     it "names a required field that is missing" $ do
         let drops name file = filter (not . isPrefixOf name) file
             without = written full
-        forM_ [("waveform", "oscillator 1: waveform"), ("color", "noise 1: color"), ("kind", "filter.kind"), ("cutoff_hz", "filter.cutoff_hz")] $
+        forM_ [("waveform", "oscillator 1: waveform"), ("color", "noise 1: color"), ("kind", "filter.kind"), ("cutoff_hz", "filter.cutoff_hz"), ("hz", "formant 1: hz"), ("q", "formant 1: q")] $
             \(name, field) -> refuses (drops name without) field "is required"
         refuses (tone ++ ["[[oscillator]]", "level = 1"] ++ steady) "oscillator 2: waveform" "is required"
         refuses tone "envelope" "is required"
@@ -329,13 +353,16 @@ spec = do
         refuses (tone ++ ladder ++ ["envelope = 1"] ++ steady) "filter.envelope" "must be a table (found integer)"
         refuses (["[oscillator]", "waveform = 'sine'"] ++ steady) "oscillator" "written [[oscillator]] (found table)"
         refuses (tone ++ ["[noise]", "color = 'pink'"] ++ steady) "noise" "written [[noise]] (found table)"
+        refuses (tone ++ ["[formant]", "hz = 420", "q = 4"] ++ steady) "formant" "written [[formant]] (found table)"
+        refuses (["formant = [{ hz = 420, q = 4 }, 420]"] ++ tone ++ steady) "formant 2" "must be a table (found integer)"
         refuses (["oscillator = [{ waveform = 'sine' }, 3]"] ++ steady) "oscillator 2" "must be a table (found integer)"
 
     it "names a field it does not know, at each level of the file" $ do
         let unknown = "is not a known field"
         refuses (["choke = 'hat'"] ++ tone ++ steady) "choke" unknown
         refuses (tone ++ ["mode = 'mono'"] ++ steady) "oscillator 1: mode" unknown
-        refuses (tone ++ steady ++ ["[[formant]]", "hz = 420"]) "formant" unknown
+        refuses (tone ++ steady ++ ["[[formant]]", "hz = 420", "q = 4", "width = 1"]) "formant 1: width" unknown
+        refuses (tone ++ steady ++ ["[[formants]]", "hz = 420", "q = 4"]) "formants" unknown
         refuses (tone ++ ["[[oscillator]]", "wavefrom = 'saw'"] ++ steady) "oscillator 2: wavefrom" unknown
         refuses (["[[noise]]", "color = 'pink'", "pan = 0"] ++ steady) "noise 1: pan" unknown
         refuses (tone ++ ladder ++ ["cutoff = 1"] ++ steady) "filter.cutoff" unknown
@@ -390,7 +417,7 @@ spec = do
         refuses (tone ++ ["[filter]", "kind = 'comb'", "cutoff_hz = 240"] ++ steady) "filter.kind" "must be \"ladder\" (found \"comb\")"
 
     it "needs a source" $
-        forM_ [steady, ["oscillator = []", "noise = []", "sample = []"] ++ steady] $ \file ->
+        forM_ [steady, ["oscillator = []", "noise = []", "sample = []"] ++ steady, ["[[formant]]", "hz = 420", "q = 4"] ++ steady] $ \file ->
             load file >>= (`fails` (Nothing, Nothing, "has no source"))
 
     it "gives the line of broken TOML" $ do

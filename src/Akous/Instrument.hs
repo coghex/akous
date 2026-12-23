@@ -10,6 +10,7 @@ module Akous.Instrument
     , Loop (..)
     , Recording (..)
     , Envelope (..)
+    , Formant (..)
     , LadderFilter (..)
     , Control (..)
     , ControlledSetting (..)
@@ -20,6 +21,7 @@ module Akous.Instrument
     , checkLoopIn
     , loopSamples
     , checkEnvelope
+    , checkFormant
     , checkFilter
     , checkOutput
     , checkControls
@@ -104,6 +106,17 @@ data Envelope = Envelope
     , releaseMs :: Double
     } deriving (Eq, Show)
 
+-- | A resonance that stays in place whatever note is played. It lets a steady tone at
+-- its frequency through at its gain, and a higher q lets less through beside it.
+--
+-- The frequency is from 20 to 20000 Hz and below half the sample rate, q from 0.1 to 100,
+-- and the gain from 0 to 8.
+data Formant = Formant
+    { formantHz :: Double
+    , formantQ :: Double
+    , formantGain :: Double
+    } deriving (Eq, Show)
+
 data LadderFilter = LadderFilter
     { cutoffHz :: Double
     , resonance :: Double
@@ -116,6 +129,9 @@ data LadderFilter = LadderFilter
 -- Zero drive bypasses saturation. The filter is optional. A note sounds all
 -- of its sources together: every oscillator and noise, and the samples that it
 -- plays. One that has none takes no voice.
+--
+-- With formants, a note is the sum of what each lets through of its sources, before the
+-- filter.
 data Instrument = Instrument
     { oscillators :: [Oscillator]
     , noises :: [Noise]
@@ -128,6 +144,7 @@ data Instrument = Instrument
     , instrumentMode :: Mode
     , instrumentControls :: [Control]
     -- ^ In any order, with no two for one controller or for one setting.
+    , instrumentFormants :: [Formant]
     } deriving (Eq, Show)
 
 -- | A controller of the score, from 0 to 127, that moves a setting of the instrument on
@@ -242,16 +259,22 @@ checkEnvelope rate env = do
   where
     time field key = number field key "must be finite and not negative" (validTime rate)
 
+checkFormant :: Maybe Int -> Formant -> Either Fault ()
+checkFormant rate formant = do
+    checkFrequency rate "formantHz" "hz" (formantHz formant)
+    number "formantQ" "q" "must be from 0.1 to 100" (within 0.1 100) (formantQ formant)
+    range "formantGain" "gain" 0 8 (formantGain formant)
+
 -- | The filter's envelope is checked by itself, as any envelope is.
 checkFilter :: Maybe Int -> LadderFilter -> Either Fault ()
 checkFilter rate filt = do
-    checkCutoff rate "cutoffHz" "cutoff_hz" (cutoffHz filt)
+    checkFrequency rate "cutoffHz" "cutoff_hz" (cutoffHz filt)
     range "resonance" "resonance" 0 1 (resonance filt)
     number "envelopeOctaves" "envelope_octaves" "must be finite" finite (envelopeOctaves filt)
     number "velocityOctaves" "velocity_octaves" "must be finite" finite (velocityOctaves filt)
 
-checkCutoff :: Maybe Int -> String -> String -> Double -> Either Fault ()
-checkCutoff rate field key value = do
+checkFrequency :: Maybe Int -> String -> String -> Double -> Either Fault ()
+checkFrequency rate field key value = do
     range field key 20 20000 value
     forM_ rate $ \r -> number (field ++ " (Nyquist)") key "must be below half the sample rate"
         (< fromIntegral r / 2) value
@@ -279,6 +302,6 @@ checkControls rate instrument = foldM_ checkControl [] (instrumentControls instr
         when (setting == FilterCutoff && null (ladderFilter instrument)) $
             refuse "controlSetting (no filter)" (key ++ ".setting") "needs a [filter] to move"
         forM_ [("controlFrom", ".from", from), ("controlTo", ".to", to)] $ \(field, end, value) -> case setting of
-            FilterCutoff -> checkCutoff rate field (key ++ end) value
+            FilterCutoff -> checkFrequency rate field (key ++ end) value
             InstrumentLevel -> range field (key ++ end) 0 1 value
         pure (control : earlier)

@@ -82,18 +82,20 @@ readSamples path unread = snd <$> mapAccumM addTakes Map.empty (zip [1 :: Int ..
 
 instrument :: Table' Position -> Load UnreadInstrument
 instrument contents = do
-    top <- section "" ["mode", "oscillator", "noise", "sample", "filter", "envelope", "drive", "level", "pan", "controls"] contents
+    top <- section "" ["mode", "oscillator", "noise", "sample", "formant", "filter", "envelope", "drive", "level", "pan", "controls"] contents
     sources <- entries top "oscillator" oscillator
     hiss <- entries top "noise" noise
     recorded <- entries top "sample" sample
     when (null sources && null hiss && null recorded) $
         Left (wrong Nothing Nothing "has no source: it needs an [[oscillator]], a [[noise]] or a [[sample]]")
+    resonances <- entries top "formant" formant
     filt <- optional top "filter" ladder
     amplitude <- required top "envelope" envelope
     result <- Instrument sources hiss [] filt amplitude
         <$> numberOr 0 top "drive" <*> numberOr 1 top "level" <*> numberOr 0 top "pan"
         <*> (fromMaybe Poly <$> optional top "mode" (choice [("poly", Poly), ("mono", Mono)]))
         <*> (fromMaybe [] <$> optional top "controls" controls)
+        <*> pure resonances
     (result, recorded) <$ obey top (checkOutput result >> checkControls Nothing result)
 
 oscillator :: String -> Value' Position -> Load Oscillator
@@ -129,6 +131,12 @@ loop :: String -> Value' Position -> Load Loop
 loop field value = do
     entry <- table (field ++ ".") ["start_ms", "end_ms", "crossfade_ms"] field value
     Loop <$> required entry "start_ms" number <*> required entry "end_ms" number <*> numberOr 0 entry "crossfade_ms"
+
+formant :: String -> Value' Position -> Load Formant
+formant field value = do
+    entry <- table (field ++ ": ") ["hz", "q", "gain"] field value
+    result <- Formant <$> required entry "hz" number <*> required entry "q" number <*> numberOr 1 entry "gain"
+    result <$ obey entry (checkFormant Nothing result)
 
 ladder :: String -> Value' Position -> Load LadderFilter
 ladder field value = do

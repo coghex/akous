@@ -17,6 +17,7 @@ module Akous
     , Loop (..)
     , Recording (..)
     , Envelope (..)
+    , Formant (..)
     , LadderFilter (..)
     , Control (..)
     , ControlledSetting (..)
@@ -214,7 +215,7 @@ foreign import ccall safe "akous_create" cCreate
     -> IO (Ptr Core)
 foreign import ccall safe "akous_destroy" cDestroy :: Ptr Core -> IO ()
 foreign import ccall safe "akous_instrument" cInstrument
-    :: Ptr Core -> CSize -> CSize -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
+    :: Ptr Core -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
 foreign import ccall unsafe "akous_place" cPlace :: Ptr Core -> CSize -> CDouble -> CDouble -> IO ()
 foreign import ccall safe "akous_oscillator" cOscillator
     :: Ptr Core -> CSize -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO CInt
@@ -228,6 +229,8 @@ foreign import ccall unsafe "akous_lane" cLane
 foreign import ccall safe "akous_take" cTake
     :: Ptr Core -> CSize -> CSize -> CSize -> CUInt -> Ptr CFloat -> CSize
     -> CSize -> CSize -> CSize -> IO CInt
+foreign import ccall unsafe "akous_formant" cFormant
+    :: Ptr Core -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_envelope" cEnvelope
     :: Ptr Core -> CSize -> CInt -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_filter" cFilter
@@ -343,6 +346,7 @@ prepareInstrument core settings index cutGroup instrument = do
         cInstrument core index (fromIntegral (length (oscillators instrument)))
             (fromIntegral (length (noises instrument)))
             (fromIntegral (length (instrumentSamples instrument)))
+            (fromIntegral (length (instrumentFormants instrument)))
             cutGroup
             (realToFrac (instrumentDrive instrument))
             (realToFrac (instrumentLevel instrument))
@@ -355,6 +359,8 @@ prepareInstrument core settings index cutGroup instrument = do
     forM_ (zip [0..] (noises instrument)) $ \(i, noise) ->
         cNoise core index i (fromIntegral (fromEnum (noiseColor noise))) (realToFrac (noiseLevel noise))
     forM_ (zip [0..] (instrumentSamples instrument)) $ uncurry (prepareSample core index)
+    forM_ (zip [0..] (instrumentFormants instrument)) $ \(i, Formant hz q gain) ->
+        cFormant core index i (realToFrac hz) (realToFrac q) (realToFrac gain)
     prepareEnvelope 0 (amplitudeEnvelope instrument)
     forM_ (ladderFilter instrument) $ \filt -> do
         prepareEnvelope 1 (filterEnvelope filt)
@@ -511,6 +517,7 @@ validateInstrument rate instrument = do
             validateRate "recordingRate" (recordingRate take')
             check "recordingAudio (empty)" (not (Vector.null (recordingAudio take')))
             forM_ (sampleLoop sample) (named "" . checkLoopIn take')
+    forM_ (instrumentFormants instrument) (named "" . checkFormant (Just rate))
     named "amplitudeEnvelope." (checkEnvelope (Just rate) (amplitudeEnvelope instrument))
     forM_ (ladderFilter instrument) $ \filt -> do
         named "" (checkFilter (Just rate) filt)

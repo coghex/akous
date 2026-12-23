@@ -10,7 +10,7 @@ category: Sound
 build-type: Simple
 tested-with: GHC ==9.14.1
 extra-doc-files: README.md
-extra-source-files: cbits/akous_core.h, cbits/akous_mix.h, cbits/akous_sample.h, cbits/akous_setting.h
+extra-source-files: cbits/akous_core.h, cbits/akous_formant.h, cbits/akous_mix.h, cbits/akous_sample.h, cbits/akous_setting.h
 
 source-repository head
     type: git
@@ -27,7 +27,7 @@ library
     exposed-modules: Akous
     other-modules: Akous.Audio, Akous.Fault, Akous.Instrument, Akous.InstrumentFile, Akous.KitFile, Akous.LoadError, Akous.Mix, Akous.Score, Akous.TomlFile, Akous.TrackFile, Akous.WavFile
     build-depends: base >=4.22 && <4.23, bytestring, containers, directory, filepath, text, toml-parser ^>=2.0.2, vector
-    c-sources: cbits/akous_core.c, cbits/akous_mix.c, cbits/akous_sample.c, cbits/akous_setting.c
+    c-sources: cbits/akous_core.c, cbits/akous_formant.c, cbits/akous_mix.c, cbits/akous_sample.c, cbits/akous_setting.c
     include-dirs: cbits
     includes: akous_core.h
     cc-options: -std=c11 -Wall -Wextra -Wpedantic
@@ -52,9 +52,9 @@ test-suite akous-test
     type: exitcode-stdio-1.0
     hs-source-dirs: test, first-listen, command
     main-is: Main.hs
-    other-modules: Chokes, Controls, FirstListen, InstrumentFiles, Kits, Loops, Mono, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Tracks
+    other-modules: Chokes, Controls, FirstListen, Formants, InstrumentFiles, Kits, Loops, Mono, Ranges, Report, SampleFiles, Scores, StandIn, Temporary, Tracks
     ghc-options: -threaded
-    c-sources: test/moving.c, test/reading.c
+    c-sources: test/moving.c, test/reading.c, test/ringing.c
     include-dirs: cbits
     cc-options: -std=c11 -Wall -Wextra
     build-tool-depends: akous:akous, akous:first-listen

@@ -85,11 +85,11 @@ recordings = concatMap (concatMap sampleTakes . instrumentSamples . channelInstr
 -- Small drums, as files and as they are in Haskell.
 drums :: [(String, [String], Instrument)]
 drums =
-    [ ("kick", ["[[oscillator]]", "waveform = 'sine'", "footage = 16"] ++ shape 0 90 0 90, Instrument [Oscillator Sine 16 0 1 0] [] [] Nothing (Envelope 0 90 0 90) 0 1 0 Poly [])
-    , ("snare", ["drive = 0.3", "pan = 0.2", "[[noise]]", "color = 'white'", "level = 0.5"] ++ shape 0 60 0 60, Instrument [] [Noise White 0.5] [] Nothing (Envelope 0 60 0 60) 0.3 1 0.2 Poly [])
-    , ("hat-closed", ["[[noise]]", "color = 'white'", "level = 0.4"] ++ shape 0 0 1 20, Instrument [] [Noise White 0.4] [] Nothing (Envelope 0 0 1 20) 0 1 0 Poly [])
-    , ("hat-open", ["[[noise]]", "color = 'pink'", "level = 0.4"] ++ shape 0 0 1 400, Instrument [] [Noise Pink 0.4] [] Nothing (Envelope 0 0 1 400) 0 1 0 Poly [])
-    , ("tom", ["mode = 'mono'", "[[oscillator]]", "waveform = 'saw'", "level = 0.5"] ++ shape 1 0 1 200, Instrument [Oscillator Saw 8 0 0.5 0] [] [] Nothing (Envelope 1 0 1 200) 0 1 0 Mono []) ]
+    [ ("kick", ["[[oscillator]]", "waveform = 'sine'", "footage = 16"] ++ shape 0 90 0 90, Instrument [Oscillator Sine 16 0 1 0] [] [] Nothing (Envelope 0 90 0 90) 0 1 0 Poly [] [])
+    , ("snare", ["drive = 0.3", "pan = 0.2", "[[noise]]", "color = 'white'", "level = 0.5"] ++ shape 0 60 0 60, Instrument [] [Noise White 0.5] [] Nothing (Envelope 0 60 0 60) 0.3 1 0.2 Poly [] [])
+    , ("hat-closed", ["[[noise]]", "color = 'white'", "level = 0.4"] ++ shape 0 0 1 20, Instrument [] [Noise White 0.4] [] Nothing (Envelope 0 0 1 20) 0 1 0 Poly [] [])
+    , ("hat-open", ["[[noise]]", "color = 'pink'", "level = 0.4"] ++ shape 0 0 1 400, Instrument [] [Noise Pink 0.4] [] Nothing (Envelope 0 0 1 400) 0 1 0 Poly [] [])
+    , ("tom", ["mode = 'mono'", "[[oscillator]]", "waveform = 'saw'", "level = 0.5"] ++ shape 1 0 1 200, Instrument [Oscillator Saw 8 0 0.5 0] [] [] Nothing (Envelope 1 0 1 200) 0 1 0 Mono [] []) ]
   where
     shape :: Int -> Int -> Int -> Int -> [String]
     shape a d s r = ["[envelope]", "attack_ms = " ++ show a, "decay_ms = " ++ show d, "sustain = " ++ show s, "release_ms = " ++ show r]
