@@ -565,16 +565,18 @@ limit = 3
 | `limit` | a whole number, at least 1 | no limit of its own |
 
 - Each time, one of the instruments plays, chosen at random. If there are two or more, it
-  is never the one that played the time before.
+  is never the one that played last. One that was skipped did not play.
 - `hold_ms` is how long the note is held. Then its instrument's release begins. A note
   whose recordings run out before that ends with them.
 - The pitch goes up or down by at most `pitch_variation_cents`. That moves oscillators and
   recordings, also those without `follow_pitch`, but no noise, formant or filter.
 - `level_variation_db` only makes an effect quieter, by at most that much, so `level` is its
   loudest.
-- At most `limit` notes of an effect sound at once, and at most 16 of all effects together.
-  A note sounds until its release has ended. One more is skipped, and those that sound go on.
-  A note that a `"mono"` instrument cuts is not counted from then on.
+- At most `limit` notes of an effect sound at once. All effects together have 16 voices, unless
+  a program asks for another number. A note sounds until its release has ended. One more is
+  skipped, and those that sound go on.
+- A note that a `"mono"` instrument cuts does not count for the limit from then on, but keeps its
+  voice for the 5 ms in which it fades.
 - The variations come from a seed and from how many effects were triggered before, so a
   render can be repeated exactly.
 - Paths are relative to the effect file. An instrument that would have no source at this
