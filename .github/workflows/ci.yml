@@ -32,26 +32,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libncurses-dev
       - run: cabal update
-      - run: cabal build all
-      - run: cabal test all
-      # Silent like the tests. It also prints how long the engine's blocks take.
-      - name: Play the portfolio piece through the engine
-        run: |
-          cabal run stand-ins
-          cabal run rehearsal -- portfolio/first-wall/first-wall.toml rehearsal.wav
-      - name: Build and run a project that has only the library, with both runtimes
-        working-directory: example
-        run: |
-          cabal run example -- ../portfolio/first-wall/first-wall.toml
-          cabal run example-unthreaded -- ../portfolio/first-wall/first-wall.toml
-      # The player's screen is only for the command. No game is to build it.
-      - name: Check that a project that has only the library needs neither brick nor vty
-        working-directory: example
-        run: |
-          jq -r '."install-plan"[]."pkg-name"' dist-newstyle/cache/plan.json | sort -u > packages.txt
-          cat packages.txt
-          grep -qx akous packages.txt
-          if grep -E '^(brick|vty)' packages.txt; then exit 1; fi
+      - run: cabal run old-bytes
 
   build-test:
     needs: platform

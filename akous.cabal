@@ -73,6 +73,15 @@ executable first-listen
     other-modules: FirstListen, Report, StandIn
     build-depends: base >=4.22 && <4.23, akous, vector
 
+executable old-bytes
+    import: language
+    hs-source-dirs: old-bytes, first-listen, command
+    main-is: Main.hs
+    other-modules: FirstListen, Report, StandIn, Strikes, Unchanged
+    c-sources: old-bytes/arithmetic.c
+    cc-options: -std=c11 -Wall -Wextra
+    build-depends: base >=4.22 && <4.23, akous, vector
+
 executable stand-ins
     import: language
     hs-source-dirs: stand-ins, first-listen
