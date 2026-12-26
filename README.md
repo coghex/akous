@@ -6,7 +6,7 @@ effects mixed into the same output.
 
 **Status:** early. The library loads tracks, instruments and MIDI scores from
 files, and plays a track live through the sound card, with pause, seek and volume, and
-effects over it. A player in the terminal plays a folder of tracks, without effects as yet.
+effects over it. A player in the terminal plays a folder of tracks, with a panel for effects.
 Akous also renders music and effects to memory or a WAV file.
 
 The [vision](docs/vision.md) describes where it is going:
@@ -56,11 +56,32 @@ before the folder it uses no sound card and makes no sound.
 | `p` | Play the current track from its beginning |
 | `R` | Repeat the track when it finishes, or not |
 | `-`, `+` | In the details, with Level highlighted, change the track's level |
+| `f` | Open or close the effects panel |
 | `q`, `Ctrl-C` | Quit |
 
 `Enter` reads the track's files again, so a change to them is heard at once. An error in
 them is shown, and what is playing goes on. Without a current track, `Space` and `p` play the
 highlighted one.
+
+The effects panel lists every [effect file](#add-effects-to-a-render) at any depth in the
+folder. They play over the music, or without any:
+
+| Key, with the panel open | Action |
+| --- | --- |
+| `Enter` | Play the highlighted effect |
+| `1` to `9` | Play one of the first nine, whichever is highlighted |
+| `l`, `→` | Go to the effect's details |
+| `h`, `←`, `Esc` | Go back to the list, and from there close the panel |
+| `-`, `+` | In the details, with Level highlighted, change the effect's level from the next time |
+
+The other keys do what they do elsewhere. The sign beside an effect is `●` for a moment when it
+is played, `○` when it is ready, `·` until it is loaded, and `!` if it has an error. The details
+show the error. The status line says when an effect was skipped because too many sound at once.
+
+To hear a change to an effect, close the panel and open it again. That reads all effects again in
+the background. Until one is ready its earlier version plays. An effect that has not changed goes
+on as it was. One that has changed begins anew, so notes of the version before do not count for
+its limit.
 
 ## Render a track
 

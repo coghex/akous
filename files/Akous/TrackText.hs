@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | What a track file says about itself, for a person to read.
+-- | What a track or an effect file says about itself, for a person to read.
 module Akous.TrackText
     ( title
     , about
@@ -42,15 +42,15 @@ textWithout refused change field value = do
 unprintable :: Char -> Bool
 unprintable char = isControl char || char `elem` ['\x2028', '\x2029']
 
--- | A track file, with its title and the text about it, each if it has a valid one.
+-- | A file with its title and the text about it, each if it has a valid one.
 data Titled = Titled !(Maybe String) !(Maybe String) deriving (Eq, Show)
 
--- | Read only what a track file says about itself. A file is one if it is valid TOML with a
--- @score@ at its top level, whatever else is wrong with it.
-readTitle :: FilePath -> IO (Either LoadError (Maybe Titled))
-readTitle path = readToml path $ \(MkTable fields) ->
+-- | Read only what a file says about itself, if it is of the kind that has this field: valid TOML
+-- with the field at its top level, whatever else is wrong with it.
+readTitle :: String -> FilePath -> IO (Either LoadError (Maybe Titled))
+readTitle kind path = readToml path $ \(MkTable fields) ->
     -- Strict, so that the rest of the file is not kept.
-    if Map.member "score" fields
+    if Map.member (Text.pack kind) fields
         then Right $! Just $! Titled (valid title "title" fields) (valid about "about" fields)
         else Right Nothing
   where

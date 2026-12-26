@@ -1,26 +1,38 @@
--- | The player in the terminal: it reads the keys, draws the screen, loads tracks in the
--- background, and does with an 'Akous' what "Player" decides.
+-- | The player in the terminal: it reads the keys, draws the screen, loads tracks and effects in
+-- the background, and does with an 'Akous' what "Player" decides.
 module Playing
     ( playFolder
     -- * For tests
+    , Background (..)
     , follow
     , look
     , loadFile
+    , findEffects
+    , Remembered
+    , contentsOf
+    , newest
     , keyFor
     ) where
 
 import Akous
+import Akous.Live (whileHeld)
 import Akous.Request (preparedName)
 import Brick (App (..), BrickEvent (..), EventM, customMain, get, getVtyHandle, halt, neverShowCursor, put)
 import Brick.BChan (newBChan, writeBChan)
-import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay, yield)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
 import Control.DeepSeq (force)
 import Control.Exception
-import Control.Monad (forever, void, when)
+import Control.Monad (forM, forM_, forever, void, when, (>=>))
 import Control.Monad.IO.Class (liftIO)
+import Data.IORef (newIORef, readIORef, writeIORef)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Unique (Unique)
+import qualified Data.Vector.Storable as Vector
+import Foreign.Ptr (castPtr)
+import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Fingerprint (Fingerprint, fingerprintData, fingerprintFingerprints, fingerprintString)
 import qualified Graphics.Vty as Vty
 import Graphics.Vty.CrossPlatform (mkVty)
 import Player hiding (Event)
@@ -31,7 +43,7 @@ import System.IO (hIsTerminalDevice, stdin, stdout)
 import System.Posix.IO (stdInput)
 import System.Posix.Signals
 import System.Posix.Terminal (TerminalState (Immediately), getTerminalAttributes, setTerminalAttributes)
-import TrackList (listTracks, nameOf)
+import TrackList (Listed (..), listEffects, listTracks, nameOf)
 
 -- | Play the tracks in a folder until a key or a signal ends it, or give the reason why it
 -- could not begin.
@@ -42,19 +54,41 @@ playFolder output place = do
         found <- listTracks place
         endedBySignals $ withAkous defaultSettings {settingsOutput = output} $ \akous -> do
             channel <- newBChan 10
+            searching <- newest
+            remembered <- newMVar Map.empty
+            let tell = writeBChan channel . Happened
+                background = Background
+                    { loadTrackThere = \path -> void (forkIO (loadFile akous path >>= tell))
+                    , searchThere = \number -> searching (findEffects akous remembered place number tell) }
             inTerminal $ \vty -> withClock (writeBChan channel . Time) $
-                void $ customMain vty newVty (Just channel) (app akous (writeBChan channel . Happened)) (begin place found)
+                void $ customMain vty newVty (Just channel) (app akous background) (begin place found)
   where
     -- One that is closed is none.
     isTerminal side = hIsTerminalDevice side `catch` \problem -> False <$ evaluate (problem :: IOException)
 
 data Message
-    = Happened (Player.Event Unique Prepared)
+    = Happened (Player.Event Unique PreparedEffect Prepared)
     | Time (MVar ())
     -- ^ For a regular look at the status, to be filled after it.
 
-app :: Akous -> (Player.Event Unique Prepared -> IO ()) -> App (Player Unique Prepared) Message Name
-app akous tell = App
+-- | How to begin what 'Load' and 'Search' ask for.
+data Background = Background
+    { loadTrackThere :: FilePath -> IO ()
+    , searchThere :: Int -> IO ()
+    }
+
+-- | Something that does one thing at a time in the background, and gives it up when it is given
+-- another. What was given up can still go on for a moment. It is for one thread only.
+newest :: IO (IO () -> IO ())
+newest = do
+    running <- newIORef Nothing
+    pure $ \action -> do
+        -- That can take a while, if the thread is in a call to C.
+        readIORef running >>= mapM_ (forkIO . killThread)
+        forkIO action >>= writeIORef running . Just
+
+app :: Akous -> Background -> App (Player Unique PreparedEffect Prepared) Message Name
+app akous background = App
     { appDraw = \player -> [draw player]
     , appChooseCursor = neverShowCursor
     , appHandleEvent = \event -> case event of
@@ -68,22 +102,22 @@ app akous tell = App
     }
   where
     regularLook = liftIO (look akous) >>= happened . Looked Regular
-    happened :: Player.Event Unique Prepared -> EventM Name (Player Unique Prepared) ()
+    happened :: Player.Event Unique PreparedEffect Prepared -> EventM Name (Player Unique PreparedEffect Prepared) ()
     happened event = do
         (player, goesOn) <- get >>= \player -> liftIO (follow akous background player event)
         put player
         when (not goesOn) halt
-    background path = void (forkIO (loadFile akous path >>= tell))
 
 -- | Tell the player what has happened, and do what it decides, with all that follows at once
 -- from that. Gives 'False' if it is over then.
-follow :: Akous -> (FilePath -> IO ()) -> Player Unique Prepared -> Player.Event Unique Prepared -> IO (Player Unique Prepared, Bool)
+follow :: Akous -> Background -> Player Unique PreparedEffect Prepared -> Player.Event Unique PreparedEffect Prepared -> IO (Player Unique PreparedEffect Prepared, Bool)
 follow akous background = go
   where
     go player event = case step player event of
         (next, Nothing) -> pure (next, True)
         (next, Just action) -> case action of
-            Load path -> (next, True) <$ background path
+            Load path -> (next, True) <$ loadTrackThere background path
+            Search number -> (next, True) <$ searchThere background number
             Ask request -> ask request >>= go next . Answered request
             LookAgain -> look akous >>= go next . Looked AfterRequest
             Quit -> pure (next, False)
@@ -94,18 +128,19 @@ follow akous background = go
         Stop -> stop akous
         Seek seconds -> seek akous seconds
         SetLevel level -> setMusicLevel akous (fromIntegral level / 100)
+        Sound _ _ level effect -> trigger akous effect (Placement (fromIntegral level / 100) 0)
 
 look :: Akous -> IO (Seen Unique Prepared)
 look akous = do
-    Status track music position total level _ _ problems <- status akous
-    pure (Seen (named <$> track) music position total level problems)
+    Status track music position total level _ skipped problems <- status akous
+    Seen (named <$> track) music position total level problems skipped <$> getMonotonicTimeNSec
 
 -- | A track with the name that no other has. It is worked out at once, or it would hold the track.
 named :: Prepared -> (Unique, Prepared)
 named track = let !name = preparedName track in (name, track)
 
 -- | Load and prepare a track. Whatever goes wrong is what happened then, on one line.
-loadFile :: Akous -> FilePath -> IO (Player.Event Unique Prepared)
+loadFile :: Akous -> FilePath -> IO (Player.Event Unique PreparedEffect Prepared)
 loadFile akous path = either (\problem -> Failed path (oneLine problem)) id <$> try loaded
   where
     loaded = loadTrack path >>= either throwIO ready
@@ -120,6 +155,57 @@ loadFile akous path = either (\problem -> Failed path (oneLine problem)) id <$> 
             pure (Ready path (Known title seconds names about) (named prepared))
     nameless file = fromMaybe file (stripExtension "toml" file)
 
+-- | How to get each effect again that was prepared, by its contents, for as long as something holds
+-- it. So one that has not changed since it was loaded last, or since it was triggered and still
+-- sounds, is the same one: its limit, its last instrument and its takes go on.
+type Remembered = MVar (Map.Map Fingerprint (IO (Maybe PreparedEffect)))
+
+-- | Look for the effects in a folder, tell what there is, and then load and prepare each of them.
+findEffects :: Akous -> Remembered -> FilePath -> Int -> (Player.Event Unique PreparedEffect Prepared -> IO ()) -> IO ()
+findEffects akous remembered place number tell = do
+    (found, problems) <- listEffects place
+    tell (Found number (found, problems))
+    -- At once, or what is left to be worked out would hold those that nothing else does.
+    modifyMVar_ remembered (Map.traverseMaybeWithKey (\_ again -> (again <$) <$> again) >=> evaluate)
+    forM_ found $ \effect -> do
+        let path = listedPath effect
+        loadVersion akous remembered path >>= tell . Tried number path
+
+loadVersion :: Akous -> Remembered -> FilePath -> IO (Version PreparedEffect)
+loadVersion akous remembered path = try loaded >>= \result -> case result of
+    Right version -> pure version
+    -- It was given up.
+    Left problem | Just ThreadKilled <- fromException problem -> throwIO problem
+                 | otherwise -> pure (Broken (oneLine problem))
+  where
+    loaded = loadEffect path >>= either throwIO ready
+    -- All of it now, or it would keep the whole effect.
+    ready effect = do
+        title <- evaluate (force (fromMaybe (nameOf (takeFileName path)) (effectTitle effect)))
+        limit <- evaluate (force (effectLimit effect))
+        contents <- contentsOf effect
+        either (\(RenderError problem) -> Broken (path ++ ": cannot be played: " ++ problem)) (Version title limit) <$> same contents effect
+    -- One at a time, also with a search that was given up, so that no two have the same contents.
+    same contents effect = modifyMVar remembered $ \known -> fromMaybe (pure Nothing) (Map.lookup contents known) >>= \before -> case before of
+        Just prepared -> pure (known, Right prepared)
+        Nothing -> prepareEffect akous effect >>= \result -> case result of
+            Left problem -> pure (known, Left problem)
+            Right prepared -> whileHeld prepared >>= \again -> pure (Map.insert contents again known, Right prepared)
+
+-- | Two effects have the same only if everything about them is the same, to the last sample of
+-- their recordings. It is small, and holds nothing of the effect.
+contentsOf :: Effect -> IO Fingerprint
+contentsOf effect = do
+    recorded <- forM [take' | instrument <- effectInstruments effect, sample <- instrumentSamples instrument, take' <- sampleTakes sample] (pieces . recordingAudio)
+    evaluate (fingerprintFingerprints (fingerprintString (show written) : recorded))
+  where
+    written = effect {effectInstruments = [instrument {instrumentSamples = map without (instrumentSamples instrument)} | instrument <- effectInstruments effect]}
+    without sample = sample {sampleTakes = [take' {recordingAudio = Vector.empty} | take' <- sampleTakes sample]}
+    -- Each call for a short piece, because no other thread can run during one.
+    pieces audio = fingerprintFingerprints <$> forM [0, 16384 .. Vector.length audio - 1] (\start -> do
+        let piece = Vector.take 16384 (Vector.drop start audio)
+        Vector.unsafeWith piece (\samples -> fingerprintData (castPtr samples) (4 * Vector.length piece)) <* yield)
+
 oneLine :: SomeException -> String
 oneLine = unwords . lines . displayException
 
@@ -133,9 +219,10 @@ keyFor key modifiers = case (key, modifiers) of
     (Vty.KLeft, _) -> Just Back
     (Vty.KEsc, _) -> Just Browse
     (Vty.KEnter, _) -> Just Enter
-    (Vty.KChar char, _) -> lookup char
+    (Vty.KChar char, _) -> lookup char $
+        zip ['1' ..] [One .. Nine] ++
         [ ('j', Down), ('k', Up), ('l', Open), ('h', Back), (' ', Space), ('s', StopKey), ('r', Rewind), ('F', Forward)
-        , ('p', Restart), ('R', Repeat), ('-', Quieter), ('+', Louder), ('=', Louder), ('q', Leave) ]
+        , ('p', Restart), ('R', Repeat), ('-', Quieter), ('+', Louder), ('=', Louder), ('f', EffectsKey), ('q', Leave) ]
     _ -> Nothing
 
 -- | While an action runs, ask for a regular look a little more than ten times a second, but
