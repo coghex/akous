@@ -12,6 +12,7 @@ import Data.List (isInfixOf, nub, sort, sortOn, tails)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import FirstListen
+import qualified EffectFiles
 import qualified Effects
 import qualified Engines
 import qualified Formants
@@ -24,6 +25,7 @@ import qualified Loadings
 import qualified Loops
 import qualified Mono
 import Mono (seat)
+import qualified Overlaid
 import qualified Places
 import qualified Players
 import qualified Portfolio
@@ -1485,6 +1487,8 @@ main = hspec $ do
                 clamped result `shouldBe` False
 
     describe "varied and limited effects" Effects.spec
+    describe "effect files" EffectFiles.spec
+    describe "effects over a track" Overlaid.spec
 
     describe "effects" $ do
         it "pass through untouched by the music's processing" $ do

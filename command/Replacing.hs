@@ -13,8 +13,9 @@ import System.Posix.Internals (c_stat, s_isdir, sizeof_stat, st_dev, st_ino, st_
 import System.Posix.Types (CDev, CIno)
 
 -- | What a file cannot be put at a path for, if anything: a folder or one of some
--- files is there, or a link that leads to one. Paths cannot answer this by
--- themselves, since one folder can have several that no link explains.
+-- files is there, or a link that leads to one. The files are those that the named thing was
+-- loaded from. Paths cannot answer this by themselves, since one folder can have several
+-- that no link explains.
 --
 -- Another hard link to one of the files is not that file: replacing it leaves the
 -- file as it was.
@@ -22,8 +23,8 @@ import System.Posix.Types (CDev, CIno)
 -- Throws an 'IOError' if it cannot tell. Only a path that is not found has nothing
 -- there. Any other error says nothing about what is: a system follows only so many
 -- links in one path, and a shorter path can lead to the same place.
-obstacle :: FilePath -> [FilePath] -> IO (Maybe String)
-obstacle path files = do
+obstacle :: FilePath -> String -> [FilePath] -> IO (Maybe String)
+obstacle path owner files = do
     _ <- examine (takeDirectory path)
     found <- (Just <$> examine path) `catchIOError` \err ->
         if ioe_errno err == Just notFound then pure Nothing else ioError err
@@ -37,7 +38,7 @@ obstacle path files = do
                 case sequence settled of
                     Just (whole : others) -> or <$> mapM (samePlace whole) others
                     _ -> pure True
-            pure (if input then Just "one of the files that the track was loaded from" else Nothing)
+            pure (if input then Just ("one of the files that " ++ owner ++ " was loaded from") else Nothing)
   where
     Errno notFound = eNOENT
 

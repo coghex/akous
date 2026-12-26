@@ -1,4 +1,4 @@
--- | Read tracks, instruments, their recordings and MIDI scores from files, and play a
+-- | Read tracks, effects, instruments, their recordings and MIDI scores from files, and play a
 -- track through the sound card. Or prepare synthesized and sampled instruments, render
 -- timed notes and effects to stereo memory, and write the result to a WAV file.
 --
@@ -43,6 +43,7 @@ module Akous
     , defaultMusicBus
     , Effects (..)
     , Effect (..)
+    , loadEffect
     , Trigger (..)
     , Placement (..)
     , Rendering (..)
@@ -78,8 +79,10 @@ module Akous
 
 import Akous.Audio (Audio (..), audioPeak, audioSamples, foldPieces, writeWav)
 import Akous.Cues (withCues)
+import Akous.Effect (Effect (..), checkEffect, checkInstruments)
+import Akous.EffectFile (loadEffect)
 import Akous.Engine (Material, Performance, createPerformance, destroyPerformance)
-import Akous.Fault (Fault (..), framesIn, validTime, within)
+import Akous.Fault (Fault (..), framesIn, within)
 import Akous.Instrument
 import Akous.InstrumentFile (loadInstrument)
 import Akous.Live
@@ -146,40 +149,6 @@ data Effects = Effects
     { effectsList :: [Effect]
     , effectTriggers :: [Trigger]
     , effectsLevel :: Double
-    } deriving (Eq, Show)
-
--- | One note of an instrument, which varies each time that it is triggered.
---
--- One of its instruments plays, chosen at random. If there are two or more, it is never the
--- one that played last. Each instrument by itself is driven as it would be in music, and a
--- 'Mono' one cuts only what it plays itself in this effect. The takes of a sample go on in
--- turn for each effect.
---
--- A trigger is skipped if the effect already sounds as often as its limit allows, or if no
--- voice is free. One that is skipped cuts nothing, uses no take and did not play. A note
--- sounds until its release has ended. One that has been cut, or that the new one would
--- cut, does not count for the limit, but it keeps its voice for the 5 ms in which it fades.
---
--- The variations depend on 'noiseSeed', on the place of the trigger among all triggers, on the
--- effect, and on which of its instruments played last.
-data Effect = Effect
-    { effectInstruments :: [Instrument]
-    -- ^ At least one, and each has a source at the key and velocity.
-    , effectKey :: Int
-    , effectVelocity :: Int
-    -- ^ Both from 0 to 127.
-    , effectHoldMs :: Double
-    -- ^ How long the note is held, to the nearest frame, before its release begins.
-    , effectLevel :: Double
-    -- ^ From zero to one. It applies after the instrument's own.
-    , effectPitchVariationCents :: Double
-    -- ^ From 0 to 1200. The note goes up or down by at most this much. That moves its
-    -- oscillators and recordings, also those that do not follow pitch, and nothing else.
-    , effectLevelVariationDb :: Double
-    -- ^ From 0 to 60. The note is quieter by at most this much.
-    , effectLimit :: Maybe Int
-    -- ^ How many of its notes can sound at once, at least 1. Without it only the voices
-    -- of all effects limit them.
     } deriving (Eq, Show)
 
 -- | Play an effect, starting at exactly the given frame. Effects are numbered from one in the
@@ -638,22 +607,10 @@ validate settings music effects blocks = do
 
 validateEffect :: Int -> Effect -> Either RenderError ()
 validateEffect rate effect = do
-    check "effectInstruments (none)" (not (null (effectInstruments effect)))
     forM_ (effectInstruments effect) (validateInstrument rate)
-    check "effectKey" (inMidi (effectKey effect))
-    check "effectVelocity" (inMidi (effectVelocity effect))
-    check "effectInstruments (no source at effectKey and effectVelocity)" (all hasSource (effectInstruments effect))
-    validateTime rate "effectHoldMs" (effectHoldMs effect)
-    range "effectLevel" 0 1 (effectLevel effect)
-    range "effectPitchVariationCents" 0 1200 (effectPitchVariationCents effect)
-    range "effectLevelVariationDb" 0 60 (effectLevelVariationDb effect)
-    forM_ (effectLimit effect) $ \limit -> check "effectLimit" (limit >= 1)
-  where
-    inMidi value = value >= 0 && value <= 127
-    hasSource instrument = not (null (oscillators instrument) && null (noises instrument))
-        || any plays (instrumentSamples instrument)
-    plays sample = effectKey effect `inside` sampleKeys sample && effectVelocity effect `inside` sampleVelocities sample
-    inside value (lowest, highest) = value >= lowest && value <= highest
+    named "" (checkInstruments (effectInstruments effect) >> checkEffect (Just rate) effect)
+    check "effectInstruments (no source at effectKey and effectVelocity)"
+        (all (hasSource (effectKey effect) (effectVelocity effect)) (effectInstruments effect))
 
 validateInstrument :: Int -> Instrument -> Either RenderError ()
 validateInstrument rate instrument = do
@@ -679,9 +636,6 @@ named prefix = first (RenderError . (prefix ++) . faultField)
 validateRate :: String -> Int -> Either RenderError ()
 validateRate field rate =
     check field (rate > 0 && toInteger rate <= toInteger (maxBound :: CUInt))
-
-validateTime :: Int -> String -> Double -> Either RenderError ()
-validateTime rate field ms = check field (validTime (Just rate) ms)
 
 range :: String -> Double -> Double -> Double -> Either RenderError ()
 range field lo hi value = check field (within lo hi value)

@@ -2,10 +2,14 @@
 module Main (main) where
 
 import Akous
+import Akous.LoadError (oneLine)
 import Control.Exception (Exception, bracketOnError, displayException, throwIO, try)
-import Control.Monad (when)
-import Data.List (isSuffixOf)
+import Control.Monad (forM, forM_, when)
+import Data.Containers.ListUtils (nubOrd)
+import Data.List (isSuffixOf, sortOn)
+import qualified Data.Map.Strict as Map
 import GHC.IO.Exception (IOException (..))
+import Overlays (Overlay (..), overlay, startFrame)
 import Playing (playFolder)
 import Report (report)
 import Replacing (obstacle)
@@ -30,9 +34,15 @@ main = do
     either (\(Failure problem) -> die problem) putStr result
 
 command :: [String] -> IO String
-command ["render", track, output]
-    | ".wav" `isSuffixOf` output = renderTrack track output
-    | otherwise = failure ("akous: OUTPUT must end in .wav\n" ++ usage)
+command ("render" : arguments) = overlaid [] arguments
+  where
+    overlaid found ("--effect" : text : rest) = case overlay text of
+        Right timed -> overlaid ((text, timed) : found) rest
+        Left problem -> failure (blaming text problem ++ "\n" ++ usage)
+    overlaid found [track, output]
+        | ".wav" `isSuffixOf` output = renderTrack (reverse found) track output
+        | otherwise = failure ("akous: OUTPUT must end in .wav\n" ++ usage)
+    overlaid _ _ = failure usage
 command ("play" : arguments) = case arguments of
     "--silent" : rest -> playing Silence rest
     rest -> playing SoundCard rest
@@ -42,33 +52,51 @@ command ("play" : arguments) = case arguments of
     playing _ _ = failure usage
 command _ = failure usage
 
+-- | A problem with what was given to one @--effect@.
+blaming :: String -> String -> String
+blaming text problem = "akous: --effect " ++ oneLine text ++ ": " ++ problem
+
 usage :: String
 usage = "Usage: akous play [--silent] [FOLDER]\n\
-    \       akous render TRACK OUTPUT.wav\n\n\
+    \       akous render [--effect FILE@SECONDS]... TRACK OUTPUT.wav\n\n\
     \play opens a player in the terminal, on the tracks in a folder, or in portfolio.\n\
     \With --silent it uses no sound card and makes no sound.\n\n\
-    \render writes a track file to a 48 kHz, 24-bit stereo WAV file. No sound is played."
+    \render writes a track file to a 48 kHz, 24-bit stereo WAV file. No sound is played.\n\
+    \Each --effect plays an effect file over the track, starting at a time in seconds."
 
 settings :: RenderSettings
 settings = RenderSettings
-    { sampleRate = 48000, voiceCount = settingsVoices defaultSettings, effectVoiceCount = 1
+    { sampleRate = 48000, voiceCount = settingsVoices defaultSettings, effectVoiceCount = 16
     , noiseSeed = settingsSeed defaultSettings }
 
-renderTrack :: FilePath -> FilePath -> IO String
-renderTrack path output = do
-    track <- loadTrack path >>= either (failure . displayException) pure
-    writing (output `obstacle` trackFiles track) >>= mapM_ (failure . ("akous: OUTPUT is " ++))
-    (music, frames) <- rendered (trackMusic (sampleRate settings) track)
+-- | Render a track with effects over it, each with the text that asked for it.
+renderTrack :: [(String, Overlay)] -> FilePath -> FilePath -> IO String
+renderTrack overlays path output = do
+    track <- loaded (loadTrack path)
+    -- One effect for each path, so that its limit, takes and variations go on.
+    let files = nubOrd (map (overlayFile . snd) overlays)
+        numbers = Map.fromList (zip files [1 ..])
+    effects <- mapM (loaded . loadEffect) files
+    forM_ (("the track", trackFiles track) : map ((,) "an effect" . effectFiles) effects) $ \(owner, inputs) ->
+        writing (obstacle output owner inputs) >>= mapM_ (failure . ("akous: OUTPUT is " ++))
+    (music, frames) <- rendered "the track" (trackMusic (sampleRate settings) track)
     when (frames > 3600 * second) $ failure "akous: the track is longer than one hour, with its tail"
+    triggers <- forM overlays $ \(text, timed) -> do
+        let start = startFrame (sampleRate settings) timed
+        when (start >= toInteger frames) $ failure $ blaming text
+            ("starts at or after the end of the track, at " ++ show (fromIntegral frames / second :: Double) ++ " seconds, to the nearest frame")
+        pure (Trigger (fromInteger start) (numbers Map.! overlayFile timed) (Placement 1 0))
     let (seconds, rest) = fromIntegral frames `divMod` second
     -- In short blocks, so that it can be interrupted.
-    rendering <- render settings music (Effects [] [] 1) (replicate seconds second ++ [rest | rest > 0]) >>= rendered
+    rendering <- render settings music (Effects effects (sortOn triggerFrame triggers) 1) (replicate seconds second ++ [rest | rest > 0])
+        >>= rendered (if null effects then "the track" else "the track with its effects")
     summary <- report rendering
     summary <$ replaceWav output (renderedAudio rendering)
   where
     second :: Num a => a
     second = fromIntegral (sampleRate settings)
-    rendered = either (\(RenderError problem) -> failure ("akous: cannot render the track: " ++ problem)) pure
+    loaded = (>>= either (failure . displayException) pure)
+    rendered what = either (\(RenderError problem) -> failure ("akous: cannot render " ++ what ++ ": " ++ problem)) pure
 
 -- | Put a WAV file in place of whatever has the path now, all at once, or change
 -- nothing.

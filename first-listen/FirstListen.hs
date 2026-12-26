@@ -126,7 +126,7 @@ drone = Instrument
 -- | Dry pick strikes over the wall.
 pieceEffects :: Effects
 pieceEffects = Effects
-    { effectsList = [Effect [strike] key 127 1200 1 0 0 Nothing | key <- keys]
+    { effectsList = [Effect [strike] key 127 1200 1 0 0 Nothing Nothing [] [] | key <- keys]
     , effectTriggers =
         [ Trigger (at seconds) effect (Placement 1 pan)
         | (seconds, key, pan) <-

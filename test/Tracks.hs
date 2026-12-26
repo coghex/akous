@@ -1,4 +1,4 @@
-module Tracks (spec, put, putBytes, steady, tone, toneValue, loaded, musicAt, refusal, failsWith, everything) where
+module Tracks (spec, put, putBytes, steady, tone, toneValue, loaded, musicAt, refusal, failsWith, everything, akous, usage) where
 
 import Akous
 import Control.Concurrent (forkIO, newEmptyMVar, isEmptyMVar, putMVar, takeMVar, tryTakeMVar)
@@ -234,10 +234,11 @@ otherPaths directory = do
 
 usage :: String
 usage = "Usage: akous play [--silent] [FOLDER]\n\
-    \       akous render TRACK OUTPUT.wav\n\n\
+    \       akous render [--effect FILE@SECONDS]... TRACK OUTPUT.wav\n\n\
     \play opens a player in the terminal, on the tracks in a folder, or in portfolio.\n\
     \With --silent it uses no sound card and makes no sound.\n\n\
-    \render writes a track file to a 48 kHz, 24-bit stereo WAV file. No sound is played."
+    \render writes a track file to a 48 kHz, 24-bit stereo WAV file. No sound is played.\n\
+    \Each --effect plays an effect file over the track, starting at a time in seconds."
 
 spec :: Spec
 spec = do
