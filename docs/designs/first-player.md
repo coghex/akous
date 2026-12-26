@@ -619,9 +619,6 @@ setEffectsLevel ∷ Akous → Double → IO Accepted
 status        ∷ Akous → IO Status
 ```
 
-All of these exist today except `prepareEffect`, `trigger` and `setEffectsLevel`, which
-come with live effects in step 4.
-
 `prepareTrack` does the slow work, at the rate of the sound card, so that `play` can start
 a few milliseconds later. A prepared track can be played any number of times.
 
@@ -651,8 +648,11 @@ Effects are apart from the music in all of this:
 - `prepareEffect` does the slow work for an effect, as `prepareTrack` does for a track. An
   effect can be triggered any number of times.
 - `trigger` starts an effect with the next block of sound. It never waits for a request about
-  the music, and has a queue of its own. It is refused when that is full. One that is accepted
-  can still be skipped, because of a limit. `status` counts those.
+  the music, and has a queue of its own, for 64 of them. It is refused when that is full. One
+  that is accepted can still be skipped, because of a limit. `status` counts those.
+- So that no call goes on for long, a trigger or a request is also refused after other threads
+  took every place before it, and 64 or more of theirs were accepted meanwhile. That hardly
+  ever happens.
 - Effects sound whatever the music does, also while it is paused, stopped or replaced. What
   is asked of the music changes no effect.
 - `setEffectsLevel` is the volume of all effects, from 0 to 1, and moves over 50 ms.
