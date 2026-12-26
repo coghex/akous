@@ -1769,6 +1769,11 @@ int akous_line_over(const AkousLine *line)
     return (double)line->gone >= line->length;
 }
 
+int akous_line_moves(const AkousLine *line)
+{
+    return line->from != line->to && !akous_line_over(line);
+}
+
 static double line_value(const AkousLine *line)
 {
     if (akous_line_over(line))
@@ -1886,6 +1891,11 @@ void akous_effects_level(AkousEffects *effects, unsigned rate, double level)
     AkousLine line = akous_line(rate, line_value(&effects->level));
     akous_line_go(&line, level);
     effects->level = line;
+}
+
+int akous_effects_level_moves(const AkousEffects *effects)
+{
+    return akous_line_moves(&effects->level);
 }
 
 uint64_t akous_skipped(const AkousEffects *effects)

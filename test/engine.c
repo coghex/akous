@@ -355,6 +355,11 @@ static double level_between(const Rig *rig, double from, double to, uint64_t mov
     return k >= fade_frames(rig) ? to : from + (to - from) * k / fade_frames(rig);
 }
 
+static int level_moves(const Rig *rig, double from, double to, uint64_t moved)
+{
+    return from != to && (double)(rig->frame - moved) < fade_frames(rig);
+}
+
 static double level_now(const Rig *rig)
 {
     return level_between(rig, rig->from, rig->to, rig->moved);
@@ -542,7 +547,9 @@ static void block(Rig *rig, size_t frames, const char *what)
     }
     free(output);
     expect_report(rig, what);
-    int idle = rig->state != AKOUS_PLAYING && !effects_sound(rig);
+    int idle = rig->state != AKOUS_PLAYING && !effects_sound(rig)
+        && !level_moves(rig, rig->from, rig->to, rig->moved)
+        && !level_moves(rig, rig->effects_from, rig->effects_to, rig->effects_moved);
     /* Without a time a request has that of zero. */
     uint64_t next = rig->ask_count ? rig->asks[0].time : UINT64_MAX;
     if (rig->called_count && rig->called[0].call.time < next)
@@ -977,7 +984,8 @@ static void check_strikers(void)
     for (int i = 0; i < STRIKERS; ++i) {
         pthread_join(threads[i], NULL);
         EXPECT(!strikers[i].bad, "thread %d has numbers that do not rise", i);
-        /* Each has at most a few that wait, so there is always room. */
+        /* Each has at most a few that wait, so there is always room, and none of them loses so
+         * many numbers to the others that it gives up. */
         EXPECT(!strikers[i].refused, "thread %d was refused %zu times", i, strikers[i].refused);
         for (size_t k = 0; k < STRIKES; ++k) {
             uint64_t number = strikers[i].numbers[k];
@@ -1089,6 +1097,51 @@ static void check_filler(void)
     EXPECT(!filler.wrong, "%llu came after %llu", (unsigned long long)filler.wrong,
            (unsigned long long)filler.last);
     end_rig(rig);
+}
+
+/* An output that leaves out the frames in which the engine is idle, and one that renders all of
+ * them, a while after one of the levels began to move. What follows must be the same. */
+static void check_idle_levels(void)
+{
+    static const unsigned rates[] = {48000, 44101, 8010};
+    Tune tunes[TUNES];
+    for (size_t r = 0; r < sizeof(rates) / sizeof(*rates); ++r) {
+        tunes_at(rates[r], tunes);
+        for (int music = 0; music < 2; ++music) {
+            for (size_t before = 0; before < rates[r] / 15; before += 97) {
+                float output[2][2 * 5000];
+                size_t left_out = 0;
+                for (int all = 0; all < 2; ++all) {
+                    Rig *rig = rig_at(rates[r]);
+                    float *out = output[all];
+                    add_effects(rig);
+                    if (music)
+                        LEVEL(0.25);
+                    else
+                        EFFECTS_LEVEL(0.25);
+                    akous_engine_render(rig->engine, before, out);
+                    for (size_t frame = 0; frame < rates[r] / 10; ++frame) {
+                        if (all || !akous_engine_idle_until(rig->engine))
+                            akous_engine_render(rig->engine, 1, out);
+                        else
+                            ++left_out;
+                    }
+                    if (music)
+                        PLAY(&tunes[FIRST]);
+                    strike(rig, 0, 1, 0);
+                    akous_engine_render(rig->engine, 5000, out);
+                    end_rig(rig);
+                }
+                EXPECT(!memcmp(output[0], output[1], sizeof(output[0])),
+                       "%zu frames after the %s level at %u Hz, idle frames matter", before,
+                       music ? "music's" : "effects'", rates[r]);
+                /* Up to 50 ms, and no frame more. */
+                size_t ramp = (rates[r] + 19) / 20, due = rates[r] / 10 - (before < ramp ? ramp - before : 0);
+                EXPECT(left_out == due, "%zu frames are left out, not %zu", left_out, due);
+            }
+        }
+        free_tunes(tunes);
+    }
 }
 
 /* The same requests at the same frames, in blocks of some sizes. */
@@ -1476,6 +1529,8 @@ static const struct {
     {"goes on while nothing is collected", check_uncollected},
     {"moves the level of effects by the formulas, apart from the music's", check_effects_level},
     {"lets 64 triggers wait, whatever the requests wait for", check_trigger_queue},
+    {"leaves a level time to move before it is idle", check_idle_levels},
+    {"refuses a trigger that loses every place to others, and then nothing is changed", check_loser},
     {"loses and doubles no trigger of several threads at once", check_strikers},
     {"gives a thread that fills the queue every number in turn", check_filler},
     {"shows an effect that sounds before it says that its trigger is carried out", check_watcher},

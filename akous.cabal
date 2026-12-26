@@ -95,7 +95,7 @@ test-suite akous-test
     main-is: Main.hs
     other-modules: Chokes, Controls, EffectFiles, Effects, Engines, FirstListen, Formants, HeldUp, InstrumentFiles, Kits, Layout, Live, LiveEffects, Loadings, Loops, Mono, Overlaid, Overlays, Places, Placing, Player, Players, Playing, Portfolio, Ranges, Report, SampleFiles, Scores, Screen, Screens, StandIn, Strikes, Temporary, Terminals, Titles, TrackList, TrackLists, Tracks, Unchanged
     ghc-options: -threaded
-    c-sources: test/arithmetic.c, test/card.c, test/effects.c, test/engine.c, test/moving.c, test/orchestra.c, test/places.c, test/reading.c, test/ringing.c
+    c-sources: test/arithmetic.c, test/card.c, test/effects.c, test/engine.c, test/losing.c, test/moving.c, test/orchestra.c, test/places.c, test/reading.c, test/ringing.c
     include-dirs: cbits, test
     cc-options: -std=c11 -Wall -Wextra
     if !flag(command)

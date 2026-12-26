@@ -45,6 +45,8 @@ enum { AKOUS_NOTHING, AKOUS_PLAY, AKOUS_PAUSE, AKOUS_RESUME, AKOUS_STOP, AKOUS_S
 #define AKOUS_PERFORMANCES 8
 /* How many triggers can wait. */
 #define AKOUS_TRIGGERS 64
+/* How many numbers one call tries to get for a trigger. */
+#define AKOUS_TRIES (4 * AKOUS_TRIGGERS)
 
 /* What the audio thread has come to, at the end of a block. */
 typedef struct {
@@ -100,6 +102,10 @@ AkousPerformance *akous_engine_collect(AkousEngine *engine);
  * in the order of their numbers, each at the start of a block. None waits for a request about
  * the music, nor for another thread that is in the middle of this.
  *
+ * A call can lose each number that it tries to get to another one. It ends after AKOUS_TRIES
+ * of them, and returns zero as if the queue were full. At least AKOUS_TRIES - AKOUS_TRIGGERS
+ * other triggers have then been accepted since it began.
+ *
  * The call, and the cue with its effect, must stay as they are for as long as
  * akous_engine_effects says that they are in use. */
 uint64_t akous_engine_trigger(AkousEngine *engine, const AkousCall *call);
@@ -127,7 +133,8 @@ void akous_engine_render_at(AkousEngine *engine, uint64_t time, size_t frames, f
 /* For the audio thread: until when nothing happens, which is the time of the next request or
  * trigger, or UINT64_MAX if none waits. Frames before that would change nothing that anybody
  * can see, and can be left out if nobody hears them. It is zero while something plays or fades,
- * and while an effect sounds. */
+ * while an effect sounds, and while either level moves. Only what dies away in paused music
+ * stands still in the frames that are left out. */
 uint64_t akous_engine_idle_until(const AkousEngine *engine);
 
 #endif

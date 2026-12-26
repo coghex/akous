@@ -83,6 +83,10 @@ defaultSettings = Settings {settingsOutput = SoundCard, settingsVoices = 64, set
 -- | A request is refused, whatever it asks for, when 64 others have not been carried out
 -- yet, and when the 'Akous' is closed. It then changes nothing. Any other is accepted, also
 -- one that will do nothing. Triggers of effects are counted apart from the other requests.
+--
+-- Other threads can take the room that there is before a call gets it, though hardly ever twice
+-- in a row. So that no call goes on for long, one is also refused after 64 or more others have
+-- been accepted while it tried.
 data Accepted = Accepted | Refused deriving (Eq, Show)
 
 -- | Plays music, one track at a time, and effects over it. It can be used from any thread, and
@@ -351,14 +355,15 @@ work means akous engine alive discard = do
 --
 -- By an old count the queue can look full when it is not. So it is only full if nothing has
 -- been carried out since. Otherwise this tries again, which takes another block of the audio
--- thread each time. Other threads that ask cannot keep it here.
+-- thread each time, and others that fill the queue again. After 'requestLimit' times it is
+-- refused all the same. At least as many others have then been accepted since it began.
 request :: Akous -> Request -> IO Accepted
 request akous !wanted = mask_ $ readIORef (akousState akous) >>= \case
     Closed _ _ -> pure Refused
-    Open link _ -> latestOf link >>= joinWith link
+    Open link _ -> latestOf link >>= joinWith link requestLimit
   where
     latestOf link = withForeignPtr (linkEngine link) carriedOut
-    joinWith link carried = do
+    joinWith link again carried = do
         akousBetween akous
         joined <- atomicModifyIORef' (akousState akous) (joining carried)
         case joined of
@@ -367,7 +372,7 @@ request akous !wanted = mask_ $ readIORef (akousState akous) >>= \case
             Nothing -> do
                 akousBetween akous
                 latest <- latestOf link
-                if latest == carried then pure Refused else joinWith link latest
+                if latest == carried || again == 0 then pure Refused else joinWith link (again - 1) latest
     -- Nothing if it looks full.
     joining carried state = case state of
         Closed _ _ -> (state, Just Refused)

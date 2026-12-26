@@ -376,8 +376,9 @@ prepareEffect akous effect = prepareEffectWith akous $ \rate ->
 -- | Start an effect with the next block of sound, over whatever the music does. This returns at
 -- once, from any thread. It waits for no request about the music.
 --
--- It is refused when 64 other triggers have not been carried out yet, and when the 'Akous' is
--- closed. It then changes nothing, not even how those that follow vary. One that is accepted can
+-- It is refused when 64 other triggers have not been carried out yet, when the 'Akous' is
+-- closed, and in the rare case that 'Accepted' describes, when other threads take every place
+-- before it. It then changes nothing, not even how those that follow vary. One that is accepted can
 -- still be skipped, because of the effect's limit or because every effect voice is busy, which
 -- 'status' counts. Triggers are carried out in the order in which they were accepted. How each
 -- one varies follows from 'settingsSeed' and that order, as 'render' does it.

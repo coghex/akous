@@ -52,9 +52,6 @@ struct AkousEngine {
     _Atomic uint64_t calls[AKOUS_TRIGGERS];
     /* The number of the last trigger that was carried out. */
     _Atomic uint64_t triggered;
-    /* All numbers below this one have been given. So may some from here on, if the threads that
-     * they were given to have not counted them yet. */
-    _Atomic uint64_t next_trigger;
     /* For each voice the trigger that it plays, or zero. */
     _Atomic uint64_t notes[];
 };
@@ -90,7 +87,6 @@ void akous_engine_prepare(AkousEngine *engine, unsigned rate, AkousEffects *effe
     for (uint64_t number = 1; number <= AKOUS_TRIGGERS; ++number)
         atomic_init(&engine->calls[number % AKOUS_TRIGGERS], vacancy(number));
     atomic_init(&engine->triggered, 0);
-    atomic_init(&engine->next_trigger, 1);
     for (size_t i = 0; i < effect_voices; ++i)
         atomic_init(&engine->notes[i], 0);
     engine->state = AKOUS_NO_TRACK;
@@ -123,20 +119,12 @@ int akous_engine_send(AkousEngine *engine, uint64_t number, int kind,
     return 1;
 }
 
-/* Count a number as given, unless that has been done. */
-static void count_given(AkousEngine *engine, uint64_t number)
-{
-    uint64_t next = atomic_load_explicit(&engine->next_trigger, memory_order_relaxed);
-    while (next <= number
-           && !atomic_compare_exchange_weak_explicit(&engine->next_trigger, &next, number + 1,
-                                                     memory_order_release, memory_order_relaxed)) {}
-}
-
 uint64_t akous_engine_trigger(AkousEngine *engine, const AkousCall *call)
 {
-    /* All numbers below this one have been given. */
-    uint64_t number = atomic_load_explicit(&engine->next_trigger, memory_order_acquire);
-    for (;;) {
+    uint64_t number = 0;
+    /* Every try is for a higher number, and one that fails is for a number that another trigger
+     * has. At most AKOUS_TRIGGERS of those were waiting when this began. */
+    for (int i = 0; i < AKOUS_TRIES; ++i) {
         uint64_t triggered = atomic_load_explicit(&engine->triggered, memory_order_acquire);
         if (number <= triggered)
             number = triggered + 1;
@@ -146,12 +134,12 @@ uint64_t akous_engine_trigger(AkousEngine *engine, const AkousCall *call)
         int mine = atomic_compare_exchange_strong_explicit(
             &engine->calls[number % AKOUS_TRIGGERS], &place, (uint64_t)(uintptr_t)call,
             memory_order_acq_rel, memory_order_acquire);
-        count_given(engine, number);
         if (mine)
             return number;
-        /* What was there before has been carried out, so another thread has taken this one. */
+        /* What was there before has been carried out, so another trigger has this number. */
         ++number;
     }
+    return 0;
 }
 
 /* A note stays with its voice. So one that has been carried out and that no voice has any more
@@ -440,7 +428,8 @@ uint64_t akous_engine_idle_until(const AkousEngine *engine)
     uint64_t taken = atomic_load_explicit(&engine->taken, memory_order_relaxed);
     int fades = engine->fading
         || (engine->state == AKOUS_FINISHED && engine->parts[0].performance);
-    if (engine->state == AKOUS_PLAYING || fades)
+    if (engine->state == AKOUS_PLAYING || fades || akous_line_moves(&engine->level)
+        || akous_effects_level_moves(engine->effects))
         return 0;
     for (size_t i = 0; i < engine->effect_voices; ++i) {
         if (akous_effect_note(engine->effects, i))

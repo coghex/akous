@@ -181,6 +181,8 @@ AkousLine akous_line(unsigned rate, double value);
 void akous_line_go(AkousLine *line, double to);
 /* Whether it has come to its value. */
 int akous_line_over(const AkousLine *line);
+/* Whether its value still changes. */
+int akous_line_moves(const AkousLine *line);
 
 /* A performance and its gain. One whose gain has come to zero is not rendered any more. */
 typedef struct {
@@ -230,6 +232,8 @@ uint64_t akous_effect_note(const AkousEffects *effects, size_t voice);
 /* From the next frame, move the level of all effects to a value, in 50 ms at a rate, from
  * where it is by then. That is a line as above. */
 void akous_effects_level(AkousEffects *effects, unsigned rate, double level);
+/* Whether that level still moves. */
+int akous_effects_level_moves(const AkousEffects *effects);
 
 /* How many effects have been skipped so far. */
 uint64_t akous_skipped(const AkousEffects *effects);

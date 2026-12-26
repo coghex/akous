@@ -115,6 +115,9 @@ typedef struct {
 } Sound;
 AkousEffect *prepare_effect(Sound sound);
 
+/* In losing.c. */
+void check_loser(void);
+
 /* The numbers from a seed. Each call gives the next, below a limit. */
 uint64_t draw(uint64_t *seed, uint64_t limit);
 

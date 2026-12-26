@@ -370,6 +370,28 @@ spec = do
             strike akous effect here
             advance desk 100 >>= silent
 
+        it "is refused if others take all room before it each time, and then nothing is changed" $ withDesk 8000 $ \desk -> do
+            lost <- newIORef 0
+            let akous = deskAkous desk
+                gaps = between (deskHooks desk)
+                fill = setMusicLevel akous 0.25 >>= \done -> when (done == Accepted) fill
+                -- What was asked for is carried out, and others have filled the queue again.
+                lose = do
+                    writeIORef gaps []
+                    eventually "room" (advance desk 0 >> (== Accepted) <$> setMusicLevel akous 0.25)
+                    fill
+                    times <- atomicModifyIORef' lost (\n -> (n + 1, n + 1))
+                    -- Without a bound it would go on.
+                    when (times < 500) $ writeIORef gaps (cycle [pure (), lose])
+            fill
+            writeIORef gaps (cycle [pure (), lose])
+            setEffectsLevel akous 0.5 `shouldReturn` Refused
+            writeIORef gaps []
+            readIORef lost `shouldReturn` (65 :: Int)
+            now <- status akous
+            (statusLevel now, statusEffectsLevel now) `shouldBe` (0.25, 1)
+            eventually "room" (advance desk 0 >> (== Accepted) <$> setEffectsLevel akous 0.5)
+
         it "is the one that was last asked for in status, limited to 0 to 1, and apart from the music's" $ do
             akous <- withDesk 8000 $ \desk -> do
                 let akous = deskAkous desk
