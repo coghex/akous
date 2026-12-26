@@ -90,6 +90,20 @@ strengthAt frequency wave = 2 * sqrt (part cos ^ (2 :: Int) + part sin ^ (2 :: I
     total = sum [window n | n <- [0 .. count - 1]]
     part f = sum [x * window n * f (2 * pi * frequency * n) | (n, x) <- zip [0 ..] wave]
 
+-- For a wave on the left and a sine of its pitch on the right: the pitch, the level of the
+-- wave's fundamental, and the most of what its harmonics above half the rate would fold
+-- to. Nothing if both are silent.
+aliased :: Waveform -> [Float] -> Maybe (Double, Double, Double)
+aliased shape output
+    | all (== 0) output = Nothing
+    | otherwise = Just (cycles, strengthAt cycles wave, maximum [strengthAt f wave | f <- filter apart folded])
+  where
+    wave = lefts output
+    (cycles, _) = measured (rights output)
+    harmonics = [k * cycles | k <- if shape == Saw then [1 ..] else [1, 3 ..]]
+    folded = [abs (f - fromIntegral (round f :: Int)) | f <- takeWhile (< 8) (dropWhile (< 0.5) harmonics)]
+    apart f = all (\h -> abs (f - h) > 0.004) (takeWhile (< 0.5) harmonics)
+
 -- Exactly equal, with the first difference named.
 same :: [Float] -> [Float] -> Expectation
 same actual expected = do
@@ -149,26 +163,28 @@ spec = do
                 (moved, _) <- run patch 1200
                 moved `same` still
 
-        it "alias no more than an unmoved note of the same pitch, on the highest keys" $
-            forM_ [(shape, key) | shape <- [Saw, Square], key <- [100, 112, 120, 127]] $ \(shape, key) -> do
-                let patch = bare {oscillators = [Oscillator shape 8 0 0.5 (-1), Oscillator Sine 8 0 0.5 1]}
-                    frequency = 440 * 2 ** ((fromIntegral key - 69) / 12) / 48000 :: Double
-                (output, _) <- play (settings 48000) [(effectOf patch key 127 (held 48000 2000)) {effectPitchVariationCents = 1200}] [at (2000 * n) 1 | n <- [0 .. 11]] 24000
-                forM_ [0 .. 11] $ \n -> do
-                    let part = take 2000 . drop (2000 * n)
-                        wave = part (lefts output)
-                        marker = part (rights output)
-                    if all (== 0) marker
-                        -- At or above half the rate both are silent.
-                        then all (== 0) wave `shouldBe` True
-                        else do
-                            let (cycles, _) = measured marker
-                                harmonics = [k * cycles | k <- if shape == Saw then [1 ..] else [1, 3 ..]]
-                                folded = [abs (f - fromIntegral (round f :: Int)) | f <- takeWhile (< 8) (dropWhile (< 0.5) harmonics)]
-                                apart f = all (\h -> abs (f - h) > 0.004) (takeWhile (< 0.5) harmonics)
-                            cycles / frequency `shouldSatisfy` (\ratio -> ratio > 0.4999 && ratio < 2.0001)
-                            strengthAt cycles wave `shouldSatisfy` (> 0.25)
-                            maximum (0 : [strengthAt f wave | f <- filter apart folded]) `shouldSatisfy` (< 0.001)
+        it "alias no more than an unmoved note of the same pitch, on the highest keys" $ do
+            -- The triggers among the first that move furthest down and up, by nearly 1200 cents.
+            found <- map fst <$> variationsOf (settings 48000) (effectOf sine 69 127 0) {effectPitchVariationCents = 1200} 4000
+            let place cents = length (takeWhile (/= cents) found)
+            forM_ [(cents, shape, key) | cents <- [minimum found, maximum found], shape <- [Saw, Square], key <- [100, 112, 115, 120, 127]] $ \(cents, shape, key) -> do
+                abs cents `shouldSatisfy` (> 1197)
+                let (octave, footage) = if cents < 0 then (-12, 16) else (12, 4)
+                    patch feet = bare {oscillators = [Oscillator shape feet 0 0.5 (-1), Oscillator Sine feet 0 0.5 1]}
+                    silent = effectOf bare {oscillators = [Oscillator Sine 8 0 0 0]} 69 127 0
+                    note feet variation = drop (2 * place cents) . fst <$> play (settings 48000) {effectVoiceCount = 1}
+                        [silent, (effectOf (patch feet) key 127 (held 48000 2000)) {effectPitchVariationCents = variation}]
+                        ([at (fromIntegral n) 1 | n <- [0 .. place cents - 1]] ++ [at (fromIntegral (place cents)) 2]) (place cents + 2000)
+                moved <- note 8 1200
+                unmoved <- note footage 0
+                -- The two are less than 3 cents apart, and alias much alike.
+                case (aliased shape moved, aliased shape unmoved) of
+                    (Nothing, Nothing) -> 440 * 2 ** ((fromIntegral key + octave - 69) / 12) `shouldSatisfy` (>= (24000 :: Double))
+                    (Just (pitch, level, most), Just (pitch', level', most')) -> do
+                        abs (1200 * logBase 2 (pitch / pitch')) `shouldSatisfy` (< 3)
+                        abs (level - level') `shouldSatisfy` (< 0.001)
+                        most `shouldSatisfy` (\it' -> it' < 0.001 && it' < most' + 1e-4)
+                    _ -> expectationFailure ("Only one is silent: " ++ show (cents, shape, key))
 
         it "end a recording at the first whole frame after its end" $
             -- A take of 1000 frames on the left, and an oscillator that shows its cents on the right.
@@ -219,11 +235,15 @@ spec = do
                         run decibels' = play (settings 48000) [(effectOf patch 69 127 1) {effectLevel = effect, effectLevelVariationDb = decibels'}]
                             [Trigger (100 * n) 1 (Placement placed place) | n <- [0 .. 9]] 1000
                     (output, _) <- run decibels
+                    (varied, _) <- play (settings 48000) [(effectOf (sampled [0] [constant 48000 0.4]) 69 127 1) {effectLevelVariationDb = decibels}]
+                        [at (100 * n) 1 | n <- [0 .. 9]] 1000
                     lowered <- forM [0 .. 9] $ \n -> do
                         let (left, right) = (lefts output !! (100 * n + 5), rights output !! (100 * n + 5))
                             loudest which = driven * own * side which pan * effect * placed * side which place
                             gain = left / loudest 1
                         right / loudest (-1) `shouldSatisfy` (\other -> abs (other - gain) < 1e-6)
+                        -- The variation is the same as without any of the levels.
+                        gain `shouldSatisfy` (\it' -> abs (it' - lefts varied !! (100 * n + 5) / 0.4) < 1e-6)
                         pure (20 * logBase 10 gain)
                     if decibels == 0
                         then maximum (map abs lowered) `shouldSatisfy` (< 1e-5)
@@ -327,13 +347,15 @@ spec = do
                     (sounding 50 output, skipped) `shouldBe` (min room count, fromIntegral (max 0 (count - room)))
 
         it "counts a note until its release has ended, and not at the frame where it has" $
-            forM_ [(limit, voices) | (limit, voices) <- [(Just 2, 9), (Nothing, 2)]] $ \(limit, voices) ->
+            forM_ [(voices, limit) | voices <- [1, 16, 17], limit <- [Nothing, Just 1, Just 16]] $ \(voices, limit) -> do
+                let full = replicate (maybe voices (min voices) limit) (at 0 1)
+                (alone, _) <- play (settings 48000) [limited Nothing] full 400
                 forM_ [(200, 1), (250, 1), (299, 1), (300, 0), (301, 0)] $ \(later, wanted) -> do
-                    (output, skipped) <- play (settings 48000) {effectVoiceCount = voices} [limited limit] [at 0 1, at 0 1, at later 1] 400
-                    (later, skipped) `shouldBe` (later, wanted)
-                    -- The notes that sound go on as they would.
-                    (alone, _) <- play (settings 48000) [limited Nothing] [at 0 1, at 0 1] (fromIntegral (min 300 later))
-                    take (length alone) output `same` alone
+                    (output, skipped) <- play (settings 48000) {effectVoiceCount = voices} [limited limit] (full ++ [at later 1]) 400
+                    (voices, limit, later, skipped) `shouldBe` (voices, limit, later, wanted)
+                    -- The notes that sound go on as they would, and the new one is heard if it starts.
+                    take 600 output `same` take 600 alone
+                    sounding 350 output `shouldBe` fromIntegral (1 - wanted)
 
         it "is each effect's own, and all share the voices" $ do
             let run voices = play (settings 48000) {effectVoiceCount = voices}
@@ -415,11 +437,8 @@ spec = do
         skipped' `shouldBe` skipped
 
     describe "without any variation, render as before there were any" $
-        forM_ (zip pieces before) $ \((name, run), (skips, exact, wanted)) -> it name $ do
+        forM_ (zip pieces before) $ \((name, run), (skips, exact)) -> it name $ do
             (output, skipped) <- run
             skipped `shouldBe` skips
-            -- A system that calculates differently may give bytes of its own, and then only
-            -- rounding may differ.
-            when (arithmetic `elem` known) $ checksum output `shouldBe` exact
-            length (sums output) `shouldBe` length wanted
-            maximum (zipWith (\a b -> abs (a - b)) (sums output) wanted) `shouldSatisfy` (< 2e-5)
+            let found = checksum output
+            when (found /= exact) $ expectationFailure (advice exact found)

@@ -1,14 +1,16 @@
 -- | What must sound as it did before effects could vary: the first-listen piece, and a
 -- piece of music with effects over it.
-module Unchanged (pieces, before, known, checksum, sums, arithmetic) where
+module Unchanged (pieces, before, advice, checksum) where
 
 import Akous
-import Data.Bits (shiftR, xor)
-import Data.List (sortOn)
+import Data.Bits (xor)
+import Data.List (find, sortOn)
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import FirstListen (defaultOptions, renderPiece)
-import GHC.Float (castFloatToWord32, float2Double)
+import GHC.Float (castFloatToWord32)
 import Strikes (Strike (..), striking)
 
 -- | The same number means that this system calculates to the same bits.
@@ -23,37 +25,28 @@ pieces = [("the first-listen piece", heard (renderPiece defaultOptions)), ("a pi
         output <- audioSamples (renderedAudio rendering)
         pure (Vector.fromList output, skippedEffects rendering)
 
--- | What the code before issue 39 gave for each piece: the number of skipped effects, the
--- checksum and the sums.
-before :: [(Word64, Word64, [Double])]
-before =
-    [ ( 0, 16835032301948472756,
-        [ -20.689806, -32.628642, 55.278305, -30.846335, -17.497751, -11.238860, -3.823313, 11.584653, -31.643473,
-          -39.185999, -65.147142, -2.020337, 8.436712, -7.202705, -2.044594, 13.638288, 15.185724, -65.432987,
-          17.538584, 4.539401, -48.517632, -18.280180, -36.153644, -11.505975, -23.645633, 3.727785, -33.696217,
-          -51.349245, 25.865775, -51.688478, -8.983408, -24.900599, -20.159789, 73.839942, -18.298358, 23.844107,
-          36.008535, 0.735417, -0.115050, 0.165775, 0.076922, 0.003718 ] )
-    , ( 9, 16749185666497377771,
-        [ -36.358829, 9.888026, -5.593023, -56.238895, 1.528276 ] )
-    ]
+-- | How many effects the code before issue 39 skipped in each piece, and the checksums that
+-- it gave. A system that calculates to other bits than all of these must still give the
+-- first ones, unless its own are added here, taken from the old code there.
+before :: [(Word64, Word64)]
+before = zip [0, 9] (maybe (snd (NonEmpty.head taken)) snd (find (elem arithmetic . fst) taken))
+  where
+    -- The arithmetic of macOS on ARM and of Linux on x86-64, which gave the same.
+    taken = ([14313556060754097705, 5792094824102865911], [16835032301948472756, 16749185666497377771]) :| []
 
--- | The arithmetic of the systems that this was taken on, macOS on ARM and Linux on x86-64.
--- They round differently, but gave the same bytes.
-known :: [Word64]
-known = [14313556060754097705, 5792094824102865911]
+-- | What to say when the bytes are others.
+advice :: Word64 -> Word64 -> String
+advice exact found = unlines
+    [ "The bytes are not those from before issue 39."
+    , "Arithmetic of this system: " ++ show arithmetic
+    , "Checksum wanted: " ++ show exact
+    , "Checksum found:  " ++ show found
+    , "To take the old checksums on this system, in a separate worktree:"
+    , "    git fetch origin pull/44/head && git checkout 80c517e && cabal run old-bytes"
+    , "Only if the old code gives the checksum that was found, add it to test/Unchanged.hs with this arithmetic." ]
 
 checksum :: Vector.Vector Float -> Word64
 checksum = Vector.foldl' (\hash value -> (hash `xor` fromIntegral (castFloatToWord32 value)) * 0x100000001b3) 0xcbf29ce484222325
-
--- | For each second, the sum of all samples, each times a number from -1 to 1 that depends
--- on its place alone. Rounding hardly moves it, and any other change does.
-sums :: Vector.Vector Float -> [Double]
-sums output = [ Vector.sum (Vector.imap (\i value -> float2Double value * weight (from + i)) (Vector.slice from (min 96000 (Vector.length output - from)) output))
-              | from <- [0, 96000 .. Vector.length output - 1] ]
-  where
-    weight place = fromIntegral (mixed (fromIntegral place + 1) `shiftR` 11) / 2 ^ (52 :: Int) - 1
-    mixed n = step 31 1 (step 27 0x94d049bb133111eb (step 30 0xbf58476d1ce4e5b9 (n * 0x9e3779b97f4a7c15)))
-    step bits factor z = (z `xor` (z `shiftR` bits)) * factor :: Word64
 
 -- | Everything that an instrument and a mix can have, with effects that end, are cut and
 -- are skipped.
