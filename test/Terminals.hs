@@ -320,4 +320,4 @@ spec = do
         forM_ [["play", "a", "b"], ["play", "--loud"], ["play", "a", "--silent"], ["play", "--silent", "--silent"], ["play", "--silent", "a", "b"], ["pause"], []] $ \arguments -> do
             (code, output, errors) <- readCreateProcessWithExitCode (proc "akous" arguments) ""
             (arguments, code, output) `shouldBe` (arguments, ExitFailure 1, "")
-            errors `shouldContain` "Usage: akous play [--silent] [FOLDER]\n       akous render TRACK OUTPUT.wav\n"
+            errors `shouldContain` "Usage: akous play [--silent] [FOLDER]\n       akous render [--effect FILE@SECONDS]... TRACK OUTPUT.wav\n"

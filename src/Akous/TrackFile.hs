@@ -4,6 +4,7 @@
 module Akous.TrackFile (Track (..), Patch (..), Drum (..), loadTrack) where
 
 import Akous.Fault (range)
+import Akous.InstrumentFile (noteName)
 import Akous.KitFile
 import Akous.LoadError
 import Akous.Mix
@@ -103,8 +104,6 @@ addFiles path unread = do
     missing keys patch = case patch of
         Single _ -> Nothing
         Kit drums -> Set.lookupMin (keys `Set.difference` Map.keysSet drums)
-    noteName key = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] !! (key `mod` 12)
-        ++ show (key `div` 12 - 2)
 
 trackFrom :: Table' Position -> Load Unread
 trackFrom contents = do

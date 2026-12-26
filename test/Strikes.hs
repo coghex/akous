@@ -20,7 +20,7 @@ data Strike = Strike
 
 -- | An effect with one instrument, a key, a velocity and a hold time.
 effectOf :: Instrument -> Int -> Int -> Double -> Effect
-effectOf patch key velocity hold = Effect [patch] key velocity hold 1 0 0 Nothing
+effectOf patch key velocity hold = Effect [patch] key velocity hold 1 0 0 Nothing Nothing [] []
 
 -- | Whether an instrument has a source at a key and a velocity.
 sourced :: Instrument -> Int -> Int -> Bool

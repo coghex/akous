@@ -25,6 +25,7 @@ module Akous.Instrument
     , checkFilter
     , checkOutput
     , checkControls
+    , hasSource
     ) where
 
 import Akous.Fault
@@ -176,6 +177,14 @@ data ControlledSetting = FilterCutoff | InstrumentLevel deriving (Eq, Show, Enum
 -- the instruments of an effect, cuts only its own notes, unless channels share a choke
 -- number.
 data Mode = Poly | Mono deriving (Eq, Show)
+
+-- | Whether an instrument has a source for a note at a key and a velocity.
+hasSource :: Int -> Int -> Instrument -> Bool
+hasSource key velocity instrument = not (null (oscillators instrument) && null (noises instrument))
+    || any plays (instrumentSamples instrument)
+  where
+    plays sample = key `inside` sampleKeys sample && velocity `inside` sampleVelocities sample
+    inside value (lowest, highest) = value >= lowest && value <= highest
 
 checkOscillator :: Maybe Int -> Oscillator -> Either Fault ()
 checkOscillator rate osc = do

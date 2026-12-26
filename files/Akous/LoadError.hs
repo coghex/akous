@@ -2,6 +2,7 @@
 module Akous.LoadError
     ( LoadError (..)
     , loadError
+    , oneLine
     , unreadable
     , unlisted
     , isOrdinaryFile
@@ -34,16 +35,18 @@ data LoadError = LoadError
 
 instance Exception LoadError where
     displayException (LoadError file line field track offset problem) =
-        concatMap printable $ intercalate ": " $
+        oneLine $ intercalate ": " $
             [file] ++ ["line " ++ show n | Just n <- [line]] ++ [name | Just name <- [field]]
             ++ ["track " ++ show n | Just n <- [track]] ++ ["byte " ++ show n | Just n <- [offset]] ++ [problem]
 
 -- | Escapes what would break the line or could not be printed. A file can have
 -- almost any name.
-printable :: Char -> String
-printable char
-    | generalCategory char `elem` [Control, LineSeparator, ParagraphSeparator, Surrogate] = init (drop 1 (show char))
-    | otherwise = [char]
+oneLine :: String -> String
+oneLine = concatMap printable
+  where
+    printable char
+        | generalCategory char `elem` [Control, LineSeparator, ParagraphSeparator, Surrogate] = init (drop 1 (show char))
+        | otherwise = [char]
 
 -- | An error that names only the file and the problem.
 loadError :: FilePath -> String -> LoadError

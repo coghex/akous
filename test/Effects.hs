@@ -328,7 +328,7 @@ spec = do
 
     describe "depend" $ do
         -- Instruments, cents, decibels and noise, all in one.
-        let rich = Effect [bare {oscillators = [Oscillator Saw 8 0 0.3 pan], noises = [Noise White 0.1]} | pan <- [-0.8, 0, 0.8]] 60 100 (held 48000 200) 1 700 20 Nothing
+        let rich = Effect [bare {oscillators = [Oscillator Saw 8 0 0.3 pan], noises = [Noise White 0.1]} | pan <- [-0.8, 0, 0.8]] 60 100 (held 48000 200) 1 700 20 Nothing Nothing [] []
             other = effectOf (sampled [0] [constant 48000 0]) 69 127 (held 48000 200)
             part n = take 400 . drop (400 * n)
 
@@ -454,9 +454,9 @@ spec = do
             looped = strange {oscillators = [], noises = [], instrumentSamples = [s {sampleLoop = Just (Loop 1 9 1)} | s <- instrumentSamples strange]}
             swept = strange {ladderFilter = Just (LadderFilter 700 0.4 (Envelope 1 9 0.3 4) 3 0), instrumentFormants = [Formant 700 3 1], amplitudeEnvelope = Envelope 1 5 0.6 4}
             effects = Effects
-                [ Effect [mono strange, looped, mono swept] 69 110 3.3 0.6 900 9 (Just 2)
-                , Effect [swept] 69 90 7 0.5 35.5 3 Nothing
-                , Effect [mono looped] 69 127 11 0.4 1200 60 (Just 1) ]
+                [ Effect [mono strange, looped, mono swept] 69 110 3.3 0.6 900 9 (Just 2) Nothing [] []
+                , Effect [swept] 69 90 7 0.5 35.5 3 Nothing Nothing [] []
+                , Effect [mono looped] 69 127 11 0.4 1200 60 (Just 1) Nothing [] [] ]
                 [Trigger (37 * n) (1 + fromIntegral (n * 5 `mod` 3)) (Placement 0.7 (fromIntegral (n `mod` 5) / 4 - 0.5)) | n <- [0 .. 199]] 0.9
             run blocks = perform (settings 44100) {effectVoiceCount = 4} nothing effects blocks
         (whole, skipped) <- run [9000]
@@ -495,7 +495,7 @@ spec = do
     it "add nothing to the music but themselves, and are not changed by it" $ do
         let patch = bare {oscillators = [Oscillator Saw 8 0 0.2 0], noises = [Noise White 0.05]}
             music = nothing {musicChannels = [Channel patch Nothing 1 0 Nothing], musicEvents = [Event (700 * n) 1 (NoteOn (50 + fromIntegral n) 90) | n <- [0 .. 9]], musicBus = defaultMusicBus}
-            effects = Effects [Effect [patch, patch {instrumentPan = 0.5}] 60 100 9 0.4 300 6 (Just 2)] [at (300 * n) 1 | n <- [0 .. 30]] 0.8
+            effects = Effects [Effect [patch, patch {instrumentPan = 0.5}] 60 100 9 0.4 300 6 (Just 2) Nothing [] []] [at (300 * n) 1 | n <- [0 .. 30]] 0.8
         (alone, _) <- perform (settings 48000) music noEffects [9600]
         (over, skipped) <- perform (settings 48000) nothing effects [9600]
         (both, skipped') <- perform (settings 48000) music effects [9600]

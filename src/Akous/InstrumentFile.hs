@@ -8,6 +8,7 @@ module Akous.InstrumentFile
     , addRecordings
     , noteKey
     , keyNames
+    , noteName
     ) where
 
 import Akous.Fault (Fault (..))
@@ -185,6 +186,11 @@ noteKey field value = case value of
   where
     unknown found = refuse field
         ("must be a note from C-2 to G8 or a whole number from 0 to 127 (found " ++ found ++ ")")
+
+-- | One name of a key, with a sharp if it needs one.
+noteName :: Int -> String
+noteName key = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] !! (key `mod` 12)
+    ++ show (key `div` 12 - 2)
 
 -- | Every name of every key. A few keys take their octave from a neighbor: B#-3
 -- is key 0.

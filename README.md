@@ -7,7 +7,8 @@ effects mixed into the same output.
 **Status:** early. The library loads tracks, instruments and MIDI scores from
 files, and plays a track live through the sound card, with pause, seek and volume. A
 player in the terminal does the same for a folder of tracks. Akous also renders music and
-effects to memory or a WAV file. Effects do not play live yet.
+effects, which it can load from files too, to memory or a WAV file. Effects do not play
+live yet.
 
 The [vision](docs/vision.md) describes where it is going:
 
@@ -86,8 +87,33 @@ cabal run exe:akous -- render wall.toml wall.wav
 ```
 
 The design lists every field of an
-[instrument](docs/designs/first-player.md#3-instrument-files) and of a
-[track](docs/designs/first-player.md#4-tracks-and-effects).
+[instrument](docs/designs/first-player.md#3-instrument-files), of a
+[track](docs/designs/first-player.md#4-tracks-and-effects) and of an
+[effect](docs/designs/first-player.md#effect-files).
+
+## Add effects to a render
+
+An effect is a text file too. It plays one note of one of its instruments, a little different
+each time:
+
+```toml
+title = "Strike"
+instruments = ["strike-1.toml", "strike-2.toml"]
+key = "C3"
+hold_ms = 400
+pitch_variation_cents = 60
+level_variation_db = 2
+limit = 3
+```
+
+This renders the track with the effect over it, at 1.5 and at 2 seconds:
+
+```sh
+cabal run exe:akous -- render --effect strike.toml@1.5 --effect strike.toml@2 wall.toml wall.wav
+```
+
+At most `limit` notes of an effect sound at once, and 16 of all effects together. One more
+is skipped, and the command says how many were.
 
 ## Play a track live
 

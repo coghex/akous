@@ -22,6 +22,7 @@ module Akous.TomlFile
     , tableOf
     , number
     , wholeNumber
+    , atLeastOne
     , boolean
     , string
     , choice
@@ -138,6 +139,13 @@ wholeNumber lowest highest field value = case value of
     Integer' _ found | found >= toInteger lowest && found <= toInteger highest -> Right (fromInteger found)
                      | otherwise -> refuse field
                         ("must be from " ++ show lowest ++ " to " ++ show highest ++ " (found " ++ show found ++ ")")
+    _ -> mismatch "a whole number" field value
+
+-- | A whole number from 1. The largest that an 'Int' can hold stands for any above it.
+atLeastOne :: Reader Int
+atLeastOne field value = case value of
+    Integer' _ found | found >= 1 -> Right (fromInteger (min (toInteger (maxBound :: Int)) found))
+                     | otherwise -> refuse field ("must be at least 1 (found " ++ show found ++ ")")
     _ -> mismatch "a whole number" field value
 
 boolean :: Reader Bool

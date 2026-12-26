@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Reading the instruments and drum kits that a track names, each once.
+-- | Reading the instruments and drum kits that a track names, each once, and those of an effect.
 module Akous.KitFile
     ( Patch (..)
     , Drum (..)
@@ -9,6 +9,7 @@ module Akous.KitFile
     , nothingFound
     , foundFiles
     , findPatch
+    , readInstrument
     , inside
     ) where
 
@@ -99,18 +100,25 @@ findPatch track found named@(_, name)
 findInstrument :: FilePath -> FilePath -> Found -> Named -> IO (Found, Instrument)
 findInstrument kit folder found named@(_, name)
     | Just (_, patch, _) <- Map.lookup place (foundInstruments found) = pure (found, patch)
-    | otherwise = inside kit named $ \file -> readToml file contents >>= \result -> case result of
-        Left err -> pure (Left err)
-        Right (Left unread) -> addInstrument place file found unread
-        Right (Right _) -> pure (Left (loadError file "is a drum kit, and an entry of a kit must be an instrument"))
+    | otherwise = inside kit named $ \file ->
+        fmap (addTo place file found) <$> readInstrument "an entry of a kit must be an instrument" file
   where
     place = placeIn folder name
 
 addInstrument :: Place -> FilePath -> Found -> UnreadInstrument -> IO (Either LoadError (Found, Instrument))
-addInstrument place file found unread = fmap add <$> addRecordings file unread
-  where
-    add (patch, recordings) =
-        (found {foundInstruments = Map.insert place (file, patch, recordings) (foundInstruments found)}, patch)
+addInstrument place file found unread = fmap (addTo place file found) <$> addRecordings file unread
+
+addTo :: Place -> FilePath -> Found -> (Instrument, [FilePath]) -> (Found, Instrument)
+addTo place file found (patch, recordings) =
+    (found {foundInstruments = Map.insert place (file, patch, recordings) (foundInstruments found)}, patch)
+
+-- | An instrument and the paths of its recordings, where a drum kit is an error, for the
+-- given reason.
+readInstrument :: String -> FilePath -> IO (Either LoadError (Instrument, [FilePath]))
+readInstrument reason file = readToml file contents >>= \result -> case result of
+    Left err -> pure (Left err)
+    Right (Left unread) -> addRecordings file unread
+    Right (Right _) -> pure (Left (loadError file ("is a drum kit, and " ++ reason)))
 
 -- | An instrument, or the entries of a kit.
 contents :: Table' Position -> Load (Either UnreadInstrument (Map.Map Int (Drum Named)))
