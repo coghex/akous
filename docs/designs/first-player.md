@@ -580,7 +580,7 @@ limit = 3
 - The variations come from a seed and from how many effects were triggered before, so a
   render can be repeated exactly.
 - Paths are relative to the effect file. An instrument that would have no source at this
-  `key` and `velocity` is an error, and so is a drum kit. Files are read as strictly as
+  `key` and `velocity` is an error, and so are a drum kit and a path that is listed twice. Files are read as strictly as
   instrument files.
 
 `akous render --effect FILE@SECONDS TRACK OUTPUT` plays an effect over the track at that time.
