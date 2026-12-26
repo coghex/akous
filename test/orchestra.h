@@ -104,6 +104,20 @@ float *next(Playing *playing, size_t frames);
 void skip(Playing *playing, size_t frames);
 void *obtain(size_t size);
 
+/* An effect of two instruments, which are a level on both sides, or noise with everything that
+ * needs room in a voice. */
+typedef struct {
+    double value;
+    int rich, mono;
+    unsigned key;
+    double hold, release, cents, decibels;
+    size_t limit;
+} Sound;
+AkousEffect *prepare_effect(Sound sound);
+
+/* In losing.c. */
+void check_loser(void);
+
 /* The numbers from a seed. Each call gives the next, below a limit. */
 uint64_t draw(uint64_t *seed, uint64_t limit);
 

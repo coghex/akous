@@ -13,6 +13,8 @@
 #define KERNEL_STEPS 512
 #define KERNEL_CUTOFF 0.886
 #define KERNEL_BETA 5.65
+/* The last two entries stay zero, for reads at the very edge. */
+#define KERNEL_SIZE (KERNEL_REACH * KERNEL_STEPS + 2)
 
 /* The modified Bessel function of the first kind, of order zero. */
 static double bessel(double x)
@@ -27,9 +29,8 @@ static double bessel(double x)
 
 double *akous_kernel_create(void)
 {
-    /* The last two entries stay zero, for reads at the very edge. */
     size_t edge = KERNEL_REACH * KERNEL_STEPS;
-    double *kernel = calloc(edge + 2, sizeof(double));
+    double *kernel = calloc(KERNEL_SIZE, sizeof(double));
     if (!kernel)
         return NULL;
     kernel[0] = KERNEL_CUTOFF;
@@ -40,6 +41,11 @@ double *akous_kernel_create(void)
             * bessel(KERNEL_BETA * sqrt(1.0 - x * x)) / bessel(KERNEL_BETA);
     }
     return kernel;
+}
+
+size_t akous_kernel_memory(void)
+{
+    return KERNEL_SIZE * sizeof(double);
 }
 
 /* The audio around a position. Reading faster than one input frame at a time
@@ -186,6 +192,14 @@ void akous_take_release(Take *take)
     for (size_t i = 0; i < take->level_count; ++i)
         free(take->levels[i]);
     take->level_count = 0;
+}
+
+size_t akous_take_memory(const Take *take)
+{
+    size_t samples = 0;
+    for (size_t i = 0; i < take->level_count; ++i)
+        samples += take->lengths[i];
+    return samples * sizeof(float);
 }
 
 Playback akous_play(const Take *take, Transposition by)

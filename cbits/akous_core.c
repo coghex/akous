@@ -12,6 +12,8 @@
 #define TABLE_SIZE 4096
 #define TABLE_LEVELS 11
 #define KEY_COUNT 128
+/* Above any number of a trigger, and in no ID of a note in music. */
+#define EFFECT_NOTE (UINT64_C(1) << 63)
 /* A note's level is the highest of its last 25 ms, half a cycle of the lowest
  * audible tone, and of up to one span of 5 ms more. */
 #define OPENING_SPANS 5
@@ -254,11 +256,12 @@ struct AkousCue {
     /* Room for the takes of one note, and for every voice of the pool. */
     size_t *turns;
     Room room;
+    size_t sample_count, voice_count;
 };
 
 struct AkousEffects {
     Ensemble ensemble;
-    double level;
+    AkousLine level;
     uint64_t skipped;
 };
 
@@ -1621,6 +1624,8 @@ AkousCue *akous_cue_create(const AkousEffects *effects, const AkousEffect *effec
     for (size_t i = 0; i < set->count; ++i)
         samples += set->instruments[i].sample_count;
     cue->effect = effect;
+    cue->sample_count = samples;
+    cue->voice_count = effects->ensemble.voice_count;
     cue->places = obtain(samples, 1, sizeof(*cue->places));
     cue->turns = obtain(samples, 1, sizeof(size_t));
     if (!create_room(&cue->room, set, effects->ensemble.voice_count) || !cue->places || !cue->turns) {
@@ -1635,7 +1640,8 @@ AkousEffects *akous_effects_create(uint64_t seed, size_t voice_count, double lev
     AkousEffects *effects = calloc(1, sizeof(*effects));
     if (!effects)
         return NULL;
-    effects->level = level;
+    /* A line without any length is at its value at once. */
+    effects->level = (AkousLine){level, level, 0.0, 0};
     if (!create_voices(&effects->ensemble, seed, voice_count)) {
         akous_effects_destroy(effects);
         return NULL;
@@ -1671,8 +1677,7 @@ void akous_trigger(AkousEffects *effects, AkousCue *cue, uint64_t number, double
 {
     const AkousEffect *effect = cue->effect;
     Ensemble *ensemble = &effects->ensemble;
-    /* The ID is in a range that music never uses. */
-    uint64_t note_id = (UINT64_C(1) << 63) | number;
+    uint64_t note_id = EFFECT_NOTE | number;
     uint64_t random = random_of(ensemble->seed, note_id);
     size_t instrument = choose_instrument(cue, variation(random, VARY_INSTRUMENT));
     double cents = effect->set.cents * (2.0 * fraction(variation(random, VARY_PITCH)) - 1.0);
@@ -1718,39 +1723,40 @@ int akous_cue_sounds(const AkousEffects *effects, const AkousCue *cue)
     return 0;
 }
 
-static void next_effects(AkousEffects *effects, double *out_left, double *out_right)
+uint64_t akous_effect_note(const AkousEffects *effects, size_t voice)
 {
-    Ensemble *ensemble = &effects->ensemble;
-    double left = 0.0, right = 0.0;
-    for (size_t i = 0; i < ensemble->voice_count; ++i) {
-        Voice *voice = &ensemble->voices[i];
-        if (!voice->note_id)
-            continue;
-        double l, r;
-        voice_sample(ensemble, voice, &l, &r);
-        finish_instrument(voice->patch, voice->player, &l, &r);
-        left += l * voice->left;
-        right += r * voice->right;
-    }
-    ++ensemble->frame;
-    /* What ends by the next frame ends now, so that a trigger there can have its voice. */
-    for (size_t i = 0; i < ensemble->voice_count; ++i) {
-        Voice *voice = &ensemble->voices[i];
-        if (voice->note_id && !voice->releasing
-            && (double)(ensemble->frame - voice->start) >= voice->hold)
-            release_voice(ensemble, voice);
-    }
-    free_finished(ensemble);
-    *out_left = left * effects->level;
-    *out_right = right * effects->level;
+    uint64_t note_id = effects->ensemble.voices[voice].note_id;
+    return note_id ? note_id ^ EFFECT_NOTE : 0;
 }
 
-static float clamp_output(double sample, int *clamped)
+static size_t instruments_memory(const AkousInstruments *set)
 {
-    if (sample >= -1.0 && sample <= 1.0)
-        return (float)sample;
-    *clamped = 1;
-    return sample > 0.0 ? 1.0f : -1.0f;
+    size_t tables = TABLE_LEVELS * TABLE_SIZE * sizeof(double);
+    size_t bytes = set->count * sizeof(Instrument) + (set->saw_tables ? tables : 0)
+        + (set->square_tables ? tables : 0) + (set->kernel ? akous_kernel_memory() : 0);
+    for (size_t i = 0; i < set->count; ++i) {
+        const Instrument *patch = &set->instruments[i];
+        bytes += patch->oscillator_count * sizeof(Oscillator) + patch->noise_count * sizeof(Noise)
+            + patch->sample_count * sizeof(Sample) + patch->formant_count * sizeof(Formant);
+        for (size_t s = 0; s < patch->sample_count; ++s) {
+            const Sample *sample = &patch->samples[s];
+            bytes += sample->lane_count * sizeof(*sample->lanes);
+            for (size_t t = 0; t < sample->take_count; ++t)
+                bytes += sizeof(Take) + akous_take_memory(&sample->takes[t]);
+        }
+    }
+    return bytes;
+}
+
+size_t akous_cue_memory(const AkousCue *cue)
+{
+    const Room *room = &cue->room;
+    return sizeof(AkousEffect) + sizeof(AkousCue) + instruments_memory(&cue->effect->set)
+        + cue->effect->set.count * sizeof(Player)
+        + cue->sample_count * (sizeof(*cue->places) + sizeof(size_t))
+        + cue->voice_count * (room->tone_count * sizeof(Tone) + room->pink_count * sizeof(PinkState)
+                              + room->lane_count * sizeof(Lane)
+                              + room->formant_count * sizeof(*room->formants));
 }
 
 AkousLine akous_line(unsigned rate, double value)
@@ -1761,6 +1767,11 @@ AkousLine akous_line(unsigned rate, double value)
 int akous_line_over(const AkousLine *line)
 {
     return (double)line->gone >= line->length;
+}
+
+int akous_line_moves(const AkousLine *line)
+{
+    return line->from != line->to && !akous_line_over(line);
 }
 
 static double line_value(const AkousLine *line)
@@ -1782,6 +1793,41 @@ static double next_of_line(AkousLine *line)
     double value = line_value(line);
     ++line->gone;
     return value;
+}
+
+static void next_effects(AkousEffects *effects, double *out_left, double *out_right)
+{
+    Ensemble *ensemble = &effects->ensemble;
+    double left = 0.0, right = 0.0, level = next_of_line(&effects->level);
+    for (size_t i = 0; i < ensemble->voice_count; ++i) {
+        Voice *voice = &ensemble->voices[i];
+        if (!voice->note_id)
+            continue;
+        double l, r;
+        voice_sample(ensemble, voice, &l, &r);
+        finish_instrument(voice->patch, voice->player, &l, &r);
+        left += l * voice->left;
+        right += r * voice->right;
+    }
+    ++ensemble->frame;
+    /* What ends by the next frame ends now, so that a trigger there can have its voice. */
+    for (size_t i = 0; i < ensemble->voice_count; ++i) {
+        Voice *voice = &ensemble->voices[i];
+        if (voice->note_id && !voice->releasing
+            && (double)(ensemble->frame - voice->start) >= voice->hold)
+            release_voice(ensemble, voice);
+    }
+    free_finished(ensemble);
+    *out_left = left * level;
+    *out_right = right * level;
+}
+
+static float clamp_output(double sample, int *clamped)
+{
+    if (sample >= -1.0 && sample <= 1.0)
+        return (float)sample;
+    *clamped = 1;
+    return sample > 0.0 ? 1.0f : -1.0f;
 }
 
 /* Leaves a value within the limit as it is, to the bit. */
@@ -1838,6 +1884,18 @@ double akous_setting(const AkousPerformance *performance, size_t instrument, int
 {
     const Player *player = &performance->players[instrument];
     return setting == AKOUS_LEVEL ? player->level.value : player->cutoff.value;
+}
+
+void akous_effects_level(AkousEffects *effects, unsigned rate, double level)
+{
+    AkousLine line = akous_line(rate, line_value(&effects->level));
+    akous_line_go(&line, level);
+    effects->level = line;
+}
+
+int akous_effects_level_moves(const AkousEffects *effects)
+{
+    return akous_line_moves(&effects->level);
 }
 
 uint64_t akous_skipped(const AkousEffects *effects)

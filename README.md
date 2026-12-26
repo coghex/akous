@@ -5,10 +5,9 @@ to perform MIDI scores live on synthesized and sampled instruments, with
 effects mixed into the same output.
 
 **Status:** early. The library loads tracks, instruments and MIDI scores from
-files, and plays a track live through the sound card, with pause, seek and volume. A
-player in the terminal does the same for a folder of tracks. Akous also renders music and
-effects, which it can load from files too, to memory or a WAV file. Effects do not play
-live yet.
+files, and plays a track live through the sound card, with pause, seek and volume, and
+effects over it. A player in the terminal plays a folder of tracks, without effects as yet.
+Akous also renders music and effects to memory or a WAV file.
 
 The [vision](docs/vision.md) describes where it is going:
 
@@ -117,8 +116,8 @@ is skipped, and the command says how many were.
 
 ## Play a track live
 
-A program opens the system's default output and plays tracks through it. Each request
-returns at once, and `status` says where the music is:
+A program opens the system's default output, plays tracks through it and triggers effects
+over them. Each request returns at once, and `status` says where the music is:
 
 ```haskell
 import Akous
@@ -131,7 +130,11 @@ main = withAkous defaultSettings $ \akous -> do
     _ <- play akous prepared
     _ <- setMusicLevel akous 0.5
     _ <- seek akous 60
-    threadDelay 10000000
+    effect <- loadEffect "strike.toml" >>= either (fail . show) pure
+    strike <- prepareEffect akous effect >>= either (fail . show) pure
+    threadDelay 5000000
+    _ <- trigger akous strike (Placement 1 0)
+    threadDelay 5000000
     status akous >>= print
 ```
 

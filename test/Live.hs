@@ -1,9 +1,15 @@
 -- | Playing live, as a game does it. No test here opens a sound card or looks for one.
 -- Most of them are the audio thread themselves, so that they decide when it does what.
-module Live (spec, countMaterial, eventually) where
+module Live
+    ( spec, countMaterial, eventually, countFreed
+    , Tracks' (..), withTracks, prepared, draws
+    , Hooks (..), counting, countingBy
+    , Desk (..), voices, effectVoices, withDesk, withDeskOf, ask, settle, advance, bits, silent
+    , Card, cCard, cCardDestroy, cCards, cCardFault, cCardStopTime, cNoCardsOrTime, cClock, cClockMove, cClockHold
+    ) where
 
 import Akous
-import Akous.Engine (Cards, Engine, Performance, Report (..), carriedOut, createPerformance, destroyPerformance, renderEngine, report)
+import Akous.Engine (Cards, Engine, Performance, Report (..), carriedOut, createCue, createPerformance, destroyPerformance, renderEngine, report)
 import Akous.Live (Driver (..), Means (..), outputDriver, prepareWith, usualMeans, withAkousBy)
 import Akous.Request (Prepared (..))
 import Control.Concurrent
@@ -15,7 +21,7 @@ import Data.List (isInfixOf)
 import Data.Word (Word64, Word8)
 import Foreign.C.Types (CFloat (..), CInt (..), CSize (..))
 import Foreign.Concurrent (addForeignPtrFinalizer)
-import Foreign.ForeignPtr (withForeignPtr)
+import Foreign.ForeignPtr (ForeignPtr, withForeignPtr)
 import Foreign.Marshal.Array (allocaArray, peekArray)
 import Foreign.Ptr (Ptr, nullPtr)
 import GHC.Clock (getMonotonicTime)
@@ -85,6 +91,8 @@ data Hooks = Hooks
     -- ^ The first is done at the next gap between two reads of what other threads change, the
     -- second at the one after that, and so on.
     , madeCount, freedCount :: IORef Int
+    , cueing :: IORef (IO Bool)
+    -- ^ The same as the first, for the cue of an effect.
     , timedCount :: IORef Int
     -- ^ How many requests have got their time.
     }
@@ -96,7 +104,7 @@ counting = countingBy (readClock usualMeans)
 -- | With another clock.
 countingBy :: IO Word64 -> (Output -> IO Driver) -> Settings -> (Hooks -> Akous -> IO a) -> IO a
 countingBy time open settings action = do
-    hooks <- Hooks <$> newIORef (pure True) <*> newIORef (pure ()) <*> newIORef [] <*> newIORef 0 <*> newIORef 0 <*> newIORef 0
+    hooks <- Hooks <$> newIORef (pure True) <*> newIORef (pure ()) <*> newIORef [] <*> newIORef 0 <*> newIORef 0 <*> newIORef (pure True) <*> newIORef 0
     let means = Means
             { openDriver = open
             , makePerformance = \material number place -> do
@@ -105,6 +113,9 @@ countingBy time open settings action = do
                     count (madeCount hooks)
                     createPerformance material number place
             , freePerformance = \performance -> count (freedCount hooks) >> destroyPerformance performance
+            , makeCue = \made effect -> do
+                memory <- join (readIORef (cueing hooks))
+                if memory then createCue made effect else pure nullPtr
             , beforeCollecting = join (readIORef (collecting hooks))
             , readClock = time <* count (timedCount hooks)
             , betweenReads = join (atomicModifyIORef' (between hooks) (\acts -> (drop 1 acts, sequence_ (take 1 acts))))
@@ -126,15 +137,20 @@ data Desk = Desk
     -- ^ That of the sound card.
     }
 
-voices :: Int
+voices, effectVoices :: Int
 voices = 8
+effectVoices = 4
 
 withDesk :: Int -> (Desk -> IO a) -> IO a
-withDesk rate action = do
+withDesk = withDeskOf effectVoices
+
+-- | With a number of voices for effects.
+withDeskOf :: Int -> Int -> (Desk -> IO a) -> IO a
+withDeskOf forEffects rate action = do
     started <- newEmptyMVar
     card <- newIORef Nothing
     let driver = Driver rate (putMVar started) (pure ()) (readIORef card)
-    counting (const (pure driver)) (Settings Silence voices 5) $ \hooks akous -> do
+    counting (const (pure driver)) (Settings Silence voices forEffects 5) $ \hooks akous -> do
         engine <- takeMVar started
         accepted <- newIORef 0
         action (Desk akous hooks engine rate accepted card)
@@ -216,11 +232,14 @@ draws seed = mixed : draws next
 
 -- | Every kind of request, with some that would do nothing.
 kinds :: Prepared -> [Akous -> IO Accepted]
-kinds file = [(`play` file), pause, resume, stop, (`seek` 1), (`setMusicLevel` 0.5), (`seek` (0 / 0)), (`setMusicLevel` (0 / 0))]
+kinds file = [(`play` file), pause, resume, stop, (`seek` 1), (`setMusicLevel` 0.5), (`seek` (0 / 0)), (`setMusicLevel` (0 / 0)), (`setEffectsLevel` 0.5)]
 
 -- | Counts what is freed once nothing refers to it.
 countMaterial :: IORef Int -> Prepared -> IO ()
-countMaterial freed file = addForeignPtrFinalizer (preparedMaterial file) (atomicModifyIORef' freed (\n -> (n + 1, ())))
+countMaterial freed file = countFreed freed (preparedMaterial file)
+
+countFreed :: IORef Int -> ForeignPtr a -> IO ()
+countFreed freed pointer = addForeignPtrFinalizer pointer (atomicModifyIORef' freed (\n -> (n + 1, ())))
 
 spec :: Spec
 spec = around withTracks $ do
@@ -261,7 +280,7 @@ spec = around withTracks $ do
             let start voices' seed = do
                     started <- newEmptyMVar
                     withAkousBy usualMeans {openDriver = const (pure (Driver 8000 (putMVar started) (pure ()) (pure Nothing)))}
-                        (Settings Silence voices' seed) $ \akous -> do
+                        (Settings Silence voices' 16 seed) $ \akous -> do
                             engine <- takeMVar started
                             file <- prepared akous first
                             play akous file `shouldReturn` Accepted
@@ -878,13 +897,13 @@ spec = around withTracks $ do
             readIORef opened `shouldReturn` False
 
         it "leaves an Akous that refuses everything, and a stopped music" $ \Tracks' {first} -> do
-            (akous, file) <- withAkous (Settings Silence 8 1) $ \akous -> do
+            (akous, file) <- withAkous (Settings Silence 8 16 1) $ \akous -> do
                 file <- prepared akous first
                 play akous file `shouldReturn` Accepted
                 setMusicLevel akous 0.5 `shouldReturn` Accepted
                 pure (akous, file)
             forM_ (kinds file) $ \wanted -> wanted akous `shouldReturn` Refused
-            status akous `shouldReturn` Status Nothing Stopped 0 0 0.5 []
+            status akous `shouldReturn` Status Nothing Stopped 0 0 0.5 1 0 []
             Left (RenderError problem) <- prepareTrack akous first
             problem `shouldContain` "closed"
 
@@ -893,7 +912,7 @@ spec = around withTracks $ do
                 gate <- newEmptyMVar
                 result <- newEmptyMVar
                 freed <- newIORef 0
-                withAkous (Settings Silence 8 1) $ \akous -> do
+                withAkous (Settings Silence 8 16 1) $ \akous -> do
                     file <- prepared akous first
                     countMaterial freed file
                     running <- newEmptyMVar
@@ -934,7 +953,7 @@ spec = around withTracks $ do
         it "throws for a track that another Akous prepared, before anything else" $ \Tracks' {first} -> withDesk 8000 $ \desk -> do
             own <- prepared (deskAkous desk) first
             let other = (== RenderError "the track was prepared by another Akous")
-            (akous, file) <- withAkous (Settings Silence 8 1) $ \akous -> do
+            (akous, file) <- withAkous (Settings Silence 8 16 1) $ \akous -> do
                 play akous own `shouldThrow` other
                 (,) akous <$> prepared akous first
             play (deskAkous desk) file `shouldThrow` other
@@ -946,7 +965,7 @@ spec = around withTracks $ do
         it "frees everything, whatever several threads ask for and however it ends" $ \Tracks' {first, second, empty} -> do
             made <- newIORef 0
             freed <- newIORef 0
-            let round' seconds end = counting (\_ -> outputDriver False nullPtr) (Settings Silence 8 1) $ \_ akous -> do
+            let round' seconds end = counting (\_ -> outputDriver False nullPtr) (Settings Silence 8 16 1) $ \_ akous -> do
                     files <- forM [first, second, empty] $ \file -> do
                         ready <- prepared akous file
                         modifyIORef' made (+ 1)
@@ -985,7 +1004,7 @@ spec = around withTracks $ do
             put (directory </> "sine.toml") ["[[oscillator]]", "waveform = 'sine'", "[envelope]", "attack_ms = 0", "decay_ms = 0", "sustain = 1", "release_ms = 100"]
             put (directory </> "long.toml") ["score = 'long.mid'", "[channels]", "1 = { instrument = 'sine.toml', }", "[groups.hall]", "reverb = { amount = 0.5, decay_seconds = 5 }"]
             long <- loadTrack (directory </> "long.toml") >>= loaded
-            withAkous (Settings Silence 8 1) $ \akous -> do
+            withAkous (Settings Silence 8 16 1) $ \akous -> do
                 calls <- newIORef (0 :: Int)
                 share <- bracket (forkIO (forever (setMusicLevel akous 0.5 >> status akous >> modifyIORef' calls (+ 1) >> threadDelay 200))) killThread $ \_ ->
                     heldUp (void (prepared akous long))
@@ -993,7 +1012,7 @@ spec = around withTracks $ do
                 readIORef calls >>= (`shouldSatisfy` (> 3))
 
     describe "without a sound card" $ do
-        it "music keeps time with the clock, and stands still in a pause" $ \Tracks' {minute} -> counting (openDriver usualMeans) (Settings Silence 8 1) $ \_ akous -> do
+        it "music keeps time with the clock, and stands still in a pause" $ \Tracks' {minute} -> counting (openDriver usualMeans) (Settings Silence 8 16 1) $ \_ akous -> do
             file <- prepared akous minute
             start <- getMonotonicTime
             play akous file `shouldReturn` Accepted
@@ -1015,7 +1034,7 @@ spec = around withTracks $ do
             threadDelay 200000
             status akous `shouldReturn` still
 
-        it "it plays to its end by itself" $ \Tracks' {second} -> withAkous (Settings Silence 8 1) $ \akous -> do
+        it "it plays to its end by itself" $ \Tracks' {second} -> withAkous (Settings Silence 8 16 1) $ \akous -> do
             file <- prepared akous second
             play akous file `shouldReturn` Accepted
             seek akous 1 `shouldReturn` Accepted

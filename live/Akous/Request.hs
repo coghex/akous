@@ -44,6 +44,7 @@ data Request
     | Stop
     | Seek !Word64
     | SetLevel !Double
+    | SetEffectsLevel !Double
     | Neither
     -- ^ Accepted like any other, but its value was not a number.
 
@@ -57,10 +58,11 @@ seekTo rate seconds
   where
     nearest = floor (toRational seconds * fromIntegral rate + 1 / 2)
 
-levelTo :: Double -> Request
-levelTo level
+-- | To a level from 0 to 1, given which one to set.
+levelTo :: (Double -> Request) -> Double -> Request
+levelTo set level
     | isNaN level = Neither
-    | otherwise = SetLevel (max 0 (min 1 level))
+    | otherwise = set (max 0 (min 1 level))
 
 -- | The music after a request, given what it was before. The engine does the same.
 after :: Now -> Request -> Now

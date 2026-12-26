@@ -9,6 +9,7 @@
 
 /* The interpolation filter shared by every take. Null if allocation fails. */
 double *akous_kernel_create(void);
+size_t akous_kernel_memory(void);
 
 /* Where a take loops, in its own samples: start < end, and the crossfade before the
  * end is no longer than start or the loop. An end of zero is no loop. */
@@ -46,6 +47,8 @@ int akous_take_prepare(Take *take, const double *kernel, unsigned rate,
                        unsigned recorded_rate, const float *audio, size_t length,
                        Loop loop, Transposition highest);
 void akous_take_release(Take *take);
+/* How many bytes its copies of the audio take. */
+size_t akous_take_memory(const Take *take);
 
 /* A take being played. It has run out at the age, in frames, given by end, which
  * no age reaches if it loops. */

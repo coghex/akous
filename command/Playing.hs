@@ -97,7 +97,7 @@ follow akous background = go
 
 look :: Akous -> IO (Seen Unique Prepared)
 look akous = do
-    Status track music position total level problems <- status akous
+    Status track music position total level _ _ problems <- status akous
     pure (Seen (named <$> track) music position total level problems)
 
 -- | A track with the name that no other has. It is worked out at once, or it would hold the track.
