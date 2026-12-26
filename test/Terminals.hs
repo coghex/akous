@@ -178,6 +178,52 @@ spec = do
             send session "q"
             ends session ExitSuccess
 
+    it "opens the effects panel, plays effects over a track, and closes it" $ inFolder $ \folder -> do
+        putTrack folder "One" 60
+        createDirectory (folder </> "effects")
+        put (folder </> "effects" </> "tone.toml") tone
+        forM_ ["Buzz", "Strike", "Tick"] $ \title -> put (folder </> "effects" </> title ++ ".toml") ["title = '" ++ title ++ "'", "instruments = ['tone.toml']", "key = 'A3'", "hold_ms = 50"]
+        put (folder </> "effects" </> "Vent.toml") ["title = 'Vent'", "instruments = ['tone.toml']", "key = 'A3'"]
+        -- The path in the error has the same length wherever the folder is, or it could be wrapped.
+        playingIn (Just folder) "xterm-256color" (80, 24) ["."] $ \session -> do
+            sees session "› One"
+            send session "\r" >> sees session "Playing · One"
+            -- All of them are loaded, in their order.
+            send session "f" >> sees session "Effects" >> sees session "!" >> sees session "4 Vent"
+            send session "j" >> sees session "effects/Strike.toml"
+            -- The light goes on, and off again by itself.
+            send session "\r" >> sees session "●"
+            -- Only a row that changes is written again.
+            let sinceLight = snd . Bytes.breakSubstring (encoded "●") <$> written session
+            timeout 60000000 (untilM ((encoded "○" `Bytes.isInfixOf`) <$> sinceLight)) `shouldReturn` Just ()
+            send session "1" >> sees session "●"
+            send session "4" >> sees session "Vent.toml: hold_ms: is required"
+            -- The music has gone on.
+            send session " " >> sees session "Paused · One"
+            send session " " >> sees session "Playing · One"
+            send session "f" >> sees session "f Effects"
+            send session "1\rq"
+            ends session ExitSuccess
+
+    it "can be left while effects are looked for and loaded, also with the panel closed or opened again" $ inFolder $ \folder -> do
+        putTrack folder "One" 60
+        forM_ [1 .. 200 :: Int] $ \n -> put (folder </> "effect-" ++ show n ++ ".toml") ["instruments = ['tone.toml']", "key = 'A3'", "hold_ms = 50"]
+        forM_ ["f", "ff", "fffff", "f1\r"] $ \keys -> usual [folder] $ \session -> do
+            sees session "› One"
+            send session (keys ++ "q")
+            ends session ExitSuccess
+        -- All of them are there in the end, after any number of searches.
+        usual [folder] $ \session -> do
+            sees session "› One"
+            send session (concat (replicate 20 "f") ++ "f") >> sees session "1 Effect 1"
+            send session (replicate 250 'j') >> sees session "Effect 99"
+            -- It may not be ready yet. The light is off again before the next key, or it would not be
+            -- written another time.
+            let lightSeen = timeout 1000000 (untilM ((encoded "●" `Bytes.isInfixOf`) <$> written session))
+            timeout 60000000 (untilM (send session "\r" >> (== Just ()) <$> lightSeen)) `shouldReturn` Just ()
+            send session "q"
+            ends session ExitSuccess
+
     it "quits with Ctrl-C too, and takes the arrow keys" $ inFolder $ \folder -> do
         putTrack folder "One" 60 >> putTrack folder "Two" 60
         usual [folder] $ \session -> do

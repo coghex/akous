@@ -225,6 +225,40 @@ spec = do
         it "are only the folder that was given, if it cannot be listed" $ withFiles [("a.toml", plain)] $
             withLocked "music" $ fmap (map displayException) <$> listTracks "music" >>= (`shouldBe` ([], ["music: cannot be listed: " ++ locked]))
 
+    describe "the effects in a folder" $ do
+        let effect name = "title = '" ++ name ++ "'\n" ++ untitled
+            untitled = "instruments = []\n"
+            holds expected problems = fmap (map displayException) <$> listEffects "music"
+                >>= (`shouldBe` ([listed name ("music" </> path) | (name, path) <- expected], map ("music/" ++) problems))
+        it "are those at any depth, in the order of their names and then of their paths" $
+            withFiles
+                [ ("z.toml", effect "beta"), ("a/b/c/low_thud.toml", untitled), ("a/b/2.toml", effect "Beta"), ("y.toml", effect "Alpha"), ("b.toml", effect "BETA")
+                , ("wall.toml", plain), ("a/tone.toml", steadyTone), ("notes.txt", untitled) ] $
+                holds [("Alpha", "y.toml"), ("Beta", "a/b/2.toml"), ("BETA", "b.toml"), ("beta", "z.toml"), ("Low thud", "a/b/c/low_thud.toml")] []
+        it "are any files with instruments at their top level, whatever else is wrong with them" $
+            withFiles
+                [ ("number.toml", "instruments = 1\n"), ("table.toml", "[instruments]\n"), ("unknown.toml", "colour = 1\nabout = 'Bang'\n" ++ untitled), ("title-line.toml", "title = \"a\\nb\"\n" ++ untitled)
+                , ("inner.toml", "[a]\ninstruments = []\n"), ("both.toml", untitled ++ plain) ] $ do
+                (found, problems) <- listEffects "music"
+                ([(name, path) | Listed name path _ <- found], problems)
+                    `shouldBe` ([("Both", "music/both.toml"), ("Number", "music/number.toml"), ("Table", "music/table.toml"), ("Title line", "music/title-line.toml"), ("Unknown", "music/unknown.toml")], [])
+        it "follow the rules for hidden files and links, and give their problems in the order of the paths" $
+            withFiles [("a/x.toml", untitled), (".hidden.toml", untitled), (".git/a.toml", untitled), ("b/bad.toml", "= ="), ("a/z.toml", "a = 1\na = 2\n")] $ do
+                createFileLink "a/x.toml" "music/link.toml"
+                createDirectoryLink "a" "music/folder"
+                createFileLink "away.toml" "music/c.toml"
+                callProcess "mkfifo" ["music/pipe.toml"]
+                holds [("Link", "link.toml"), ("X", "a/x.toml")]
+                    ["a/z.toml: line 2: a is defined more than once", "b/bad.toml: line 1: parse error: unexpected '='", "c.toml: cannot be read: " ++ nowhere]
+        it "are none in a folder without any, and in none" $ withFiles [("a.toml", plain)] $ do
+            holds [] []
+            fmap (map displayException) <$> listEffects "nothing" >>= (`shouldBe` ([], ["nothing: cannot be listed: " ++ nowhere]))
+            fmap (map displayException) <$> listEffects "music/a.toml" >>= (`shouldBe` ([], ["music/a.toml: is not a folder"]))
+        it "are the six of the portfolio" $ do
+            (found, problems) <- listEffects "portfolio"
+            ([(name, path) | Listed name path _ <- found], problems)
+                `shouldBe` ([(name, "portfolio/effects/" ++ path ++ ".toml") | (name, path) <- [("Buzz", "buzz"), ("Signal", "signal"), ("Strike", "strike"), ("Thud", "thud"), ("Tick", "tick"), ("Vent", "vent")]], [])
+
     it "finds the portfolio piece" $ do
         (entries, problems) <- listTracks "portfolio"
         ([Track track {listedAbout = Nothing} | Track track <- entries], length entries, problems)

@@ -28,6 +28,7 @@ import qualified Mono
 import Mono (seat)
 import qualified Overlaid
 import qualified Places
+import qualified Panels
 import qualified Players
 import qualified Portfolio
 import qualified Ranges
@@ -314,6 +315,7 @@ main = hspec $ do
 
     describe "the portfolio" Portfolio.spec
     describe "what the player does" Players.spec
+    describe "the player's effects panel" Panels.spec
     describe "the player's screen" Screens.spec
     describe "loading for the player" Loadings.spec
     describe "akous play" Terminals.spec
