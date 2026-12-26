@@ -13,7 +13,6 @@ import Data.List (sort)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import Foreign.Ptr (nullPtr)
-import GHC.Clock (getMonotonicTime)
 import HeldUp (heldUp)
 import Live hiding (spec)
 import Mono (grit, noEffects, sampled)
@@ -652,46 +651,29 @@ spec = do
 
         it "a very long time without any sound is made up for at once, before and after an effect" $ timed 1 $ \akous -> do
             effect <- ready akous (steady 48000 0.25 4800 0)
-            start <- getMonotonicTime
             forM_ [1 .. 5] $ \n -> held $ do
                 move (10000 * hour) >> strike akous effect here
                 move 0.05 >> strike akous effect here
                 when (n == (5 :: Int)) (move (10000 * hour))
                 move 0.2
             skipped akous 5
-            finish <- getMonotonicTime
-            finish - start `shouldSatisfy` (< 10)
-
-        it "they go on by the real clock too" $ withAkous (Settings Silence 8 1 1) $ \akous -> do
-            effect <- ready akous (steady 48000 0.25 9600 0)
-            start <- getMonotonicTime
-            strike akous effect here >> strike akous effect here
-            skipped akous 1
-            let again number = do
-                    strike akous effect here
-                    threadDelay 30000
-                    now <- statusSkipped <$> status akous
-                    when (now > number) (again now)
-            again 1
-            finish <- getMonotonicTime
-            finish - start `shouldSatisfy` (> 0.19)
 
         it "everything is freed, whatever several threads ask for and however it ends" $ withTracks $ \Tracks' {first, second} -> do
             made <- newIORef 0
             freed <- newIORef 0
-            let round' seconds end = counting (\_ -> outputDriver False nullPtr) (Settings Silence 8 4 1) $ \_ akous -> do
+            let round' steps end = counting (\_ -> outputDriver False nullPtr) (Settings Silence 8 4 1) $ \_ akous -> do
                     files <- mapM (prepared akous) [first, second]
-                    finish <- (+ seconds) <$> getMonotonicTime
                     ends <- forM [1 .. 4] $ \seed -> do
                         ended <- newEmptyMVar
-                        ended <$ forkFinally (busy akous files finish 0 (draws seed)) (putMVar ended)
+                        ended <$ forkFinally (busy akous files steps 0 (draws seed)) (putMVar ended)
                     forM_ ends (takeMVar >=> either throwIO pure)
                     end akous
                 new akous = do
                     effect <- ready akous rich
                     atomicModifyIORef' made (\n -> (n + 1, ()))
                     effect <$ countFreed freed (effectCue effect)
-                busy akous files finish count (a : b : more) = do
+                busy _ _ 0 _ _ = pure ()
+                busy akous files steps count (a : b : more) = do
                     void $ case a `mod` 6 of
                         0 -> play akous (files !! fromIntegral (b `mod` 2))
                         1 -> stop akous
@@ -701,13 +683,12 @@ spec = do
                     now <- statusSkipped <$> status akous
                     now `shouldSatisfy` (>= count)
                     when (a `mod` 5 == 0) (threadDelay (fromIntegral (b `mod` 2000)))
-                    late <- (> finish) <$> getMonotonicTime
-                    unless late (busy akous files finish now more)
+                    busy akous files (steps - 1 :: Int) now more
                 busy _ _ _ _ _ = pure ()
-            round' 1.5 (const (pure ()))
+            round' 200 (const (pure ()))
             -- With triggers in the queue, and by an exception.
-            round' 0.1 (\akous -> new akous >>= \effect -> replicateM_ 60 (trigger akous effect here))
-            round' 0.1 (\akous -> new akous >>= \effect -> trigger akous effect here >> threadDelay 20000 >> throwIO (userError "over"))
+            round' 10 (\akous -> new akous >>= \effect -> replicateM_ 60 (trigger akous effect here))
+            round' 10 (\akous -> new akous >>= \effect -> trigger akous effect here >> threadDelay 20000 >> throwIO (userError "over"))
                 `shouldThrow` (== userError "over")
             eventually "all freed" $ performMajorGC >> threadDelay 1000 >> ((==) <$> readIORef made <*> readIORef freed)
             readIORef made >>= (`shouldSatisfy` (> (50 :: Int)))

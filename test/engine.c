@@ -1004,7 +1004,8 @@ static void check_strikers(void)
 typedef struct {
     AkousEngine *engine;
     atomic_int over;
-    size_t seen, missing;
+    atomic_size_t seen;
+    size_t missing;
 } Watcher;
 
 static void *watch_effects(void *argument)
@@ -1018,7 +1019,7 @@ static void *watch_effects(void *argument)
             continue;
         for (size_t i = 0; i < count; ++i)
             found += playing[i] == last;
-        ++watcher->seen;
+        atomic_fetch_add(&watcher->seen, 1);
         watcher->missing += !found;
     }
     return NULL;
@@ -1030,18 +1031,20 @@ static void check_watcher(void)
     add_effect(rig, 0, (Sound){.value = 0.02, .mono = 1, .key = 60, .hold = 1e9});
     Watcher watcher = {.engine = rig->engine};
     atomic_init(&watcher.over, 0);
+    atomic_init(&watcher.seen, 0);
     pthread_t thread;
     if (pthread_create(&thread, NULL, watch_effects, &watcher))
         abort();
     AkousCall call = {rig->effects[0].cue, 1, 0, 0};
     float output[2 * 300];
-    for (int i = 0; i < 60000; ++i) {
+    /* However late the other thread starts. */
+    for (int i = 0; i < 60000 || atomic_load(&watcher.seen) < 1000; ++i) {
         akous_engine_trigger(rig->engine, &call);
         akous_engine_render(rig->engine, 300, output);
     }
     atomic_store(&watcher.over, 1);
     pthread_join(thread, NULL);
-    EXPECT(watcher.seen > 100 && !watcher.missing, "%zu of %zu were not seen", watcher.missing, watcher.seen);
+    EXPECT(!watcher.missing, "%zu of %zu were not seen", watcher.missing, atomic_load(&watcher.seen));
     EXPECT(!akous_skipped(rig->voices), "some are skipped");
     end_rig(rig);
 }
