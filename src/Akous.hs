@@ -77,6 +77,7 @@ module Akous
     ) where
 
 import Akous.Audio (Audio (..), audioPeak, audioSamples, foldPieces, writeWav)
+import Akous.Cues (withCues)
 import Akous.Engine (Material, Performance, createPerformance, destroyPerformance)
 import Akous.Fault (Fault (..), framesIn, validTime, within)
 import Akous.Instrument
@@ -343,21 +344,19 @@ render settings music effects blocks =
             withForeignPtr material (renderAudio frames) `finally` finalizeForeignPtr material
   where
     renderAudio frames material =
-        created (cEffects (noiseSeed settings) (fromIntegral (effectVoiceCount settings)) (realToFrac (effectsLevel effects)))
-            cEffectsDestroy $ \voices ->
-        withEach (withCue voices) (effectsList effects) $ \cues ->
-        created (createPerformance material (voiceCount settings) 0) destroyPerformance $ \performance -> do
+        withCues withEffect makeVoices cEffectsDestroy (\voices -> allocated . cCue voices) cCueDestroy (effectsList effects) $ \voices cues ->
+        bracket (allocated (createPerformance material (voiceCount settings) 0)) destroyPerformance $ \performance -> do
             cResume performance
             buffer <- mallocForeignPtrArray (2 * frames)
             let start = Progress 0 (zip [1 ..] (effectTriggers effects)) False
             Progress _ _ clamped <- withForeignPtr buffer $ \samples ->
                 foldM (renderBlock performance voices (Boxed.fromList cues) samples) start blocks
             Rendering (Audio (sampleRate settings) frames buffer) clamped <$> cSkipped voices
-    withCue voices effect act = do
+    makeVoices = allocated $
+        cEffects (noiseSeed settings) (fromIntegral (effectVoiceCount settings)) (realToFrac (effectsLevel effects))
+    withEffect effect act = do
         core <- newEffect (sampleRate settings) effect
-        (withForeignPtr core $ \prepared -> created (cCue voices prepared) cCueDestroy act)
-            `finally` finalizeForeignPtr core
-    created create = bracket (allocated create)
+        withForeignPtr core act `finally` finalizeForeignPtr core
 
 -- How far a rendering has come: its next frame, the triggers to come with their numbers, and
 -- whether any of the output was clamped.
@@ -375,13 +374,6 @@ renderBlock performance voices cues samples (Progress frame triggers clamped) fr
         cTrigger voices (cues Boxed.! (effect - 1)) number (realToFrac level) (realToFrac pan)
     now <- cRender performance voices (fromIntegral untilNext) (samples `advancePtr` (2 * frame))
     renderBlock performance voices cues samples (Progress (frame + untilNext) later (clamped || now /= 0)) (frames - untilNext)
-
--- Hold one resource for each member of a list while something runs.
-withEach :: (a -> (b -> IO r) -> IO r) -> [a] -> ([b] -> IO r) -> IO r
-withEach with = go []
-  where
-    go held [] act = act (reverse held)
-    go held (next : rest) act = with next $ \one -> go (one : held) rest act
 
 -- | Prepare a track to be played by an 'Akous', at the rate of its output. This does the slow
 -- work, so that 'play' does not have to, and no other call waits for it. The track is held

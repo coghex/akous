@@ -503,16 +503,21 @@ void akous_place(AkousInstruments *set, size_t instrument, double level, double 
     balance(level, pan, &patch->place[0], &patch->place[1]);
 }
 
-/* The pitch at an increment, with the most harmonics that stay below half the rate. */
-static Pitch pitch_at(const double *tables, double increment)
+/* The pitch of an oscillator on a key, which can lie beyond both ends of the keyboard, and
+ * some cents from there, with the most harmonics that stay below half the rate. Every
+ * pitch is worked out here, so that equal ones are equal to the bit. */
+static Pitch pitch_on(const Oscillator *oscillator, unsigned rate, int key, double cents)
 {
+    double frequency = 440.0 * exp2(((double)key - 69.0) / 12.0
+                          + (oscillator->detune + cents) / 1200.0 + 3.0 - log2(oscillator->footage));
+    double increment = frequency / rate;
     Pitch pitch = {increment, NULL};
-    if (increment >= 0.5 || !tables)
+    if (increment >= 0.5 || !oscillator->tables)
         return pitch;
     unsigned table = 0;
     while (table + 1 < TABLE_LEVELS && increment * (1u << (table + 1)) < 0.5)
         ++table;
-    pitch.table = tables + table * TABLE_SIZE;
+    pitch.table = oscillator->tables + table * TABLE_SIZE;
     return pitch;
 }
 
@@ -534,11 +539,8 @@ int akous_oscillator(AkousInstruments *set, size_t instrument, size_t index,
             return 0;
         oscillator->tables = *bank;
     }
-    for (unsigned key = 0; key < KEY_COUNT; ++key) {
-        double frequency = 440.0 * exp2(((double)key - 69.0) / 12.0
-                              + detune / 1200.0 + 3.0 - log2(footage));
-        oscillator->pitches[key] = pitch_at(oscillator->tables, frequency / set->rate);
-    }
+    for (int key = 0; key < KEY_COUNT; ++key)
+        oscillator->pitches[key] = pitch_on(oscillator, set->rate, key, 0.0);
     return 1;
 }
 
@@ -957,15 +959,16 @@ static void start_lanes(Voice *voice, const Sample *sample, size_t turn, const N
 }
 
 /* The pitch of an oscillator in a note. What moves it chooses the table again, so that
- * it aliases no more than any other note there. The cents are added up first, so that one
- * moved by whole semitones is exactly at the pitch of another key. */
+ * it aliases no more than any other note there. Whole semitones of the cents move the key,
+ * and the remainder is exact, so one moved by whole semitones alone is exactly at the pitch
+ * of another key. */
 static Pitch pitch_of(const Oscillator *oscillator, const Note *note)
 {
     if (note->cents == 0.0)
         return oscillator->pitches[note->key];
-    double cents = 100.0 * ((double)note->key - 69.0) + (oscillator->detune + note->cents);
-    double frequency = 440.0 * exp2(cents / 1200.0 + 3.0 - log2(oscillator->footage));
-    return pitch_at(oscillator->tables, frequency / note->set->rate);
+    double rest = fmod(note->cents, 100.0);
+    int semitones = (int)((note->cents - rest) / 100.0);
+    return pitch_on(oscillator, note->set->rate, (int)note->key + semitones, rest);
 }
 
 static void start_voice(Ensemble *ensemble, Voice *voice, const Note *note)

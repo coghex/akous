@@ -2,7 +2,10 @@
 module Effects (spec) where
 
 import Akous hiding (play)
+import Akous.Cues (withCues)
+import Control.Exception (bracket, throwIO, try)
 import Control.Monad (forM, forM_, when)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (nub, sort)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
@@ -12,6 +15,7 @@ import Foreign.Ptr (nullPtr)
 import GHC.Float (castFloatToWord32, float2Double)
 import Mono (blocksOf, constant, grit, mono, near, noEffects, pairs, perform, sampled, settings)
 import Strikes (effectOf)
+import System.IO.Error (ioeGetErrorString)
 import Test.Hspec hiding (before)
 import Unchanged
 
@@ -154,11 +158,12 @@ spec = do
 
         -- For each seed, a variation whose first trigger moves by exactly so many semitones.
         it "play exactly what another key does when they make whole semitones" $
-            forM_ [ (0, -1, 189.27105684233507), (0, -3, 567.81317052700524), (0, -5, 946.35528421167533), (1, 1, 380.48818874048607), (3, -7, 756.26536859661724)
-                  , (3, -11, 1188.4170077946842), (12, 5, 608.09738877265613), (12, 7, 851.33634428171865), (19, 11, 1131.1912436900791) ] $ \(seed, semitones, cents) ->
-                -- At 7040 Hz the A of key 105 is at half the rate, and those below it at the limits of the tables.
-                forM_ [(rate, wanted) | rate <- [48000, 7040], wanted <- [21, 45, 57, 69, 76, 81, 93, 104, 105, 116]] $ \(rate, wanted) -> do
+            forM_ [(0, -1, 189.27105684233507), (3, -11, 1188.4170077946842), (12, 7, 851.33634428171865)] $ \(seed, semitones, cents) ->
+                -- At 7040 Hz the A of key 105 is at half the rate, and those below it at the limits
+                -- of the tables. So are others at 14080 Hz, with a detuning of 13 semitones.
+                forM_ [(rate, wanted) | rate <- [48000, 7040, 14080], wanted <- [21, 44, 45, 57, 69, 81, 93, 105, 116]] $ \(rate, wanted) -> do
                     let patches = [bare {oscillators = [Oscillator shape 8 0 0.7 0]} | shape <- [Sine, Saw, Square]]
+                            ++ [bare {oscillators = [Oscillator Saw footage detune 0.7 0]} | (footage, detune) <- [(1, 1300), (1, -1300), (4, -1234.5), (16 / 3, 33.3), (8, 0.07)]]
                             ++ [following (sampled [0] [grit own 300]) | own <- [24000, 44100, 7040]]
                         following patch = patch {instrumentSamples = [s {sampleKey = 69, sampleFollowsPitch = True, sampleKeys = (0, 127)} | s <- instrumentSamples patch]}
                     forM_ patches $ \patch -> do
@@ -167,12 +172,14 @@ spec = do
                         moved <- run (effect (wanted - semitones)) {effectPitchVariationCents = cents}
                         unmoved <- run (effect wanted)
                         moved `same` unmoved
-                    -- With a detuning the last bit may differ.
-                    let detuned = bare {oscillators = [Oscillator Saw 4 (-1234.5) 0.7 0]}
-                        run it' = fst <$> play (settings rate) {noiseSeed = seed} [it'] [at 0 1] 400
-                    moved <- run (effectOf detuned (wanted - semitones) 127 (held rate 400)) {effectPitchVariationCents = cents}
-                    unmoved <- run (effectOf detuned wanted 127 (held rate 400))
-                    moved `near` unmoved
+
+        it "go on beyond both ends of the keyboard" $
+            forM_ [(19, 1131.1912436900791, 127, 126, 4), (3, 1188.4170077946842, 0, 1, 16)] $ \(seed, cents, key, other, footage) -> do
+                -- Eleven semitones beyond the last key are one short of an octave.
+                let run it' = fst <$> play (settings 48000) {noiseSeed = seed} [it'] [at 0 1] 2000
+                    saw feet = bare {oscillators = [Oscillator Saw feet 0 0.7 0]}
+                moved <- run (effectOf (saw 8) key 127 (held 48000 2000)) {effectPitchVariationCents = cents}
+                run (effectOf (saw footage) other 127 (held 48000 2000)) >>= (moved `near`)
 
         it "end a recording on the exact frame when cents and semitones make an octave" $ do
             -- The key is 13 semitones up, and the first trigger 100 cents down.
@@ -458,6 +465,32 @@ spec = do
             (split, others) <- run (blocksOf size 9000)
             others `shouldBe` skipped
             split `same` whole
+
+    describe "are freed only after the voices that may play them" $ do
+        -- What is made and freed in turn, for three effects, where one step may fail.
+        let steps failing = do
+                done <- newIORef []
+                let step name = do
+                        when (name == failing) $ throwIO (userError name)
+                        name <$ modifyIORef' done (name :)
+                    hold name act = bracket (step ("effect " ++ name)) (const (() <$ step ("free effect " ++ name))) (const (act name))
+                result <- try $ withCues hold (step "voices") (const (() <$ step "free voices"))
+                    (\_ name -> name <$ step ("cue " ++ name)) (\name -> () <$ step ("free cue " ++ name))
+                    ["1", "2", "3"] (\_ cues -> cues <$ step "play")
+                (,) (either (\failed -> Left (ioeGetErrorString failed)) Right result) . reverse <$> readIORef done
+            effects = map ("effect " ++)
+            freed made = map ("free effect " ++) (reverse made)
+            every = ["1", "2", "3"]
+        it "when all goes well" $
+            steps "" >>= (`shouldBe` (Right every, effects every ++ ["voices", "cue 1", "cue 2", "cue 3", "play", "free voices", "free cue 1", "free cue 2", "free cue 3"] ++ freed every))
+        it "when the playing fails" $
+            steps "play" >>= (`shouldBe` (Left "play", effects every ++ ["voices", "cue 1", "cue 2", "cue 3", "free voices", "free cue 1", "free cue 2", "free cue 3"] ++ freed every))
+        it "when a cue cannot be made" $
+            steps "cue 3" >>= (`shouldBe` (Left "cue 3", effects every ++ ["voices", "cue 1", "cue 2", "free voices", "free cue 1", "free cue 2"] ++ freed every))
+        it "when there are no voices" $
+            steps "voices" >>= (`shouldBe` (Left "voices", effects every ++ freed every))
+        it "when an effect cannot be prepared" $
+            steps "effect 2" >>= (`shouldBe` (Left "effect 2", ["effect 1", "free effect 1"]))
 
     it "add nothing to the music but themselves, and are not changed by it" $ do
         let patch = bare {oscillators = [Oscillator Saw 8 0 0.2 0], noises = [Noise White 0.05]}

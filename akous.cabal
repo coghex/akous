@@ -39,7 +39,7 @@ library files
 library live
     import: language
     hs-source-dirs: live
-    exposed-modules: Akous.Engine, Akous.Live, Akous.RenderError, Akous.Request
+    exposed-modules: Akous.Cues, Akous.Engine, Akous.Live, Akous.RenderError, Akous.Request
     build-depends: base >=4.22 && <4.23, containers
     c-sources: cbits/akous_core.c, cbits/akous_engine.c, cbits/akous_formant.c, cbits/akous_mix.c, cbits/akous_output.c, cbits/akous_sample.c, cbits/akous_setting.c
     include-dirs: cbits
