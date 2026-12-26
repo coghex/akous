@@ -49,7 +49,7 @@ drawn width height player = vBox $
 
 -- | The effects on the left and the details of the highlighted one on the right, in these widths.
 effectsPanel :: Ord name => Player name effect prepared -> (Int, Int) -> Widget Name
-effectsPanel player (left, right) = case effects player of
+effectsPanel player (left, right) = case shownEffects player of
     Nothing -> message (left + right) "Looking for effects…"
     Just [] -> message (left + right) ("No effects found in " ++ clean (folder player))
     Just found -> hBox

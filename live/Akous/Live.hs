@@ -19,6 +19,7 @@ module Akous.Live
     , seek
     , setMusicLevel
     , PreparedEffect (..)
+    , whileHeld
     , prepareEffectWith
     , triggerAt
     , setEffectsLevel
@@ -52,7 +53,9 @@ import Data.Word (Word64)
 import Foreign.Concurrent (newForeignPtr)
 import Foreign.ForeignPtr (ForeignPtr, finalizeForeignPtr, touchForeignPtr, withForeignPtr)
 import Foreign.Ptr (Ptr, nullPtr)
+import System.IO (fixIO)
 import System.Mem (performMajorGC)
+import System.Mem.Weak (deRefWeak)
 import System.Timeout (timeout)
 
 -- | Where the sound goes.
@@ -447,7 +450,17 @@ data PreparedEffect = PreparedEffect
     { effectBy :: !Unique
     , effectCue :: !(ForeignPtr Cue)
     -- ^ With it goes the effect itself.
+    , effectSelf :: !(IORef PreparedEffect)
+    -- ^ For 'whileHeld'. It has an identity of its own, which the rest may lose when it is
+    -- unpacked.
     }
+
+-- | A way to get an effect again for as long as something else holds it, as the 'Akous.Akous'
+-- does while a trigger of it waits or sounds. This itself does not hold it.
+whileHeld :: PreparedEffect -> IO (IO (Maybe PreparedEffect))
+whileHeld effect = do
+    weak <- mkWeakIORef (effectSelf effect) (pure ())
+    pure (deRefWeak weak >>= traverse readIORef)
 
 -- | Trigger an effect at a level and a pan, which are limited to their ranges.
 triggerAt :: Akous -> PreparedEffect -> Double -> Double -> IO Accepted
@@ -500,10 +513,11 @@ prepareEffectWith akous prepare = whileOpen akous (finalizeForeignPtr . effectCu
         when (cue == nullPtr) $ finalizeForeignPtr effect >> allocationError
         size <- cueMemory cue
         changeMemory (\held since -> Memory (held + size) (since + size))
-        PreparedEffect (identity akous) <$> newForeignPtr cue (do
+        pointer <- newForeignPtr cue (do
             destroyCue cue
             finalizeForeignPtr effect
             changeMemory (\held since -> Memory (held - size) since))
+        fixIO (fmap (PreparedEffect (identity akous) pointer) . newIORef)
     -- An effect that is still there after the Akous must not hold the rest of that.
     !memory = akousMemory akous
     changeMemory change = atomicModifyIORef' memory (\(Memory held since) -> (change held since, ()))

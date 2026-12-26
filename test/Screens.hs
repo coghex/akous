@@ -58,7 +58,7 @@ sample = (press [Open, Down] (player songs))
 -- error and one that is not ready.
 sampled :: Player Int Int Int
 sampled = (withEffects ["Buzz", "Signal", "Strike", "Thud"] sample)
-    { versions = Map.fromList [(effectAt "Buzz", Version (Just 2) 1), (effectAt "Signal", Version Nothing 2), (effectAt "Strike", Broken "strike.toml: key: is required")]
+    { versions = Map.fromList [(effectAt "Buzz", Version "Buzz" (Just 2) 1), (effectAt "Signal", Version "Signal" Nothing 2), (effectAt "Strike", Broken "strike.toml: key: is required")]
     , lights = Map.fromList [(effectAt "Buzz", Nothing)] }
 
 effectAt :: String -> FilePath
@@ -242,6 +242,11 @@ spec = do
         let says state = trimmed (drop 33 (rowsOf (80, 24) state !! 11))
         says (withEffects [] sample) `shouldBe` "No effects found in music                     │"
         says (press [EffectsKey] sample) `shouldBe` "Looking for effects…                          │"
+
+    it "names each effect after the version that plays" $ do
+        let known = (withEffects ["Ash", "Buzz", "Strike"] sample) {versions = Map.fromList [(effectAt "Ash", Version "Earlier" Nothing 1), (effectAt "Buzz", Broken "is broken")]}
+            panelRows = [take 22 (drop 33 line) | line <- drop 11 (rowsOf (80, 24) known)]
+        [name | line <- take 3 panelRows, name <- take 1 [name | name <- ["Earlier", "Ash", "Buzz", "Strike"], name `isInfixOf` line]] `shouldBe` ["Earlier", "Buzz", "Strike"]
 
     it "marks the half of the panel that is in use, and has a colour for each light" $ do
         let looks keys' column = [(char, Vty.attrForeColor look, Vty.attrStyle look) | r <- shot (80, 24) (press keys' sampled), (char, look) <- take 1 (drop column r), char `elem` "›●○!·"]

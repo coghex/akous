@@ -32,7 +32,6 @@ import Data.Foldable (toList)
 import Data.IORef
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
-import GHC.Fingerprint (fingerprint0)
 import Player
 import Test.Hspec hiding (before)
 import TrackList (Entry (..), Listed (..))
@@ -857,7 +856,7 @@ spec = do
                         when underWay (if good == 0 then fails stage "broken" else roll 4 >>= void . ready stage "X" . fromIntegral)
                 writeIORef (meanwhile stage) world
                 press stage [EffectsKey]
-                happens stage (Found 1 ([Listed "Strike" "music/strike.toml" Nothing], [])) >> happens stage (Tried 1 "music/strike.toml" (Version Nothing (fingerprint0, 7)))
+                happens stage (Found 1 ([Listed "Strike" "music/strike.toml" Nothing], [])) >> happens stage (Tried 1 "music/strike.toml" (Version "Strike" Nothing 7))
                 press stage [EffectsKey, Repeat]
                 replicateM_ 120 $ roll 10 >>= \what -> case what of
                     0 -> end

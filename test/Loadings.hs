@@ -3,24 +3,27 @@ module Loadings (spec) where
 
 import Akous
 import Control.Concurrent
-import Control.Exception (finally)
+import Control.Exception (AsyncException (ThreadKilled), finally, throwIO, try)
 import Control.Monad
 import Data.IORef
 import qualified Graphics.Vty as Vty
-import Player (Event (..), Key (..), Known (..), Player (..), Seen (..), Version (..), begin)
+import Player (Event (..), Key (..), Known (..), Player (..), Seen (..), Version (..), begin, statusLine)
 import Playing
 import Akous.Live (PreparedEffect (..))
-import Live (countFreed, countMaterial, eventually, withDesk, Desk (..), advance)
+import Live (countFreed, countMaterial, eventually, withDesk, withDeskOf, Desk (..), advance)
 import Strikes (effectOf)
 import Mono (sampled)
-import Data.List (nub)
+import Data.List (isPrefixOf, nub)
 import qualified Data.Map.Strict as Map
 import qualified Data.ByteString as Bytes
+import Data.Unique (Unique)
 import qualified Data.Vector.Storable as Vector
+import Data.Word (Word64)
 import Foreign.Concurrent (newForeignPtr)
 import Foreign.Marshal.Alloc (free)
 import Foreign.Marshal.Array (newArray)
-import GHC.Fingerprint (fingerprint0, fingerprintString)
+import GHC.Fingerprint (fingerprint0)
+import System.Directory
 import SampleFiles (pcm16, wav)
 import Scores (endAt, midi, track)
 import System.Mem (performMajorGC)
@@ -29,6 +32,21 @@ import Temporary (inTemporaryDirectory)
 import Test.Hspec
 import TrackList (Entry (..), Listed (..))
 import Tracks (put, putBytes, tone)
+
+-- See 'playedIn'.
+data Folder' = Folder'
+    { opened' :: IO ()
+    , openedFor :: Int -> IO ()
+    , plays :: [Key] -> IO (Bool, Word64)
+    , remain :: Int -> IO ()
+    , passes :: Int -> IO ()
+    , state :: IO (Player Unique PreparedEffect Prepared)
+    }
+
+-- | To be used after '>>'.
+returns :: (HasCallStack, Eq a, Show a) => IO a -> a -> Expectation
+returns = shouldReturn
+infixl 2 `returns`
 
 spec :: Spec
 spec = do
@@ -134,7 +152,8 @@ spec = do
             -- All that a search tells.
             search akous place number = do
                 told <- newIORef []
-                findEffects akous place number (\event -> modifyIORef told (event :))
+                remembered <- newMVar Map.empty
+                findEffects akous remembered place number (\event -> modifyIORef told (event :))
                 reverse <$> readIORef told
             silently = withAkous defaultSettings {settingsOutput = Silence}
         it "are looked for, and then loaded one after the other, whatever is wrong with some" $ inTemporaryDirectory $ \directory -> do
@@ -156,9 +175,9 @@ spec = do
                         [(number, name, either id (const "ready") result) | Tried number name version <- loaded, let result = outcome version]
                             `shouldBe` [ (7, path "a", "ready"), (7, path "b", "ready"), (7, path "c", path "c" ++ ": colour: is not a known field")
                                        , (7, path "d", path "d" ++ ": cannot be played: cutoffHz (Nyquist)") ]
-                        [limit | Tried _ _ (Version limit _) <- loaded] `shouldBe` [Nothing, Just 3]
+                        [(title, limit) | Tried _ _ (Version title limit _) <- loaded] `shouldBe` [("A", Nothing), ("Buzz", Just 3)]
                         length loaded `shouldBe` 4
-                        forM_ [effect | Tried _ _ (Version _ (_, effect)) <- loaded] $ \effect -> trigger akous effect (Placement 1 0) `shouldReturn` Accepted
+                        forM_ [effect | Tried _ _ (Version _ _ effect) <- loaded] $ \effect -> trigger akous effect (Placement 1 0) `shouldReturn` Accepted
                     _ -> expectationFailure "Nothing found"
         it "are none where there are none" $ inTemporaryDirectory $ \directory -> silently $ \akous -> do
             [Found 1 (found, problems)] <- search akous directory 1
@@ -186,7 +205,7 @@ spec = do
             happens (Pressed EffectsKey)
             readIORef asked `shouldReturn` [1]
             happens (Found 1 ([Listed "Buzz" "music/buzz.toml" Nothing], []))
-            happens (Tried 1 "music/buzz.toml" (Version Nothing (fingerprint0, made)))
+            happens (Tried 1 "music/buzz.toml" (Version "Buzz" Nothing made))
             whole <- heard [Enter]
             whole `shouldSatisfy` (> 0.1)
             forM_ [(5 :: Int, 0.75 :: Double), (5, 0.5), (10, 0)] $ \(steps, share) -> do
@@ -198,7 +217,7 @@ spec = do
             put (directory </> "tone.toml") tone
             put (directory </> "a.toml") ["instruments = ['tone.toml']", "key = 'A3'", "hold_ms = 60000", "limit = 1"]
             silently $ \akous -> do
-                [_, Tried _ _ (Version _ (_, effect))] <- search akous directory 1
+                [_, Tried _ _ (Version _ _ effect)] <- search akous directory 1
                 start <- look akous
                 seenSkipped start `shouldBe` 0
                 replicateM_ 3 (trigger akous effect (Placement 1 0))
@@ -214,36 +233,42 @@ spec = do
             player <- newIORef (begin "music" ([], []))
             let happens event = readIORef player >>= \now -> follow akous (Background (const (pure ())) (const (pure ()))) now event >>= writeIORef player . fst
                 quiet = effectOf (sampled [0] [Recording 48000 (Vector.replicate 100 0.1)]) 69 127 1
-                again number contents = do
+                again number = do
                     mapM_ (happens . Pressed) [EffectsKey, EffectsKey]
                     happens (Found number ([Listed "Buzz" "buzz.toml" Nothing], []))
                     Right made <- prepareEffect akous quiet
                     countFreed freed (effectCue made)
-                    happens (Tried number "buzz.toml" (Version Nothing (fingerprintString contents, made)))
+                    happens (Tried number "buzz.toml" (Version "Buzz" Nothing made))
                     -- And one that comes too late.
                     Right late <- prepareEffect akous quiet
                     countFreed freed (effectCue late)
-                    happens (Tried (number - 1) "buzz.toml" (Version Nothing (fingerprintString contents, late)))
+                    happens (Tried (number - 1) "buzz.toml" (Version "Buzz" Nothing late))
             happens (Pressed EffectsKey)
-            forM_ [2 .. 6] (\number -> again number (show number))
+            forM_ [2 .. 6] again
             eventually "freed" (performMajorGC >> threadDelay 1000 >> (== 9) <$> readIORef freed)
-            -- Those that are the same as the one before are not even needed.
-            forM_ [7 .. 9] (`again` "6")
-            eventually "freed" (performMajorGC >> threadDelay 1000 >> (== 15) <$> readIORef freed)
             happens (Pressed Enter)
             seenSkipped . seen <$> readIORef player `shouldReturn` 0
-            readIORef freed `shouldReturn` (15 :: Int)
+            readIORef freed `shouldReturn` (9 :: Int)
 
-        -- The player with a folder, whose panel is opened, or opened again, until all are loaded.
-        -- Then keys are pressed, and what follows gives what is heard at once and all that was
-        -- skipped so far.
-        let playedIn directory action = withDesk 8000 $ \desk -> do
+        -- The player with a folder. 'opened' opens the panel, also again, until all are loaded or the
+        -- search is given up after some events. 'plays' presses keys, and gives whether something is
+        -- heard at once and how many were skipped so far.
+        let playedIn directory action = withDeskOf 16 8000 $ \desk -> do
                 let akous = deskAkous desk
                 player <- newIORef (begin directory ([], []))
                 told <- newIORef []
-                let background = Background (const (pure ())) (\number -> findEffects akous directory number (\event -> modifyIORef told (event :)))
-                    happens event = readIORef player >>= \now -> follow akous background now event >>= writeIORef player . fst
-                    opened' = do
+                remembered <- newMVar Map.empty
+                left <- newIORef maxBound
+                [given, freed] <- replicateM 2 (newIORef 0)
+                let background = Background (const (pure ())) $ \number -> void $ try @AsyncException $ findEffects akous remembered directory number $ \event -> do
+                        count <- readIORef left
+                        when (count == 0) (throwIO ThreadKilled)
+                        writeIORef left (count - 1 :: Int)
+                        modifyIORef told (event :)
+                        forM_ [effectCue effect | Tried _ _ (Version _ _ effect) <- [event]] $ \cue -> modifyIORef' given (+ 1) >> countFreed freed cue
+                    happens event = readIORef player >>= \now -> follow akous background now event >>= \(next, _) -> writeIORef player $! next
+                    openedFor count = do
+                        writeIORef left count
                         isOpen <- (/= Nothing) . panel <$> readIORef player
                         when isOpen (happens (Pressed EffectsKey))
                         happens (Pressed EffectsKey)
@@ -253,10 +278,13 @@ spec = do
                         mapM_ (happens . Pressed) keys
                         output <- advance desk 80
                         (,) (maximum (map abs output) > 0.01) . seenSkipped <$> look akous
-                () <- action opened' plays
+                    -- As many as were given and are not freed, one for each time it was given.
+                    remain expected = eventually ("only " ++ show expected ++ " held") $
+                        performMajorGC >> threadDelay 1000 >> ((== expected) <$> ((-) <$> readIORef given <*> readIORef freed))
+                () <- action (Folder' (openedFor maxBound) openedFor plays remain (void . advance desk) (readIORef player))
                 pure ()
             long file = put file ["instruments = ['patch.toml']", "key = 60", "hold_ms = 60000", "limit = 1"]
-        it "that have not changed go on, with their limit, and those that have begin anew" $ inTemporaryDirectory $ \directory -> playedIn directory $ \opened' plays -> do
+        it "that have not changed go on, with their limit, and those that have begin anew" $ inTemporaryDirectory $ \directory -> playedIn directory $ \Folder' {opened', plays} -> do
             let hears = shouldReturn (plays [Enter])
                 patch level = put (directory </> "patch.toml") (("level = " ++ level) : tone)
                 effect = directory </> "long.toml"
@@ -275,7 +303,10 @@ spec = do
             patch "0.5"
             opened' >> hears (True, 4)
             hears (True, 5)
-        it "whose recording was replaced under its name begin anew" $ inTemporaryDirectory $ \directory -> playedIn directory $ \opened' plays -> do
+            -- The first one still sounds, so it is that one again.
+            patch "0.0"
+            opened' >> hears (True, 6)
+        it "whose recording was replaced under its name begin anew" $ inTemporaryDirectory $ \directory -> playedIn directory $ \Folder' {opened', plays} -> do
             let hears = shouldReturn (plays [Enter])
                 recorded samples = Bytes.writeFile (directory </> "take.wav") (wav pcm16 (Bytes.concat samples))
                 silence count = Bytes.replicate (2 * count) 0
@@ -290,6 +321,84 @@ spec = do
             opened' >> hears (False, 2)
             recorded [Bytes.pack (concat (replicate 48000 [0, 0x40]))]
             opened' >> hears (True, 2)
+        it "that are gone are freed, one that was renamed again and again too, and the level stays with its path" $ inTemporaryDirectory $ \directory -> playedIn directory $ \Folder' {opened', plays, remain, state} -> do
+            let name n = directory </> "e" ++ show (n :: Int) ++ ".toml"
+            put (directory </> "patch.toml") tone >> long (name 0)
+            opened' >> void (plays [Open, Quieter])
+            forM_ [1 .. 30] $ \n -> renameFile (name (n - 1)) (name n) >> opened'
+            remain 1
+            renameFile (name 30) (name 0) >> opened' >> remain 1
+            effectLevels <$> state `shouldReturn` Map.fromList [(name 0, 95)]
+        it "that are gone are held only while they sound, however often is searched" $ inTemporaryDirectory $ \directory -> playedIn directory $ \Folder' {opened', plays, remain, passes} -> do
+            let name n = directory </> "e" ++ show (n :: Int) ++ ".toml"
+                others = forM_ [2 .. 60] (long . name)
+            put (directory </> "patch.toml") tone
+            put (name 1) ["title = '1'", "instruments = ['patch.toml']", "key = 60", "hold_ms = 2000", "limit = 1"]
+            others
+            opened' >> remain 60
+            plays [One] `shouldReturn` (True, 0)
+            forM_ [1 .. 60] (removeFile . name)
+            opened' >> remain 1
+            replicateM_ 4 opened' >> remain 1
+            put (name 1) ["title = '1'", "instruments = ['patch.toml']", "key = 60", "hold_ms = 2000", "limit = 1"]
+            opened' >> plays [One] `returns` (True, 1)
+            removeFile (name 1) >> opened'
+            passes 17000 >> remain 0
+        it "are those of the folder as it is, also if it is emptied, renamed, replaced or removed, and what sounds goes on" $ inTemporaryDirectory $ \directory -> do
+            let folder' = directory </> "music"
+                away = directory </> "away"
+            createDirectory folder'
+            put (folder' </> "patch.toml") (("level = 0.0") : tone) >> long (folder' </> "long.toml")
+            playedIn folder' $ \Folder' {opened', plays, state} -> do
+                opened' >> plays [Enter] `returns` (False, 0)
+                let gone = [ (createDirectory folder', removeDirectory folder', False), (pure (), pure (), True)
+                           , (writeFile folder' "", removeFile folder', True)
+                           , (createDirectory folder' >> put (folder' </> "patch.toml") tone >> put (folder' </> "other.toml") ["instruments = ['patch.toml']", "key = 60", "hold_ms = 0"], removeDirectoryRecursive folder', False) ]
+                forM_ (zip [1 ..] gone) $ \(soFar, (instead, back, wrong)) -> do
+                    renamePath folder' away >> instead
+                    replicateM_ 2 opened'
+                    there <- state
+                    (folder' `isPrefixOf` statusLine there) `shouldBe` wrong
+                    fmap (map listedName) (effects there) `shouldBe` Just ["Other" | soFar == 4]
+                    plays [One | soFar /= 4] `shouldReturn` (False, soFar - 1)
+                    back >> renamePath away folder'
+                    opened'
+                    ((folder' `isPrefixOf`) . statusLine <$> state) `shouldReturn` False
+                    plays [Enter] `shouldReturn` (False, soFar)
+        it "are right after a search that was given up at any point" $ inTemporaryDirectory $ \directory -> playedIn directory $ \Folder' {opened', openedFor, plays, remain, passes} -> do
+            let name = \letter -> directory </> letter : ".toml"
+                all' = [One, Two, Three]
+            put (directory </> "patch.toml") tone >> forM_ "abc" (\letter -> put (name letter) ["instruments = ['patch.toml']", "key = 60", "hold_ms = 1000", "limit = 1"])
+            opened' >> plays all' `returns` (True, 0)
+            forM_ (zip [0 .. 4] [0, 2 ..]) $ \(far, soFar) -> do
+                -- Old and new ones are the same, and each is given up as often as it plays.
+                openedFor far >> plays all' `returns` (True, 3 * soFar + 3)
+                opened' >> plays all' `returns` (True, 3 * soFar + 6)
+            -- After a change, those that were loaded are new and the others old.
+            forM_ [0 .. 4] $ \far -> do
+                passes 9000
+                (_, soFar) <- plays all'
+                put (directory </> "patch.toml") (("level = 0." ++ show (far + 1)) : tone)
+                openedFor far >> plays all' `returns` (True, soFar + 3 - fromIntegral (max 0 (far - 1)))
+                opened' >> plays all' `returns` (True, soFar + 3)
+            mapM_ (removeFile . name) "abc" >> opened'
+            passes 9000 >> remain 0
+        it "are the same for two searches at once" $ inTemporaryDirectory $ \directory -> silently $ \akous -> do
+            -- Long, so that preparing one takes a while.
+            Bytes.writeFile (directory </> "take.wav") (wav pcm16 (Bytes.replicate 2000000 1))
+            put (directory </> "patch.toml") ["[[sample]]", "key = 60", "takes = ['take.wav']", "[envelope]", "attack_ms = 0", "decay_ms = 0", "sustain = 1", "release_ms = 0"]
+            forM_ [1 .. 8 :: Int] (\n -> long (directory </> show n ++ ".toml"))
+            remembered <- newMVar Map.empty
+            [here, there] <- replicateM 2 newEmptyMVar
+            -- Each begins with the next effect when the other does too.
+            both <- forM [(here, there), (there, here)] $ \(mine, other) -> do
+                ended <- newEmptyMVar
+                told <- newIORef []
+                ended <$ forkIO (findEffects akous remembered directory 1 (\event -> modifyIORef told (event :) >> putMVar mine () >> takeMVar other) >> readIORef told >>= putMVar ended)
+            [one, two] <- mapM takeMVar both
+            let cues events = [effectCue effect | Tried _ _ (Version _ _ effect) <- events]
+            length (cues one) `shouldBe` 8
+            (cues one == cues two) `shouldBe` True
 
     describe "the contents of an effect" $ do
         let audio count = Vector.generate count (\n -> fromIntegral (n `mod` 97) / 100) :: Vector.Vector Float
@@ -335,14 +444,15 @@ spec = do
             forM_ [1 .. 300 :: Int] $ \n -> put (directory </> "e" ++ show n ++ ".toml") ["instruments = ['tone.toml']", "key = 'A3'", "hold_ms = 5"]
             withAkous defaultSettings {settingsOutput = Silence} $ \akous -> do
                 begin' <- newest
+                remembered <- newMVar Map.empty
                 told <- newIORef []
                 finished <- newEmptyMVar
                 let tell event = atomicModifyIORef' told (\events -> ((case event of
                         Found number _ -> (number, "found")
-                        Tried number _ (Version _ _) -> (number, "ready")
+                        Tried number _ (Version {}) -> (number, "ready")
                         Tried number _ (Broken problem) -> (number, problem)
                         _ -> (0, "other")) : events, ()))
-                    search number = findEffects akous directory number tell
+                    search number = findEffects akous remembered directory number tell
                 -- Each is given up after a while that differs.
                 forM_ [1 .. 20] $ \number -> begin' (search number) >> threadDelay (fromIntegral number * 700)
                 begin' (search 21 >> putMVar finished ())
@@ -355,5 +465,5 @@ spec = do
     head' = foldr const fingerprint0
     outcome :: Version effect -> Either String ()
     outcome version = case version of
-        Version _ _ -> Right ()
+        Version {} -> Right ()
         Broken problem -> Left problem

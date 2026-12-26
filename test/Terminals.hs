@@ -216,7 +216,10 @@ spec = do
             sees session "› One"
             send session (concat (replicate 20 "f") ++ "f") >> sees session "1 Effect 1"
             send session (replicate 250 'j') >> sees session "Effect 99"
-            timeout 60000000 (untilM (send session "\r" >> threadDelay 50000 >> (encoded "●" `Bytes.isInfixOf`) <$> written session)) `shouldReturn` Just ()
+            -- It may not be ready yet. The light is off again before the next key, or it would not be
+            -- written another time.
+            let lightSeen = timeout 1000000 (untilM ((encoded "●" `Bytes.isInfixOf`) <$> written session))
+            timeout 60000000 (untilM (send session "\r" >> (== Just ()) <$> lightSeen)) `shouldReturn` Just ()
             send session "q"
             ends session ExitSuccess
 

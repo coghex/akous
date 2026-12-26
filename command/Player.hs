@@ -29,6 +29,7 @@ module Player
     -- * What there is to see
     , Row (..)
     , rows
+    , shownEffects
     , Light (..)
     , lit
     , View (..)
@@ -50,7 +51,6 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import qualified Data.Set as Set
 import Data.Word (Word64)
-import GHC.Fingerprint (Fingerprint)
 import Layout (clean, cut, detailPane, effectPane, wrap)
 import System.FilePath (addTrailingPathSeparator)
 import TrackList (Entry (..), Listed (..))
@@ -92,13 +92,9 @@ data Player name effect prepared = Player
     , searches :: Int
     -- ^ How often effects have been looked for. Only what the last search gives counts.
     , effects :: Maybe [Listed]
-    -- ^ There are none before the first search has found them.
+    -- ^ As the last search found them, see 'shownEffects'. There are none before the first has.
     , versions :: Map.Map FilePath (Version effect)
     -- ^ How each of them was when it was last loaded. One that has not been is not here.
-    , playable :: Map.Map FilePath (Fingerprint, effect)
-    -- ^ The last of each path that could be played, with its contents, also while it is broken or
-    -- away. One that is loaded again with the same contents is this one, so that its limit, its
-    -- last instrument and its takes go on.
     , effectRow :: Int
     , effectReading :: Reading
     , effectLevels :: Map.Map FilePath Int
@@ -167,8 +163,8 @@ data Played = Played FilePath String deriving (Eq, Show)
 
 -- | What came of loading an effect.
 data Version effect
-    = Version (Maybe Int) effect
-    -- ^ With its limit, if it has one.
+    = Version String (Maybe Int) effect
+    -- ^ With its title, and its limit if it has one.
     | Broken String
     -- ^ It cannot be played, for this reason.
     deriving (Eq, Show)
@@ -193,7 +189,7 @@ begin folder' (found, problems) = Player
     { folder = folder', entries = found, opened = Set.empty, row = 0, pane = Tracks, inspected = Nothing, reading = atStart, size = (80, 24)
     , levels = Map.empty, known = Map.empty, loading = Idle, notice = first, repeating = False, mayRepeat = False
     , seen = Seen Nothing Stopped 0 0 1 [] 0 0, played = Map.empty
-    , panel = Nothing, searches = 0, effects = Nothing, versions = Map.empty, playable = Map.empty, effectRow = 0, effectReading = atStart
+    , panel = Nothing, searches = 0, effects = Nothing, versions = Map.empty, effectRow = 0, effectReading = atStart
     , effectLevels = Map.empty, lights = Map.empty }
   where
     first | null problems, null found = Just (Problem ("No tracks found in " ++ folder'))
@@ -216,8 +212,8 @@ data Event name effect prepared
     -- ^ It cannot, for this reason.
     | Found Int ([Listed], [LoadError])
     -- ^ What the search with this number found, as 'TrackList.listEffects' gives it.
-    | Tried Int FilePath (Version (Fingerprint, effect))
-    -- ^ The same search has loaded one of them. Two with the same contents sound the same.
+    | Tried Int FilePath (Version effect)
+    -- ^ The same search has loaded one of them.
     | Looked Look (Seen name prepared)
     | Answered (Request name effect prepared) Accepted
     deriving (Eq, Show)
@@ -278,7 +274,7 @@ step player event = case event of
         | number == searches player -> (noticed problems (listed found player), Nothing)
         | otherwise -> (player, Nothing)
     Tried number path version
-        | number == searches player -> (stillTrue (loaded path version player), Nothing)
+        | number == searches player -> (stillTrue player {versions = Map.insert path version (versions player)}, Nothing)
         | otherwise -> (player, Nothing)
     Looked look now
         -- The level comes first, and the look after it is the one that a repeat is decided by.
@@ -329,16 +325,6 @@ listed found player = case findIndex ((== before) . Just . listedPath) found of
     before = listedPath <$> chosenEffect player
     now = player {effects = Just found, versions = Map.restrictKeys (versions player) (Set.fromList (map listedPath found))}
 
--- | What came of loading an effect again.
-loaded :: FilePath -> Version (Fingerprint, effect) -> Player name effect prepared -> Player name effect prepared
-loaded path version player = case version of
-    Broken problem -> player {versions = Map.insert path (Broken problem) (versions player)}
-    Version limit (contents, new) ->
-        let !effect = case Map.lookup path (playable player) of
-                Just (before, old) | before == contents -> old
-                _ -> new
-        in player {versions = Map.insert path (Version limit effect) (versions player), playable = Map.insert path (contents, effect) (playable player)}
-
 -- | The notice after a search that met these problems.
 noticed :: [LoadError] -> Player name effect prepared -> Player name effect prepared
 noticed problems player = case (problemsOf problems, notice player) of
@@ -349,7 +335,7 @@ noticed problems player = case (problemsOf problems, notice player) of
 -- | Without a notice about an effect that is not true any more, or with what is true of it now.
 stillTrue :: Player name effect prepared -> Player name effect prepared
 stillTrue player = case notice player of
-    Just (OfEffect path _) -> player {notice = find ((== path) . listedPath) (fromMaybe [] (effects player)) >>= whyNot player}
+    Just (OfEffect path _) -> player {notice = find ((== path) . listedPath) (fromMaybe [] (shownEffects player)) >>= whyNot player}
     _ -> player
 
 -- | Why an effect cannot be played now, if it cannot.
@@ -357,7 +343,7 @@ whyNot :: Player name effect prepared -> Listed -> Maybe Notice
 whyNot player (Listed title path _) = OfEffect path <$> case Map.lookup path (versions player) of
     Nothing -> Just (title ++ " was not ready yet")
     Just (Broken problem) -> Just problem
-    Just (Version _ _) -> Nothing
+    Just (Version {}) -> Nothing
 
 -- | The track that the status names.
 current :: Ord name => Player name effect prepared -> Maybe (Loaded name prepared)
@@ -398,7 +384,7 @@ pressInPanel part key player = case key of
       | otherwise -> Nothing
   where
     only next = Just (next, Nothing)
-    found = fromMaybe [] (effects player)
+    found = fromMaybe [] (shownEffects player)
     closed = player {panel = Nothing}
     back = if part == InDetails then player {panel = Just InList} else closed
     move by
@@ -413,7 +399,7 @@ pressInPanel part key player = case key of
     playEffect chosen = case chosen of
         Nothing -> (player, Nothing)
         Just effect@(Listed title path _) -> case Map.lookup path (versions player) of
-            Just (Version _ sound) -> (player {notice = onlyLoading (notice player)}, Just (Ask (Sound path title (effectLevelOf path player) sound)))
+            Just (Version _ _ sound) -> (player {notice = onlyLoading (notice player)}, Just (Ask (Sound path title (effectLevelOf path player) sound)))
             _ -> (player {notice = whyNot player effect}, Nothing)
     -- A track that is being loaded goes on, and so does its notice.
     onlyLoading shown = case shown of
@@ -524,9 +510,18 @@ rows player = concatMap shown (entries player)
 titleOf :: Player name effect prepared -> Listed -> String
 titleOf player track = maybe (listedName track) knownTitle (Map.lookup (listedPath track) (known player))
 
+-- | The effects in the list, in the order of the last search. Each has the title of the version
+-- that plays, which can be an earlier one, or that in the list if none does.
+shownEffects :: Player name effect prepared -> Maybe [Listed]
+shownEffects player = map titled <$> effects player
+  where
+    titled effect = case Map.lookup (listedPath effect) (versions player) of
+        Just (Version title _ _) -> effect {listedName = title}
+        _ -> effect
+
 -- | The highlighted one.
 chosenEffect :: Player name effect prepared -> Maybe Listed
-chosenEffect player = listToMaybe (drop (effectRow player) (fromMaybe [] (effects player)))
+chosenEffect player = listToMaybe (drop (effectRow player) (fromMaybe [] (shownEffects player)))
 
 effectLevelOf :: FilePath -> Player name effect prepared -> Int
 effectLevelOf path = Map.findWithDefault 100 path . effectLevels
@@ -538,7 +533,7 @@ lit :: FilePath -> Player name effect prepared -> Light
 lit path player
     | path `Map.member` lights player = On
     | otherwise = case Map.lookup path (versions player) of
-        Just (Version _ _) -> Usable
+        Just (Version {}) -> Usable
         Just (Broken _) -> Faulty
         Nothing -> NotReady
 
@@ -574,7 +569,7 @@ effectView player = View (effectPane (size player) (length (statusLines player))
         Nothing -> []
         Just (Listed _ path _) -> case Map.lookup path (versions player) of
             Just (Broken problem) -> [(Error, problem)]
-            found -> [(Level, show (effectLevelOf path player) ++ "%")] ++ [(Limit, show limit) | Just (Version (Just limit) _) <- [found]] ++ [(File, fileOf player path)]
+            found -> [(Level, show (effectLevelOf path player) ++ "%")] ++ [(Limit, show limit) | Just (Version _ (Just limit) _) <- [found]] ++ [(File, fileOf player path)]
 
 -- | A path from the folder that was opened.
 fileOf :: Player name effect prepared -> FilePath -> String

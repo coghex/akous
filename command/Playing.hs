@@ -8,22 +8,25 @@ module Playing
     , look
     , loadFile
     , findEffects
+    , Remembered
     , contentsOf
     , newest
     , keyFor
     ) where
 
 import Akous
+import Akous.Live (whileHeld)
 import Akous.Request (preparedName)
 import Brick (App (..), BrickEvent (..), EventM, customMain, get, getVtyHandle, halt, neverShowCursor, put)
 import Brick.BChan (newBChan, writeBChan)
 import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay, yield)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
 import Control.DeepSeq (force)
 import Control.Exception
-import Control.Monad (forM, forM_, forever, void, when)
+import Control.Monad (forM, forM_, forever, void, when, (>=>))
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (newIORef, readIORef, writeIORef)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Unique (Unique)
 import qualified Data.Vector.Storable as Vector
@@ -52,10 +55,11 @@ playFolder output place = do
         endedBySignals $ withAkous defaultSettings {settingsOutput = output} $ \akous -> do
             channel <- newBChan 10
             searching <- newest
+            remembered <- newMVar Map.empty
             let tell = writeBChan channel . Happened
                 background = Background
                     { loadTrackThere = \path -> void (forkIO (loadFile akous path >>= tell))
-                    , searchThere = \number -> searching (findEffects akous place number tell) }
+                    , searchThere = \number -> searching (findEffects akous remembered place number tell) }
             inTerminal $ \vty -> withClock (writeBChan channel . Time) $
                 void $ customMain vty newVty (Just channel) (app akous background) (begin place found)
   where
@@ -151,30 +155,42 @@ loadFile akous path = either (\problem -> Failed path (oneLine problem)) id <$> 
             pure (Ready path (Known title seconds names about) (named prepared))
     nameless file = fromMaybe file (stripExtension "toml" file)
 
+-- | How to get each effect again that was prepared, by its contents, for as long as something holds
+-- it. So one that has not changed since it was loaded last, or since it was triggered and still
+-- sounds, is the same one: its limit, its last instrument and its takes go on.
+type Remembered = MVar (Map.Map Fingerprint (IO (Maybe PreparedEffect)))
+
 -- | Look for the effects in a folder, tell what there is, and then load and prepare each of them.
-findEffects :: Akous -> FilePath -> Int -> (Player.Event Unique PreparedEffect Prepared -> IO ()) -> IO ()
-findEffects akous place number tell = do
+findEffects :: Akous -> Remembered -> FilePath -> Int -> (Player.Event Unique PreparedEffect Prepared -> IO ()) -> IO ()
+findEffects akous remembered place number tell = do
     (found, problems) <- listEffects place
     tell (Found number (found, problems))
+    -- At once, or what is left to be worked out would hold those that nothing else does.
+    modifyMVar_ remembered (Map.traverseMaybeWithKey (\_ again -> (again <$) <$> again) >=> evaluate)
     forM_ found $ \effect -> do
         let path = listedPath effect
-        loadVersion akous path >>= tell . Tried number path
+        loadVersion akous remembered path >>= tell . Tried number path
 
-loadVersion :: Akous -> FilePath -> IO (Version (Fingerprint, PreparedEffect))
-loadVersion akous path = try loaded >>= \result -> case result of
+loadVersion :: Akous -> Remembered -> FilePath -> IO (Version PreparedEffect)
+loadVersion akous remembered path = try loaded >>= \result -> case result of
     Right version -> pure version
     -- It was given up.
     Left problem | Just ThreadKilled <- fromException problem -> throwIO problem
                  | otherwise -> pure (Broken (oneLine problem))
   where
     loaded = loadEffect path >>= either throwIO ready
-    ready effect = prepareEffect akous effect >>= \result -> case result of
-        Left (RenderError problem) -> pure (Broken (path ++ ": cannot be played: " ++ problem))
-        -- Both now, or they would keep the whole effect.
-        Right prepared -> do
-            contents <- contentsOf effect
-            limit <- evaluate (force (effectLimit effect))
-            pure (Version limit (contents, prepared))
+    -- All of it now, or it would keep the whole effect.
+    ready effect = do
+        title <- evaluate (force (fromMaybe (nameOf (takeFileName path)) (effectTitle effect)))
+        limit <- evaluate (force (effectLimit effect))
+        contents <- contentsOf effect
+        either (\(RenderError problem) -> Broken (path ++ ": cannot be played: " ++ problem)) (Version title limit) <$> same contents effect
+    -- One at a time, also with a search that was given up, so that no two have the same contents.
+    same contents effect = modifyMVar remembered $ \known -> fromMaybe (pure Nothing) (Map.lookup contents known) >>= \before -> case before of
+        Just prepared -> pure (known, Right prepared)
+        Nothing -> prepareEffect akous effect >>= \result -> case result of
+            Left problem -> pure (known, Left problem)
+            Right prepared -> whileHeld prepared >>= \again -> pure (Map.insert contents again known, Right prepared)
 
 -- | Two effects have the same only if everything about them is the same, to the last sample of
 -- their recordings. It is small, and holds nothing of the effect.
