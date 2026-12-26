@@ -12,6 +12,7 @@ module Player
     , Reading (..)
     , Loading (..)
     , Notice (..)
+    , telling
     , Known (..)
     , Loaded (..)
     , Played (..)
@@ -47,6 +48,7 @@ module Player
 
 import Akous (Accepted (..), LoadError, MusicState (..))
 import Control.Exception (displayException)
+import Data.Foldable (asum)
 import Data.List (find, findIndex, intercalate, stripPrefix)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
@@ -78,6 +80,9 @@ data Player name effect prepared = Player
     , known :: Map.Map FilePath Known
     , loading :: Loading
     , notice :: Maybe Notice
+    -- ^ What came last of a key or of the music, see 'telling'.
+    , unreadable :: Maybe String
+    -- ^ What could not be read when the folder was last looked through.
     , repeating :: Bool
     , mayRepeat :: Bool
     -- ^ A regular look had to ask for a level first. If the look after that shows a finished
@@ -129,19 +134,15 @@ atStart = Reading Title 0
 -- | One track is loaded at a time.
 data Loading
     = Idle
-    | Wanted
-    -- ^ One is being loaded, to be played.
-    | Unwanted (Maybe FilePath)
+    | Wanted String
+    -- ^ The track with this title is being loaded and will be played.
+    | Unwanted (Maybe Listed)
     -- ^ One is being loaded and will not be played. Another may wait for it to end.
     deriving (Eq, Show)
 
 data Notice
-    = NowLoading String
-    -- ^ With the title.
-    | Problem String
+    = Problem String
     -- ^ With the music, or with a request.
-    | InFolder String
-    -- ^ A file or folder could not be read when the folder was last looked through.
     | OfEffect FilePath String
     -- ^ Why the effect with this path did not play, see 'whyNot'.
     deriving (Eq, Show)
@@ -190,20 +191,20 @@ data Seen name prepared = Seen
 begin :: FilePath -> ([Entry], [LoadError]) -> Player name effect prepared
 begin folder' (found, problems) = Player
     { folder = folder', entries = found, opened = Set.empty, row = 0, pane = Tracks, inspected = Nothing, reading = atStart, size = (80, 24)
-    , levels = Map.empty, known = Map.empty, loading = Idle, notice = first, repeating = False, mayRepeat = False
+    , levels = Map.empty, known = Map.empty, loading = Idle, notice = first, unreadable = problemsOf problems, repeating = False, mayRepeat = False
     , seen = Seen Nothing Stopped 0 0 1 [] 0 0, played = Map.empty
     , panel = Nothing, searches = 0, effects = Nothing, versions = Map.empty, effectChosen = Nothing, effectReading = atStart
     , effectLevels = Map.empty, lights = Map.empty }
   where
     first | null problems, null found = Just (Problem ("No tracks found in " ++ folder'))
-          | otherwise = problemsOf problems
+          | otherwise = Nothing
 
 -- | The first problem that was met in a folder, and how many more there are.
-problemsOf :: [LoadError] -> Maybe Notice
+problemsOf :: [LoadError] -> Maybe String
 problemsOf problems = case problems of
     [] -> Nothing
-    [problem] -> Just (InFolder (displayException problem))
-    problem : more -> Just (InFolder (displayException problem ++ " (and " ++ show (length more) ++ " more)"))
+    [problem] -> Just (displayException problem)
+    problem : more -> Just (displayException problem ++ " (and " ++ show (length more) ++ " more)")
 
 data Event name effect prepared
     = Pressed Key
@@ -267,14 +268,14 @@ step player event = case event of
     Pressed key -> press key player
     Resized now -> (player {size = now}, Nothing)
     Ready path facts (name, track) -> case loading player of
-        Wanted -> (learnt {loading = Idle, notice = withoutLoading (notice player)}, Just (Ask (Play Chosen (Loaded name track path (knownTitle facts)))))
+        Wanted _ -> (learnt {loading = Idle}, Just (Ask (Play Chosen (Loaded name track path (knownTitle facts)))))
         _ -> loadNext learnt
       where learnt = player {known = Map.insert path facts (known player)}
     Failed _ problem -> case loading player of
-        Wanted -> (player {loading = Idle, notice = Just (Problem problem)}, Nothing)
+        Wanted _ -> (player {loading = Idle, notice = Just (Problem problem)}, Nothing)
         _ -> loadNext player
     Found number (found, problems)
-        | number == searches player -> (noticed problems (listed found player), Nothing)
+        | number == searches player -> (stillTrue (listed found player) {unreadable = problemsOf problems}, Nothing)
         | otherwise -> (player, Nothing)
     Tried number path version
         | number == searches player -> (stillTrue player {versions = Map.insert path version (versions player)}, Nothing)
@@ -309,9 +310,6 @@ step player event = case event of
   where
     skipped = "An effect was skipped, because too many sound at once"
     refused what = what ++ " was refused, because too many requests are waiting"
-    withoutLoading shown = case shown of
-        Just (NowLoading _) -> Nothing
-        _ -> shown
 
 -- | How long the light of an effect is on, in nanoseconds.
 lightTime :: Word64
@@ -327,12 +325,30 @@ listed found player
   where
     now = player {effects = Just found, versions = Map.restrictKeys (versions player) (Set.fromList (map listedPath found))}
 
--- | The notice after a search that met these problems.
-noticed :: [LoadError] -> Player name effect prepared -> Player name effect prepared
-noticed problems player = case (problemsOf problems, notice player) of
-    (Nothing, Just (InFolder _)) -> player {notice = Nothing}
-    (Nothing, _) -> stillTrue player
-    (found, _) -> player {notice = found}
+-- | What there is to say in place of the state. What a key or the music gave comes first, then the
+-- track that is being loaded, and then the folder, which a search tells by itself at any time: it
+-- waits until there is nothing else.
+telling :: Player name effect prepared -> Maybe String
+telling player = asum [text <$> notice player, (\title -> "Loading " ++ title ++ "…") <$> awaited (loading player), unreadable player]
+  where
+    text said = case said of
+        Problem problem -> problem
+        OfEffect _ problem -> problem
+
+-- | The title of the track that is to be played once it is loaded.
+awaited :: Loading -> Maybe String
+awaited state = case state of
+    Wanted title -> Just title
+    Unwanted next -> listedName <$> next
+    Idle -> Nothing
+
+-- | After a key that is about playing: without the message that there is now, but if a track is
+-- being loaded, that is still told. What could not be read goes only if it was the message, so it
+-- is never lost before it was told.
+heard :: Player name effect prepared -> Player name effect prepared
+heard player
+    | isNothing (notice player), isNothing (awaited (loading player)) = player {unreadable = Nothing}
+    | otherwise = player {notice = Nothing}
 
 -- | Without a notice about an effect that is not true any more, or with what is true of it now.
 stillTrue :: Player name effect prepared -> Player name effect prepared
@@ -400,12 +416,8 @@ pressInPanel part key player = case key of
     playEffect chosen = case chosen of
         Nothing -> (player, Nothing)
         Just effect@(Listed title path _) -> case Map.lookup path (versions player) of
-            Just (Version _ _ sound) -> (player {notice = onlyLoading (notice player)}, Just (Ask (Sound path title (effectLevelOf path player) sound)))
+            Just (Version _ _ sound) -> (heard player, Just (Ask (Sound path title (effectLevelOf path player) sound)))
             _ -> (player {notice = whyNot player effect}, Nothing)
-    -- A track that is being loaded goes on, and so does its notice.
-    onlyLoading shown = case shown of
-        Just (NowLoading _) -> shown
-        _ -> Nothing
 
 pressOutside :: Ord name => Key -> Player name effect prepared -> (Player name effect prepared, Maybe (Action name effect prepared))
 pressOutside key player = case key of
@@ -421,8 +433,8 @@ pressOutside key player = case key of
     Browse -> (player {pane = Tracks}, Nothing)
     Enter -> case (pane player, chosen) of
         (Tracks, Just (HeadingRow open _ path)) -> (player {opened = (if open then Set.delete else Set.insert) path (opened player)}, Nothing)
-        (Tracks, Just (TrackRow _ track)) -> load track (inspect track player)
-        (Details, _) | Just track <- inspected player -> load track player
+        (Tracks, Just (TrackRow _ track)) -> load track (inspect track (heard player))
+        (Details, _) | Just track <- inspected player -> load track (heard player)
         _ -> (player, Nothing)
     Space -> transport $ \calm -> case (current calm, seenMusic (seen calm)) of
         (Just _, Playing) -> (calm, Just (Ask Pause))
@@ -448,11 +460,10 @@ pressOutside key player = case key of
 
     -- For the keys that give up a track that would be played, and then act on the current one.
     transport act
-        | wanted (loading player) && null (current player) = (calm, Nothing)
+        | isJust (awaited (loading player)) && null (current player) = (calm, Nothing)
         | otherwise = act calm
       where
-        calm = player {notice = Nothing, loading = if loading player == Idle then Idle else Unwanted Nothing}
-    wanted state = state `notElem` [Idle, Unwanted Nothing]
+        calm = (heard player) {loading = if loading player == Idle then Idle else Unwanted Nothing}
     playAgain calm = case current calm of
         Just track -> (calm, Just (Ask (Play Chosen track)))
         Nothing -> case (pane calm, inspected calm, chosen) of
@@ -479,15 +490,16 @@ within count = max 0 . min (count - 1)
 -- | Load a track to play it, as soon as nothing else is being loaded.
 load :: Listed -> Player name effect prepared -> (Player name effect prepared, Maybe (Action name effect prepared))
 load track player = case loading player of
-    Idle -> (shown {loading = Wanted}, Just (Load (listedPath track)))
-    _ -> (shown {loading = Unwanted (Just (listedPath track))}, Nothing)
+    Idle -> (player {loading = Wanted title}, Just (Load (listedPath track)))
+    _ -> (player {loading = Unwanted (Just track {listedName = title})}, Nothing)
   where
-    shown = player {notice = Just (NowLoading (titleOf player track))}
+    -- At once, or it would hold all that there is now.
+    !title = titleOf player track
 
 -- | After one that is not wanted.
 loadNext :: Player name effect prepared -> (Player name effect prepared, Maybe (Action name effect prepared))
 loadNext player = case loading player of
-    Unwanted (Just path) -> (player {loading = Wanted}, Just (Load path))
+    Unwanted (Just track) -> (player {loading = Wanted (listedName track)}, Just (Load (listedPath track)))
     _ -> (player {loading = Idle}, Nothing)
 
 data Row
@@ -624,24 +636,19 @@ moved by view
 detailLines :: Int -> Field -> String -> [String]
 detailLines width name value = wrap width (show name ++ "  " ++ intercalate "\n" (map clean (lines value)))
 
--- | The status line and then the problems, at the width of the terminal. A notice and a problem
+-- | The status line and then the problems, at the width of the terminal. A message and a problem
 -- have as many lines as they need. The state has one, with a title that can be cut off.
 statusLines :: Ord name => Player name effect prepared -> [String]
 statusLines player = status ++ concatMap wrapped (seenProblems (seen player))
   where
-    status = if isJust (notice player) then wrapped (statusLine player) else [cut width (clean (statusLine player))]
+    status = if isJust (telling player) then wrapped (statusLine player) else [cut width (clean (statusLine player))]
     wrapped = wrap width . clean
     width = fst (size player)
 
 statusLine :: Ord name => Player name effect prepared -> String
 statusLine player = start ++ "  ·  Repeat " ++ (if repeating player then "on" else "off")
   where
-    start = case notice player of
-        Just (NowLoading title) -> "Loading " ++ title ++ "…"
-        Just (Problem problem) -> problem
-        Just (InFolder problem) -> problem
-        Just (OfEffect _ problem) -> problem
-        Nothing -> show (seenMusic (seen player)) ++ maybe "" ((" · " ++) . loadedTitle) (current player)
+    start = fromMaybe (show (seenMusic (seen player)) ++ maybe "" ((" · " ++) . loadedTitle) (current player)) (telling player)
 
 -- | The time that has passed, the share of the whole and the time that is left. There are
 -- none without a current track.

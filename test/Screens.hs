@@ -150,7 +150,7 @@ spec = do
               where
                 (panes, below) = splitAt paneHeight found
                 paneHeight = height - length expected
-                state' = if isJust (notice state) then wrap width (statusLine state) else [statusLine state]
+                state' = if isJust (telling state) then wrap width (statusLine state) else [statusLine state]
                 expected = take (height - 5) (state' ++ concatMap (wrap width) listed ++ [timeRow] ++ expectedKeys keysAtMost width)
                 -- Its bar is tested apart.
                 timeRow = case timeline state of
@@ -202,7 +202,7 @@ spec = do
                 , ["highlights: " ++ show marks | width >= 20, height >= 5, marks /= length (filter id ([not (null (rows state)), length heights == 2 && not (null (details (trackView state)))] ++ replicate 2 (maybe False (not . null) (effects state))))] ]
               where
                 left = width * 2 `div` 5
-                status = (if isJust (notice state) then wrap width else pure) (statusLine state) ++ concatMap (wrap width) (seenProblems (seen state))
+                status = (if isJust (telling state) then wrap width else pure) (statusLine state) ++ concatMap (wrap width) (seenProblems (seen state))
                 -- The panes keep 5 rows for as long as there are as many.
                 rowsWith count = max (min height 5) (height - count - 1 - length (expectedKeys keysWithPanel width))
                 whole = rowsWith (length status)
@@ -283,6 +283,9 @@ spec = do
                 found = solid (concat below)
         length long `shouldSatisfy` (> 160)
         take 3 (concat [faults (width, height) | width <- [1 .. 100], height <- [2 .. 60]]) `shouldBe` []
+        -- What a search could not read is wrapped as a notice is, and so is the title of a track that is loading.
+        rowsOf (80, 24) state {notice = Nothing, unreadable = Just reason} `shouldBe` rowsOf (80, 24) state
+        rowsOf (80, 24) state {notice = Nothing, loading = Wanted long} `shouldBe` rowsOf (80, 24) state {notice = Just (Problem ("Loading " ++ long ++ "…"))}
         -- At 40 by 12 there are 7 lines for it, and the panes keep their 5.
         map trimmed (drop 5 (rowsOf (40, 12) state {notice = Just (Problem ("first-wall.toml: " ++ take 90 long ++ ": level: is required")), seen = seen sample}))
             `shouldBe` [ "first-wall.toml:", "drones-and-basses/drones-and-basses/dron", "es-and-basses/drones-and-basses/drones-a", "nd-basses/: level: is required  ·", "Repeat off"
@@ -371,7 +374,7 @@ spec = do
                 {row = 1}) {notice = Just (Problem bad), seen = Seen (Just (1, 1)) Playing 0 5 1 [bad] 0 0}
             inside = press [Open] state
             loaded = inside {known = Map.fromList [("music/" ++ bad, Known bad 5 [bad, bad] (Just bad))]}
-        forM_ [state, inside, loaded, loaded {notice = Just (NowLoading bad)}, loaded {notice = Nothing, played = Map.fromList [(1, Played "x" bad)]}] $ \shown -> do
+        forM_ [state, inside, loaded, loaded {notice = Nothing, loading = Wanted bad}, loaded {notice = Nothing, played = Map.fromList [(1, Played "x" bad)]}] $ \shown -> do
             let found = rowsOf (120, 30) shown
             [char | char <- concat found, isControl char || char `elem` "\x2028\x2029\x202e" || safeWcwidth char < 1] `shouldBe` []
             map safeWcswidth found `shouldBe` replicate 30 120

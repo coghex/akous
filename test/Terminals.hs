@@ -184,7 +184,8 @@ spec = do
         put (folder </> "effects" </> "tone.toml") tone
         forM_ ["Buzz", "Strike", "Tick"] $ \title -> put (folder </> "effects" </> title ++ ".toml") ["title = '" ++ title ++ "'", "instruments = ['tone.toml']", "key = 'A3'", "hold_ms = 50"]
         put (folder </> "effects" </> "Vent.toml") ["title = 'Vent'", "instruments = ['tone.toml']", "key = 'A3'"]
-        usual [folder] $ \session -> do
+        -- The path in the error has the same length wherever the folder is, or it could be wrapped.
+        playingIn (Just folder) "xterm-256color" (80, 24) ["."] $ \session -> do
             sees session "› One"
             send session "\r" >> sees session "Playing · One"
             -- All of them are loaded, in their order.

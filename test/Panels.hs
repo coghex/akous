@@ -129,8 +129,8 @@ spec = do
                             `shouldBe` (key, behind, 1, Map.empty, Title, Just "B")
                         repeating state `shouldBe` (key == Repeat)
                         (key, loading state) `shouldBe` (key, if key `notElem` [Space, StopKey, Restart] then loading before
-                            else if loading before == Wanted then Unwanted Nothing
-                            else if not (null music) && not withCurrent then Wanted else Idle)
+                            else if loading before == Wanted "B" then Unwanted Nothing
+                            else if not (null music) && not withCurrent then Wanted "B" else Idle)
 
         it "for playing gives up what is loaded first, and then plays the highlighted track, with the panel in use" $
             forM_ [Space, Restart] $ \key -> forM_ [InList, InDetails] $ \part -> forM_ [Tracks, Details] $ \behind -> onStage abc $ \stage -> do
@@ -256,6 +256,93 @@ spec = do
             says stage "Loading B…"
             2 <- ready stage "B" 60
             says stage "Playing · B"
+
+    describe "the status line" $ do
+        let skipped = "An effect was skipped, because too many sound at once"
+            unread = "a.toml: is bad"
+            refuse stage key = writeIORef (places stage) [False] >> press stage [key]
+            newest stage = searches <$> readIORef (now stage)
+            searched stage problems = do
+                number <- newest stage
+                happens stage (Found number (map listed three ++ [Listed "Vent" (pathOf "Vent") Nothing], problems))
+            unreadIn stage = searched stage [loadError "a.toml" "is bad"]
+            reopen stage = press stage [EffectsKey, EffectsKey]
+            -- What there can be to say, how it comes to that, and what is left when a search has
+            -- found all well, has not read a file, and when 1, which plays Buzz, or p is pressed.
+            loadingB = "Loading B…"
+            begun stage = press stage [EffectsKey, Enter, EffectsKey]
+            music = "Playing · A"
+            table =
+                [ ("nothing", \_ -> pure (), music, music, unread, music, music)
+                , ("a track that is loading", begun, loadingB, loadingB, loadingB, loadingB, music)
+                , ("a track that failed", \stage -> begun stage >> happens stage (Failed "music/B.toml" "B.toml: is bad"), "B.toml: is bad", "B.toml: is bad", "B.toml: is bad", music, music)
+                , ("a refused request", (`refuse` Forward), queueFull "Moving", queueFull "Moving", queueFull "Moving", music, music)
+                , ("a refused effect", (`refuse` One), queueFull "Playing Buzz", queueFull "Playing Buzz", queueFull "Playing Buzz", music, music)
+                , ("a refused request while a track is loading", \stage -> begun stage >> refuse stage Forward, queueFull "Moving", queueFull "Moving", queueFull "Moving", loadingB, music)
+                , ("a skipped effect", \stage -> modifyIORef' (skips stage) (+ 1) >> tick stage, skipped, skipped, skipped, music, music)
+                , ("a file that was not read", unreadIn, unread, music, unread, music, music)
+                , ("an effect that is broken", \stage -> press stage [Four], "is broken", "is broken", "is broken", music, music)
+                , ("one while a track is loading", \stage -> begun stage >> press stage [Four], "is broken", "is broken", "is broken", loadingB, music)
+                ]
+            ready' stage = breaks stage 1 "Vent" "is broken"
+            opened' action = withPanel $ \stage -> searched stage [] >> ready' stage >> action stage
+        it "tells what a key or the music gave before what a search could not read, which waits" $
+            forM_ table $ \(name, come, before, well, bad, afterOne, afterRestart) -> forM_ [False, True] $ \late -> forM_ [False, True] $ \closed -> do
+                -- It comes before the search begins, or after that.
+                let set action = opened' $ \stage -> do
+                        () <- if late then reopen stage >> come stage else come stage >> reopen stage
+                        when closed (press stage [EffectsKey])
+                        is before stage
+                        () <- action stage
+                        pure ()
+                    is expected stage = (\state -> (what, statusLine state)) <$> readIORef (now stage) `shouldReturn` (what, expected ++ "  ·  Repeat off")
+                    what = (name, late, closed)
+                set $ \stage -> searched stage [] >> is well stage
+                set $ \stage -> do
+                    unreadIn stage >> is bad stage
+                    -- That it is loaded says nothing new either.
+                    newest stage >>= \number -> works stage number "Tick" 3 >> is bad stage
+                    -- It is told once nothing else is, and then taken away by the next key.
+                    press stage [Restart] >> is (if bad == unread then music else unread) stage
+                    press stage [Restart] >> is music stage
+                unless closed $ set $ \stage -> press stage [One] >> is afterOne stage
+                set $ \stage -> press stage [Restart] >> is afterRestart stage
+        it "tells the newest of what keys and the music gave" $ do
+            let givers = [(come, said') | (name, come, said', _, _, _, _) <- table, name `notElem` ["nothing", "a track that is loading", "a file that was not read"]]
+            forM_ givers $ \(first', _) -> forM_ givers $ \(second, said') -> opened' $ \stage -> do
+                unreadIn stage >> first' stage
+                -- Nothing is being loaded any more, or Enter would only wait.
+                modifyIORef' (now stage) (\state -> state {loading = Idle})
+                second stage >> says stage said'
+        it "tells what was not read once the track is loaded, and also if it cannot be" $ forM_ [True, False] $ \well -> opened' $ \stage -> do
+            begun stage >> writeIORef (actions stage) []
+            unreadIn stage >> says stage loadingB
+            if well then void (ready stage "B" 60) else do
+                happens stage (Failed "music/B.toml" "B.toml: is bad") >> says stage "B.toml: is bad"
+                press stage [One]
+            says stage unread
+            press stage [One] >> says stage (if well then "Playing · B" else music)
+        it "tells it once an effect that did not play is ready, and goes on with the track that is loading" $ opened' $ \stage -> do
+            begun stage >> press stage [Four] >> says stage "is broken"
+            newest stage >>= \number -> works stage number "Vent" 4 >> says stage loadingB
+            newest stage >>= \number -> breaks stage number "Vent" "is broken" >> press stage [Four]
+            unreadIn stage >> says stage "is broken"
+            press stage [StopKey] >> says stage unread
+        it "takes away one message with one key, also if that loads the highlighted track" $ onStage abc $ \stage -> do
+            press stage [EffectsKey] >> found stage 1 three >> breaks stage 1 "Buzz" "is broken" >> press stage [One]
+            happens stage (Found 1 (map listed three, [loadError "a.toml" "is bad"])) >> says stage "is broken"
+            press stage [Space] >> says stage "Loading A…"
+            1 <- ready stage "A" 60
+            says stage unread
+        it "never loses what was not read before it could be seen, also if requests are refused again and again" $ opened' $ \stage -> do
+            begun stage >> unreadIn stage >> writeIORef (places stage) [False]
+            _ <- ready stage "B" 60
+            says stage (queueFull "Playing B")
+            forM_ [One, One, Space, Restart] $ \key -> do
+                refuse stage key
+                isJust . notice <$> readIORef (now stage) `shouldReturn` True
+            press stage [One] >> says stage unread
+            press stage [One] >> says stage music
 
     describe "effects that are skipped" $ do
         let skipped = "An effect was skipped, because too many sound at once"
@@ -648,7 +735,9 @@ spec = do
                     0 -> do
                         there <- filterM (const ((< 2) <$> roll 3)) paths >>= mapM (\path -> (, path) <$> titleFor)
                         when (last' > 0) $ do
-                            happens stage (Found number ([Listed title path Nothing | (title, path) <- there], []))
+                            unread <- roll 2
+                            happens stage (Found number ([Listed title path Nothing | (title, path) <- there], [loadError "bad.toml" ("is bad since " ++ show number) | unread == 1]))
+                            when (number == last') $ unreadable <$> readIORef (now stage) `shouldReturn` (if unread == 1 then Just ("bad.toml: is bad since " ++ show number) else Nothing)
                             when (number == last') $ modifyIORef' truth (\(_, _, old) -> (number, Just there, Map.filterWithKey (\path _ -> path `elem` map snd there) old))
                     n | n < 4 -> do
                         (known', names, _) <- readIORef truth
@@ -660,12 +749,25 @@ spec = do
                             let version = if good == 0 then Broken (path ++ " is broken") else Version title Nothing effect
                             happens stage (Tried number path version)
                             when (number == last') $ modifyIORef' truth (\(a, b, old) -> (a, b, Map.insert path version old))
-                    4 -> forward stage 70 >> tick stage
+                    4 -> do
+                        more <- roll 3
+                        when (more == 0) $ modifyIORef' (skips stage) (+ 1)
+                        forward stage 70 >> tick stage
+                        when (more == 0) $ notice <$> readIORef (now stage) `shouldReturn` Just (Problem "An effect was skipped, because too many sound at once")
                     5 -> roll 60 >>= \width -> roll 30 >>= \height -> happens stage (Resized (width, height))
-                    n | n < 8 -> roll 6 >>= \key -> press stage [[EffectsKey, Open, Enter, One, Two, Three] !! key]
+                    n | n < 8 -> roll 6 >>= \key -> (roll 4 >>= \full -> when (full == 0) (writeIORef (places stage) [False])) >> press stage [[EffectsKey, Open, Enter, One, Two, Three] !! key]
                     _ -> roll (fromEnum (maxBound :: Key) + 1) >>= \key -> press stage [toEnum key]
                 state <- readIORef (now stage)
+                writeIORef (places stage) []
                 (_, names, versions') <- readIORef truth
+                -- What comes by itself takes away no notice but its own, and what was not read is
+                -- lost only after it was told.
+                when (chance `elem` [0, 1, 2, 3, 5]) $ case notice before of
+                    Just (OfEffect _ _) -> pure ()
+                    other -> (seed, notice state) `shouldBe` (seed, other)
+                when (chance /= 0 && unreadable state /= unreadable before) $
+                    (seed, unreadable state, telling before) `shouldBe` (seed, Nothing, unreadable before)
+                forM_ (notice state) $ \_ -> (seed, telling state == unreadable state) `shouldBe` (seed, False)
                 done <- readIORef (actions stage)
                 writeIORef (actions stage) []
                 -- What plays is what the list says.

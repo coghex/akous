@@ -348,7 +348,7 @@ spec = do
                         (key, panel state) `shouldBe` (key, if key == EffectsKey then Just InList else Nothing)
                         -- These give up what is being loaded.
                         when (key `elem` [Space, StopKey, Restart]) $
-                            loading state `shouldBe` (if loading before == Wanted then Unwanted Nothing else if begins then Wanted else Idle)
+                            loading state `shouldBe` (if loading before == Wanted "B" then Unwanted Nothing else if begins then Wanted "B" else Idle)
 
         it "without a current track plays the highlighted one, with its details" $
             forM_ [Space, Restart] $ \key -> onStage (tracksOf ["A", "B"] ++ [Heading "H" "music/h" []]) $ \stage -> do

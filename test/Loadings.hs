@@ -7,7 +7,7 @@ import Control.Exception (AsyncException (ThreadKilled), finally, throwIO, try)
 import Control.Monad
 import Data.IORef
 import qualified Graphics.Vty as Vty
-import Player (Event (..), Key (..), Known (..), Player (..), Seen (..), Version (..), begin, shownEffects, statusLine)
+import Player (Event (..), Key (..), Known (..), Player (..), Seen (..), Version (..), begin, shownEffects)
 import Playing
 import Akous.Live (PreparedEffect (..))
 import Live (countFreed, countMaterial, eventually, withDesk, withDeskOf, Desk (..), advance)
@@ -372,12 +372,12 @@ spec = do
                     renamePath folder' away >> instead
                     replicateM_ 2 opened'
                     there <- state
-                    (folder' `isPrefixOf` statusLine there) `shouldBe` wrong
+                    fmap (folder' `isPrefixOf`) (unreadable there) `shouldBe` (if wrong then Just True else Nothing)
                     fmap (map listedName) (effects there) `shouldBe` Just ["Other" | soFar == 4]
                     plays [One | soFar /= 4] `shouldReturn` (False, soFar - 1)
                     back >> renamePath away folder'
                     opened'
-                    ((folder' `isPrefixOf`) . statusLine <$> state) `shouldReturn` False
+                    unreadable <$> state `shouldReturn` Nothing
                     plays [Enter] `shouldReturn` (False, soFar)
         it "are right after a search that was given up at any point" $ inTemporaryDirectory $ \directory -> playedIn directory $ \Folder' {opened', openedFor, plays, remain, passes} -> do
             let name = \letter -> directory </> letter : ".toml"
