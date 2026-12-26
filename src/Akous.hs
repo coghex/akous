@@ -1,5 +1,5 @@
 -- | Read tracks, effects, instruments, their recordings and MIDI scores from files, and play a
--- track through the sound card. Or prepare synthesized and sampled instruments, render
+-- track and effects through the sound card. Or prepare synthesized and sampled instruments, render
 -- timed notes and effects to stereo memory, and write the result to a WAV file.
 --
 -- Music and effects meet only at the output. Music instruments pass through
@@ -71,6 +71,10 @@ module Akous
     , stop
     , seek
     , setMusicLevel
+    , prepareEffect
+    , PreparedEffect
+    , trigger
+    , setEffectsLevel
     , Accepted (..)
     , status
     , Status (..)
@@ -81,7 +85,7 @@ import Akous.Audio (Audio (..), audioPeak, audioSamples, foldPieces, writeWav)
 import Akous.Cues (withCues)
 import Akous.Effect (Effect (..), checkEffect, checkInstruments)
 import Akous.EffectFile (loadEffect)
-import Akous.Engine (Material, Performance, createPerformance, destroyPerformance)
+import Akous.Engine (CoreEffect, Cue, Material, Performance, Voices, createCue, createPerformance, createVoices, destroyCue, destroyPerformance, destroyVoices)
 import Akous.Fault (Fault (..), framesIn, within)
 import Akous.Instrument
 import Akous.InstrumentFile (loadInstrument)
@@ -236,9 +240,6 @@ trackMusic rate track = do
         (Just (Right drums), ControlChange _ _) -> [Event frame place action | (place, _) <- Map.elems drums]
 
 data Instruments
-data CoreEffect
-data CoreEffects
-data Cue
 
 -- An unsafe call holds up every other Haskell thread, so only calls that take a
 -- short, fixed time are unsafe.
@@ -251,12 +252,8 @@ foreign import ccall safe "akous_effect_create" cEffect
 foreign import ccall safe "akous_effect_destroy" cEffectDestroy :: Ptr CoreEffect -> IO ()
 foreign import ccall unsafe "akous_effect_instruments" cEffectInstruments :: Ptr CoreEffect -> IO (Ptr Instruments)
 foreign import ccall safe "akous_effect_prepare" cEffectPrepare :: Ptr CoreEffect -> IO CInt
-foreign import ccall safe "akous_effects_create" cEffects :: Word64 -> CSize -> CDouble -> IO (Ptr CoreEffects)
-foreign import ccall safe "akous_effects_destroy" cEffectsDestroy :: Ptr CoreEffects -> IO ()
-foreign import ccall safe "akous_cue_create" cCue :: Ptr CoreEffects -> Ptr CoreEffect -> IO (Ptr Cue)
-foreign import ccall safe "akous_cue_destroy" cCueDestroy :: Ptr Cue -> IO ()
 foreign import ccall safe "akous_trigger" cTrigger
-    :: Ptr CoreEffects -> Ptr Cue -> Word64 -> CDouble -> CDouble -> IO ()
+    :: Ptr Voices -> Ptr Cue -> Word64 -> CDouble -> CDouble -> IO ()
 foreign import ccall safe "akous_instrument" cInstrument
     :: Ptr Instruments -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
 foreign import ccall unsafe "akous_place" cPlace :: Ptr Instruments -> CSize -> CDouble -> CDouble -> IO ()
@@ -296,9 +293,9 @@ foreign import ccall unsafe "akous_music_levels" cMusicLevels
     :: Ptr Material -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall safe "akous_prepare" cPrepare :: Ptr Material -> IO CInt
 foreign import ccall safe "akous_render" cRender
-    :: Ptr Performance -> Ptr CoreEffects -> CSize -> Ptr CFloat -> IO CInt
+    :: Ptr Performance -> Ptr Voices -> CSize -> Ptr CFloat -> IO CInt
 foreign import ccall unsafe "akous_resume" cResume :: Ptr Performance -> IO ()
-foreign import ccall unsafe "akous_skipped" cSkipped :: Ptr CoreEffects -> IO Word64
+foreign import ccall unsafe "akous_skipped" cSkipped :: Ptr Voices -> IO Word64
 
 -- | Render the sum of the requested block lengths. Each length must be
 -- positive; an empty list renders zero frames. All input is validated before
@@ -313,7 +310,7 @@ render settings music effects blocks =
             withForeignPtr material (renderAudio frames) `finally` finalizeForeignPtr material
   where
     renderAudio frames material =
-        withCues withEffect makeVoices cEffectsDestroy (\voices -> allocated . cCue voices) cCueDestroy (effectsList effects) $ \voices cues ->
+        withCues withEffect makeVoices destroyVoices (\voices -> allocated . createCue voices) destroyCue (effectsList effects) $ \voices cues ->
         bracket (allocated (createPerformance material (voiceCount settings) 0)) destroyPerformance $ \performance -> do
             cResume performance
             buffer <- mallocForeignPtrArray (2 * frames)
@@ -321,8 +318,7 @@ render settings music effects blocks =
             Progress _ _ clamped <- withForeignPtr buffer $ \samples ->
                 foldM (renderBlock performance voices (Boxed.fromList cues) samples) start blocks
             Rendering (Audio (sampleRate settings) frames buffer) clamped <$> cSkipped voices
-    makeVoices = allocated $
-        cEffects (noiseSeed settings) (fromIntegral (effectVoiceCount settings)) (realToFrac (effectsLevel effects))
+    makeVoices = allocated (createVoices (noiseSeed settings) (effectVoiceCount settings) (effectsLevel effects))
     withEffect effect act = do
         core <- newEffect (sampleRate settings) effect
         withForeignPtr core act `finally` finalizeForeignPtr core
@@ -332,7 +328,7 @@ render settings music effects blocks =
 data Progress = Progress !Int ![(Word64, Trigger)] !Bool
 
 -- The core starts an effect at the next frame that it renders, so render up to each trigger.
-renderBlock :: Ptr Performance -> Ptr CoreEffects -> Boxed.Vector (Ptr Cue) -> Ptr CFloat -> Progress -> Int -> IO Progress
+renderBlock :: Ptr Performance -> Ptr Voices -> Boxed.Vector (Ptr Cue) -> Ptr CFloat -> Progress -> Int -> IO Progress
 renderBlock _ _ _ _ progress 0 = pure progress
 renderBlock performance voices cues samples (Progress frame triggers clamped) frames = do
     let (due, later) = span ((<= fromIntegral frame) . triggerFrame . snd) triggers
@@ -359,6 +355,39 @@ prepareTrack akous track = prepareWith akous $ \rate voices seed ->
         Right (music, frames) -> case validate (RenderSettings rate voices 1 seed) music (Effects [] [] 1) [] of
             Left err -> pure (Left err)
             Right _ -> try ((, frames) <$> newMaterial rate seed music)
+
+-- | Prepare an effect to be triggered in an 'Akous', at the rate of its output. This does the
+-- slow work, so that 'trigger' does not have to, and no other call waits for it. The effect is
+-- held to the rules of 'render' at that rate. It is also an error if the 'Akous' is closed, or
+-- is by the time that the effect is ready.
+--
+-- The result can be triggered any number of times. It keeps its own copy of the recordings.
+-- That is freed after nothing refers to the result any more, none of its triggers waits and none
+-- of its notes sounds, so it can be dropped at any time. For a program that prepares and drops
+-- effects all the time, this now and then asks for a major garbage collection: when all effects
+-- together take 32 MB or more, and half of that or more was prepared since it last asked.
+prepareEffect :: Akous -> Effect -> IO (Either RenderError PreparedEffect)
+prepareEffect akous effect = prepareEffectWith akous $ \rate ->
+    -- The default music bus is not for every rate, and has nothing to do with effects.
+    case validate (RenderSettings rate 1 1 0) (Music [] [] [] (MusicBus Nothing Nothing Nothing 1 1)) (Effects [effect] [] 1) [] of
+        Left err -> pure (Left err)
+        Right _ -> try (checkRecordings (effectInstruments effect) >> newEffect rate effect)
+
+-- | Start an effect with the next block of sound, over whatever the music does. This returns at
+-- once, from any thread. It waits for no request about the music.
+--
+-- It is refused when 64 other triggers have not been carried out yet, and when the 'Akous' is
+-- closed. It then changes nothing, not even how those that follow vary. One that is accepted can
+-- still be skipped, because of the effect's limit or because every effect voice is busy, which
+-- 'status' counts. Triggers are carried out in the order in which they were accepted. How each
+-- one varies follows from 'settingsSeed' and that order, as 'render' does it.
+--
+-- The level and the pan are limited to their ranges. If one of them is not a number, the trigger
+-- does nothing. It is then accepted as long as the 'Akous' is open, and counts as no trigger.
+--
+-- Throws a 'RenderError' if another 'Akous' prepared the effect.
+trigger :: Akous -> PreparedEffect -> Placement -> IO Accepted
+trigger akous effect (Placement level pan) = triggerAt akous effect level pan
 
 -- | Everything about valid music that does not change while it plays. It is freed when
 -- nothing refers to it any more.
@@ -582,12 +611,12 @@ validate settings music effects blocks = do
     rate = sampleRate settings
     channels = length (musicChannels music)
     effectCount = length (effectsList effects)
-    validateTrigger previous trigger = do
-        check "triggerFrame (out of order)" (triggerFrame trigger >= previous)
-        check "triggerEffect" (triggerEffect trigger >= 1 && triggerEffect trigger <= effectCount)
-        range "placementLevel" 0 1 (placementLevel (triggerPlacement trigger))
-        range "placementPan" (-1) 1 (placementPan (triggerPlacement trigger))
-        pure (triggerFrame trigger)
+    validateTrigger previous (Trigger frame effect placement) = do
+        check "triggerFrame (out of order)" (frame >= previous)
+        check "triggerEffect" (effect >= 1 && effect <= effectCount)
+        range "placementLevel" 0 1 (placementLevel placement)
+        range "placementPan" (-1) 1 (placementPan placement)
+        pure frame
     validateEvent previous event = do
         check "eventFrame (out of order)" (eventFrame event >= previous)
         check "eventChannel" (eventChannel event >= 1 && eventChannel event <= channels)

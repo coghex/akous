@@ -21,6 +21,7 @@ import HeldUp (heldUp)
 import qualified InstrumentFiles
 import qualified Kits
 import qualified Live
+import qualified LiveEffects
 import qualified Loadings
 import qualified Loops
 import qualified Mono
@@ -473,6 +474,7 @@ main = hspec $ do
     describe "a performance" Places.spec
     describe "the engine" Engines.spec
     describe "playing live" Live.spec
+    describe "effects that play live" LiveEffects.spec
 
     describe "samples with ranges" Ranges.spec
 
@@ -1665,7 +1667,7 @@ main = hspec $ do
                 squeezed c = group (Group Nothing (Just c) Nothing)
                 echoing v = group (Group Nothing Nothing (Just v))
                 bus b = silence {musicBus = b}
-                trigger = Trigger 5 1 (Placement 1 0)
+                once = Trigger 5 1 (Placement 1 0)
                 effect = effectOf sine 69 127 10
                 struck t = Effects [effect] [t] 1
                 varied e = Effects [effect, e] [] 1
@@ -1705,12 +1707,12 @@ main = hspec $ do
                     , (varied effect {effectLimit = Just 0}, "effectLimit")
                     , (varied effect {effectLimit = Just (-1)}, "effectLimit")
                     , (varied effect {effectLimit = Just minBound}, "effectLimit")
-                    , (Effects [effect] [trigger, trigger {triggerFrame = 4}] 1, "triggerFrame")
-                    , (struck trigger {triggerEffect = 2}, "triggerEffect")
-                    , (struck trigger {triggerEffect = 0}, "triggerEffect")
-                    , (struck trigger {triggerEffect = minBound}, "triggerEffect")
-                    , (struck trigger {triggerPlacement = Placement nan 0}, "placementLevel")
-                    , (struck trigger {triggerPlacement = Placement 1 (-1.1)}, "placementPan")
+                    , (Effects [effect] [once, once {triggerFrame = 4}] 1, "triggerFrame")
+                    , (struck once {triggerEffect = 2}, "triggerEffect")
+                    , (struck once {triggerEffect = 0}, "triggerEffect")
+                    , (struck once {triggerEffect = minBound}, "triggerEffect")
+                    , (struck once {triggerPlacement = Placement nan 0}, "placementLevel")
+                    , (struck once {triggerPlacement = Placement 1 (-1.1)}, "placementPan")
                     , (Effects [] [] (-1), "effectsLevel")
                     ]
             forM_ music $ \(input, field) -> render settings input noEffects [1] >>= refused field

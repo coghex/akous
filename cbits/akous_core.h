@@ -26,9 +26,9 @@
  * one thread at a time may use the voices and the cues made for them.
  *
  * The render thread may call akous_block, akous_render, akous_pause, akous_resume,
- * akous_trigger, the functions of a line and those that only read. None of these
- * allocates. Everything else allocates or takes long, and belongs on another thread.
- * Inputs are validated by the caller. */
+ * akous_trigger, akous_effects_level, the functions of a line and those that only read.
+ * None of these allocates. Everything else allocates or takes long, and belongs on another
+ * thread. Inputs are validated by the caller. */
 typedef struct AkousInstruments AkousInstruments;
 typedef struct AkousMaterial AkousMaterial;
 typedef struct AkousPerformance AkousPerformance;
@@ -137,8 +137,10 @@ void akous_effects_destroy(AkousEffects *effects);
  * making it. It takes the effect's own turns through its instruments and takes, so an
  * effect has one cue for its voices. */
 AkousCue *akous_cue_create(const AkousEffects *effects, const AkousEffect *effect);
-/* Only when no voice plays it any more, or after the voices have been destroyed. */
+/* Only when no voice plays it any more, or once nothing more is rendered with the voices. */
 void akous_cue_destroy(AkousCue *cue);
+/* About how many bytes a cue and its effect take together. Any thread may ask. */
+size_t akous_cue_memory(const AkousCue *cue);
 
 /* A performance that goes on from a frame of the score, or waits there, paused. Nothing
  * from before that frame sounds, and each setting has the value that it has there. Null if
@@ -220,6 +222,14 @@ void akous_trigger(AkousEffects *effects, AkousCue *cue, uint64_t number, double
 /* Whether a voice plays a cue at the next frame. If none does, the cue can be destroyed. The
  * time that this takes is bounded by the number of voices. */
 int akous_cue_sounds(const AkousEffects *effects, const AkousCue *cue);
+
+/* The number of the trigger whose note a voice plays at the next frame, or zero if the voice
+ * is free. Voices are counted from zero. */
+uint64_t akous_effect_note(const AkousEffects *effects, size_t voice);
+
+/* From the next frame, move the level of all effects to a value, in 50 ms at a rate, from
+ * where it is by then. That is a line as above. */
+void akous_effects_level(AkousEffects *effects, unsigned rate, double level);
 
 /* How many effects have been skipped so far. */
 uint64_t akous_skipped(const AkousEffects *effects);

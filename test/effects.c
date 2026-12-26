@@ -13,21 +13,12 @@ const char *test_effect_name(size_t index);
 /* Runs a check. Gives what went wrong first, or null if nothing did. */
 const char *test_effect(size_t index);
 
-/* A level on both sides, or noise with everything that needs room in a voice. */
-typedef struct {
-    double value;
-    int rich, mono;
-    unsigned key;
-    double hold, release, cents, decibels;
-    size_t limit;
-} Sound;
-
 typedef struct {
     AkousEffect *effect;
     AkousCue *cue;
 } Made;
 
-static AkousEffect *prepare_effect(Sound sound)
+AkousEffect *prepare_effect(Sound sound)
 {
     static const float audio[] = {0.5f, -0.25f, 1, 0.125f, -1, 0.75f, 0, 0.5f};
     float level[500];

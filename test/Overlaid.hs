@@ -137,9 +137,9 @@ spec = do
             let asked = ["strange.toml@0.3", "a.toml@0.1", "strange.toml@0", "strange.toml@0.02", "strange.toml@0.05", "a.toml@0.3", "strange.toml@0.4", "strange.toml@0.06", "strange.toml@0.07"]
             (music, end) <- loadTrack "track.toml" >>= loaded >>= musicAt 48000
             effects <- mapM (\path -> loadEffect path >>= loaded) ["strange.toml", "a.toml"]
-            let trigger (frame, effect) = Trigger frame effect (Placement 1 0)
+            let starting (frame, effect) = Trigger frame effect (Placement 1 0)
             wanted <- render (RenderSettings 48000 64 16 1) music
-                (Effects effects (map trigger [(0, 1), (960, 1), (2400, 1), (2880, 1), (3360, 1), (4800, 2), (14400, 1), (14400, 2), (19200, 1)]) 1) [fromIntegral end]
+                (Effects effects (map starting [(0, 1), (960, 1), (2400, 1), (2880, 1), (3360, 1), (4800, 2), (14400, 1), (14400, 2), (19200, 1)]) 1) [fromIntegral end]
                 >>= either (fail . show) pure
             -- At most one in two of the first five plays the short recording.
             skippedEffects wanted `shouldSatisfy` (> 0)

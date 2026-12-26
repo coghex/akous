@@ -8,7 +8,7 @@
 #define REPORTS 4
 
 typedef struct {
-    _Atomic uint64_t carried, state, position, length;
+    _Atomic uint64_t carried, state, position, length, skipped;
 } Entry;
 
 typedef struct {
@@ -42,11 +42,37 @@ struct AkousEngine {
 
     Entry reports[REPORTS];
     _Atomic uint64_t reported;
+
+    AkousEffects *effects;
+    size_t effect_voices;
+    /* A trigger with number n goes to place n % AKOUS_TRIGGERS. That holds vacancy(n) once the
+     * one before it there has been carried out, and then the address of its AkousCall. One
+     * exchange puts it there, so no thread can be held up between two halves of that, with
+     * others behind it. */
+    _Atomic uint64_t calls[AKOUS_TRIGGERS];
+    /* The number of the last trigger that was carried out. */
+    _Atomic uint64_t triggered;
+    /* All numbers below this one have been given. So may some from here on, if the threads that
+     * they were given to have not counted them yet. */
+    _Atomic uint64_t next_trigger;
+    /* For each voice the trigger that it plays, or zero. */
+    _Atomic uint64_t notes[];
 };
 
-size_t akous_engine_size(void)
+size_t akous_engine_size(size_t effect_voices)
 {
-    return sizeof(AkousEngine);
+    return sizeof(AkousEngine) + effect_voices * sizeof(_Atomic uint64_t);
+}
+
+/* No address is odd, and none of these is the same as another. */
+static uint64_t vacancy(uint64_t number)
+{
+    return 2 * number + 1;
+}
+
+static int is_vacant(uint64_t place)
+{
+    return place & 1;
 }
 
 size_t akous_engine_limit(void)
@@ -54,10 +80,19 @@ size_t akous_engine_limit(void)
     return AKOUS_PERFORMANCES;
 }
 
-void akous_engine_prepare(AkousEngine *engine, unsigned rate)
+void akous_engine_prepare(AkousEngine *engine, unsigned rate, AkousEffects *effects,
+                          size_t effect_voices)
 {
     memset(engine, 0, sizeof(*engine));
     engine->rate = rate;
+    engine->effects = effects;
+    engine->effect_voices = effect_voices;
+    for (uint64_t number = 1; number <= AKOUS_TRIGGERS; ++number)
+        atomic_init(&engine->calls[number % AKOUS_TRIGGERS], vacancy(number));
+    atomic_init(&engine->triggered, 0);
+    atomic_init(&engine->next_trigger, 1);
+    for (size_t i = 0; i < effect_voices; ++i)
+        atomic_init(&engine->notes[i], 0);
     engine->state = AKOUS_NO_TRACK;
     engine->level = akous_line(rate, 1.0);
     atomic_init(&engine->sent, 0);
@@ -71,6 +106,7 @@ void akous_engine_prepare(AkousEngine *engine, unsigned rate)
         atomic_init(&entry->state, AKOUS_NO_TRACK);
         atomic_init(&entry->position, 0);
         atomic_init(&entry->length, 0);
+        atomic_init(&entry->skipped, 0);
     }
     atomic_init(&engine->reported, 0);
 }
@@ -85,6 +121,51 @@ int akous_engine_send(AkousEngine *engine, uint64_t number, int kind,
     engine->requests[sent % AKOUS_REQUESTS] = (Request){number, kind, performance, frame, level, time};
     atomic_store_explicit(&engine->sent, sent + 1, memory_order_release);
     return 1;
+}
+
+/* Count a number as given, unless that has been done. */
+static void count_given(AkousEngine *engine, uint64_t number)
+{
+    uint64_t next = atomic_load_explicit(&engine->next_trigger, memory_order_relaxed);
+    while (next <= number
+           && !atomic_compare_exchange_weak_explicit(&engine->next_trigger, &next, number + 1,
+                                                     memory_order_release, memory_order_relaxed)) {}
+}
+
+uint64_t akous_engine_trigger(AkousEngine *engine, const AkousCall *call)
+{
+    /* All numbers below this one have been given. */
+    uint64_t number = atomic_load_explicit(&engine->next_trigger, memory_order_acquire);
+    for (;;) {
+        uint64_t triggered = atomic_load_explicit(&engine->triggered, memory_order_acquire);
+        if (number <= triggered)
+            number = triggered + 1;
+        if (number - triggered > AKOUS_TRIGGERS)
+            return 0;
+        uint64_t place = vacancy(number);
+        int mine = atomic_compare_exchange_strong_explicit(
+            &engine->calls[number % AKOUS_TRIGGERS], &place, (uint64_t)(uintptr_t)call,
+            memory_order_acq_rel, memory_order_acquire);
+        count_given(engine, number);
+        if (mine)
+            return number;
+        /* What was there before has been carried out, so another thread has taken this one. */
+        ++number;
+    }
+}
+
+/* A note stays with its voice. So one that has been carried out and that no voice has any more
+ * is over, even if the voices are looked at one after another. */
+uint64_t akous_engine_effects(const AkousEngine *engine, uint64_t *playing, size_t *count)
+{
+    uint64_t triggered = atomic_load_explicit(&engine->triggered, memory_order_acquire);
+    *count = 0;
+    for (size_t i = 0; i < engine->effect_voices; ++i) {
+        uint64_t note = atomic_load_explicit(&engine->notes[i], memory_order_acquire);
+        if (note)
+            playing[(*count)++] = note;
+    }
+    return triggered;
 }
 
 AkousPerformance *akous_engine_collect(AkousEngine *engine)
@@ -126,6 +207,7 @@ static void report(AkousEngine *engine)
     atomic_store_explicit(&entry->state, (uint64_t)engine->state, memory_order_release);
     atomic_store_explicit(&entry->position, position, memory_order_release);
     atomic_store_explicit(&entry->length, engine->length, memory_order_release);
+    atomic_store_explicit(&entry->skipped, akous_skipped(engine->effects), memory_order_release);
     atomic_store_explicit(&engine->reported, number, memory_order_release);
 }
 
@@ -138,6 +220,7 @@ void akous_engine_report(const AkousEngine *engine, AkousReport *found)
         found->state = atomic_load_explicit(&entry->state, memory_order_acquire);
         found->position = atomic_load_explicit(&entry->position, memory_order_acquire);
         found->length = atomic_load_explicit(&entry->length, memory_order_acquire);
+        found->skipped = atomic_load_explicit(&entry->skipped, memory_order_acquire);
         uint64_t latest = atomic_load_explicit(&engine->reported, memory_order_acquire);
         if (latest - number < REPORTS - 1) {
             found->number = number;
@@ -262,6 +345,9 @@ static void carry_out(AkousEngine *engine, const Request *request)
     case AKOUS_SET_LEVEL:
         akous_line_go(&engine->level, request->level);
         break;
+    case AKOUS_SET_EFFECTS_LEVEL:
+        akous_effects_level(engine->effects, engine->rate, request->level);
+        break;
     default:
         break;
     }
@@ -282,6 +368,42 @@ static void take_requests(AkousEngine *engine, uint64_t time)
     }
 }
 
+/* Say what each voice plays. */
+static void show_notes(AkousEngine *engine)
+{
+    for (size_t i = 0; i < engine->effect_voices; ++i)
+        atomic_store_explicit(&engine->notes[i], akous_effect_note(engine->effects, i),
+                              memory_order_release);
+}
+
+/* The trigger with a number, or null if it is not there yet. */
+static const AkousCall *call_of(const AkousEngine *engine, uint64_t number)
+{
+    uint64_t place = atomic_load_explicit(&engine->calls[number % AKOUS_TRIGGERS],
+                                          memory_order_acquire);
+    return is_vacant(place) ? NULL : (const AkousCall *)(uintptr_t)place;
+}
+
+static void take_triggers(AkousEngine *engine, uint64_t time)
+{
+    uint64_t triggered = atomic_load_explicit(&engine->triggered, memory_order_relaxed);
+    /* No more than were there at the start, for others may come all the time. */
+    for (int i = 0; i < AKOUS_TRIGGERS; ++i) {
+        uint64_t number = triggered + 1;
+        const AkousCall *call = call_of(engine, number);
+        if (!call || call->time > time)
+            break;
+        akous_trigger(engine->effects, call->cue, number, call->level, call->pan);
+        /* In this order: whoever finds it carried out also finds the voice that plays it, and
+         * its place vacant. */
+        show_notes(engine);
+        atomic_store_explicit(&engine->calls[number % AKOUS_TRIGGERS],
+                              vacancy(number + AKOUS_TRIGGERS), memory_order_release);
+        atomic_store_explicit(&engine->triggered, number, memory_order_release);
+        triggered = number;
+    }
+}
+
 void akous_engine_render(AkousEngine *engine, size_t frames, float *output)
 {
     akous_engine_render_at(engine, UINT64_MAX, frames, output);
@@ -290,6 +412,7 @@ void akous_engine_render(AkousEngine *engine, size_t frames, float *output)
 void akous_engine_render_at(AkousEngine *engine, uint64_t time, size_t frames, float *output)
 {
     take_requests(engine, time);
+    take_triggers(engine, time);
     while (frames) {
         size_t count = frames;
         int playing = engine->state == AKOUS_PLAYING;
@@ -300,12 +423,13 @@ void akous_engine_render_at(AkousEngine *engine, uint64_t time, size_t frames, f
         }
         int none = !engine->parts[0].performance;
         akous_block(engine->parts + none, 1 + engine->fading - (size_t)none, &engine->level,
-                    NULL, count, output);
+                    engine->effects, count, output);
         output += 2 * count;
         frames -= count;
         if (playing && akous_position(engine->parts[0].performance) == engine->length)
             finish(engine);
     }
+    show_notes(engine);
     /* In this order, so that the report is out before anything that it lets go of is. */
     report(engine);
     clear_faded(engine);
@@ -318,7 +442,14 @@ uint64_t akous_engine_idle_until(const AkousEngine *engine)
         || (engine->state == AKOUS_FINISHED && engine->parts[0].performance);
     if (engine->state == AKOUS_PLAYING || fades)
         return 0;
-    if (taken == atomic_load_explicit(&engine->sent, memory_order_acquire))
-        return UINT64_MAX;
-    return engine->requests[taken % AKOUS_REQUESTS].time;
+    for (size_t i = 0; i < engine->effect_voices; ++i) {
+        if (akous_effect_note(engine->effects, i))
+            return 0;
+    }
+    uint64_t next = UINT64_MAX;
+    if (taken != atomic_load_explicit(&engine->sent, memory_order_acquire))
+        next = engine->requests[taken % AKOUS_REQUESTS].time;
+    const AkousCall *call =
+        call_of(engine, atomic_load_explicit(&engine->triggered, memory_order_relaxed) + 1);
+    return call && call->time < next ? call->time : next;
 }
