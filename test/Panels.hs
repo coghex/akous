@@ -5,7 +5,8 @@ import Akous.LoadError (loadError)
 import Control.Monad
 import Data.IORef
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.List (sortOn)
+import Data.Maybe (isJust, listToMaybe)
 import Player
 import Players hiding (spec)
 import Test.Hspec hiding (before)
@@ -77,7 +78,7 @@ spec = do
             press stage keys
             using stage Nothing
             is <- readIORef (now stage)
-            is {effects = effects was, versions = versions was, searches = searches was, effectReading = effectReading was} `shouldBe` was
+            is {effects = effects was, versions = versions was, searches = searches was, effectChosen = effectChosen was, effectReading = effectReading was} `shouldBe` was
             -- The keys belong to that pane again.
             press stage [Up]
             (\state -> (row state, highlighted (trackView state))) <$> readIORef (now stage) `shouldReturn` (if before == Tracks then (0, Title) else (1, Title))
@@ -431,25 +432,88 @@ spec = do
             happens stage (Found 1 (files [("Buzz", a), ("Strike", b)], []))
             loads' 1 a "Buzz" 1 >> loads' 1 b "Strike" 2
             forM_ [(One, "Buzz", a, 1), (Two, "Strike", b, 2), (Enter, "Buzz", a, 1)] $ \what -> writeIORef (actions stage) [] >> plays what
-            -- Now b is Buzz, and first in the list.
+            -- Now b is Buzz. The rows move only with what plays.
             press stage [EffectsKey, EffectsKey]
             happens stage (Found 2 (files [("Buzz", b), ("Strike", a)], []))
-            shows' stage [("Strike", On), ("Buzz", On)]
+            shows' stage [("Buzz", On), ("Strike", On)]
             writeIORef (actions stage) []
-            mapM_ plays [(One, "Strike", b, 2), (Two, "Buzz", a, 1), (Enter, "Buzz", a, 1)]
+            mapM_ plays [(One, "Buzz", a, 1), (Two, "Strike", b, 2), (Enter, "Buzz", a, 1)]
             loads' 2 b "Buzz" 12
+            -- With equal titles they are in the order of their paths.
             shows' stage [("Buzz", On), ("Buzz", On)]
-            mapM_ plays [(One, "Buzz", b, 12), (Two, "Buzz", a, 1), (Enter, "Buzz", a, 1)]
+            mapM_ plays [(One, "Buzz", a, 1), (Two, "Buzz", b, 12), (Enter, "Buzz", a, 1)]
             loads' 2 a "Strike" 11
             shows' stage [("Buzz", On), ("Strike", On)]
             mapM_ plays [(One, "Buzz", b, 12), (Two, "Strike", a, 11), (Enter, "Strike", a, 11)]
             -- One that cannot be played has the title that was found.
             press stage [EffectsKey, EffectsKey]
             happens stage (Found 3 (files [("Ash", a), ("Buzz", b), ("Vent", "music/v.toml")], []))
-            shows' stage [("Strike", On), ("Buzz", On), ("Vent", NotReady)]
+            shows' stage [("Buzz", On), ("Strike", On), ("Vent", NotReady)]
             press stage [Three] >> says stage "Vent was not ready yet"
             happens stage (Tried 3 a (Broken "a.toml: is broken"))
             shows' stage [("Ash", On), ("Buzz", On), ("Vent", NotReady)]
+        it "is in the order of the titles that it shows, with the same one highlighted, wherever that goes" $ forM_ [InList, InDetails] $ \part -> withA $ \stage -> do
+            let path letter = "music/" ++ letter : ".toml"
+                paths = map path ['a' .. 'l']
+                titles = ["T" ++ letter : "" | letter <- ['a' .. 'l']]
+                loads' number letter title effect = happens stage (Tried number (path letter) (Version title Nothing effect))
+                -- The rows, the numbers, the highlighted one and its details.
+                are rows' (chosen, title, effect) = do
+                    state <- readIORef (now stage)
+                    [(listedName row', listedPath row') | row' <- concat (shownEffects state)] `shouldBe` rows'
+                    writeIORef (actions stage) []
+                    press stage [One .. Nine]
+                    played' <- reverse <$> readIORef (actions stage)
+                    [(name, file) | Ask (Sound file name _ _) <- played'] `shouldBe` [row' | row' <- take 9 rows', snd row' /= path 'l']
+                    writeIORef (actions stage) []
+                    press stage [Enter] >> did stage [Ask (Sound (path chosen) title 95 effect)]
+                    effectRow state `shouldBe` length (takeWhile ((/= path chosen) . snd) rows')
+                    using stage (Just part)
+                    (\view -> (highlighted view, lookup File (details view))) . effectView <$> readIORef (now stage) `shouldReturn` (if part == InDetails then File else Level, Just (drop 6 (path chosen)))
+                start = zip titles paths
+                without letter = filter ((/= path letter) . snd)
+            press stage [EffectsKey]
+            happens stage (Found 1 ([Listed title file Nothing | (title, file) <- start], []))
+            forM_ (zip3 ['a' .. 'k'] titles [1 ..]) $ \(letter, title, effect) -> loads' 1 letter title effect
+            -- The one in row 9, at a level of its own.
+            press stage (replicate 8 Down ++ [Open, Quieter] ++ (if part == InDetails then [Down] else [Back]))
+            are start ('i', "Ti", 9)
+            -- Another goes from behind the ninth row to the front, and the highlighted one to row 10.
+            loads' 1 'k' "Ash" 11
+            are (("Ash", path 'k') : without 'k' start) ('i', "Ti", 9)
+            -- Letters count as in the search, whatever their case.
+            loads' 1 'k' "tAA" 11
+            are (take 1 start ++ ("tAA", path 'k') : drop 1 (without 'k' start)) ('i', "Ti", 9)
+            -- The highlighted one goes there itself.
+            loads' 1 'i' "Aa" 9
+            are (("Aa", path 'i') : take 1 start ++ ("tAA", path 'k') : drop 1 (without 'i' (without 'k' start))) ('i', "Aa", 9)
+            -- An equal title comes after it or before it, by the path.
+            loads' 1 'k' "Aa" 11
+            are (("Aa", path 'i') : ("Aa", path 'k') : without 'i' (without 'k' start)) ('i', "Aa", 9)
+            loads' 1 'c' "Aa" 3
+            are (("Aa", path 'c') : ("Aa", path 'i') : ("Aa", path 'k') : without 'c' (without 'i' (without 'k' start))) ('i', "Aa", 9)
+            -- One that breaks takes back the title that was found, and its row.
+            happens stage (Tried 1 (path 'c') (Broken "is broken"))
+            rows' <- concat . shownEffects <$> readIORef (now stage)
+            map listedPath rows' `shouldBe` map path "ikabcdefghjl"
+            effectRow <$> readIORef (now stage) `shouldReturn` 0
+            happens stage (Tried 1 (path 'i') (Broken "is broken"))
+            effectRow <$> readIORef (now stage) `shouldReturn` 9
+            press stage [Enter] >> says stage "is broken"
+            using stage (Just part)
+        it "highlights the one in the same row if the highlighted one is gone, by the rows that were shown" $ onStage abc $ \stage -> do
+            press stage [EffectsKey]
+            let files titles = [Listed title ("music/" ++ file ++ ".toml") Nothing | (title, file) <- titles]
+            happens stage (Found 1 (files [("A", "a"), ("B", "b"), ("C", "c")], []))
+            -- It is the last row now.
+            happens stage (Tried 1 "music/a.toml" (Version "Z" Nothing 1)) >> onRow stage 2
+            -- The keys go through the rows as they are shown.
+            forM_ [(Up, "c"), (Up, "b"), (Up, "b"), (Down, "c"), (Down, "a"), (Down, "a")] $ \(key, file) -> do
+                press stage [key]
+                effectChosen <$> readIORef (now stage) `shouldReturn` Just ("music/" ++ file ++ ".toml")
+            press stage [EffectsKey, EffectsKey]
+            happens stage (Found 2 (files [("B", "b"), ("C", "c"), ("D", "d"), ("E", "e")], [])) >> onRow stage 2
+            press stage [Enter] >> says stage "D was not ready yet"
         it "takes away a notice of the search before that is not true any more" $ onStage abc $ \stage -> do
             let search number names bad = press stage [EffectsKey, EffectsKey] >> happens stage (Found number (map listed names, [loadError file "is bad" | file <- bad]))
             press stage [EffectsKey]
@@ -569,6 +633,8 @@ spec = do
                     modifyIORef' dice (\n -> (n * 1103515245 + 12345) `mod` 2147483648)
                     (\n -> n `div` 65536 `mod` sides) <$> readIORef dice
                 paths = ["music/" ++ letter : ".toml" | letter <- "abcdefghijkl"]
+                -- The chances of a key.
+                pressing = [6 .. 9]
                 titleFor = (\n -> "Title " ++ show n) <$> roll 6
             -- Of the last search: what it found, and what came of each. Titles have nothing to do
             -- with paths, and can change at any time.
@@ -576,6 +642,7 @@ spec = do
             replicateM_ 120 $ do
                 last' <- searches <$> readIORef (now stage)
                 chance <- roll 10
+                before <- readIORef (now stage)
                 number <- (\late -> if late == 0 then max 0 (last' - 1) else last') <$> roll 4
                 case chance of
                     0 -> do
@@ -602,7 +669,7 @@ spec = do
                 done <- readIORef (actions stage)
                 writeIORef (actions stage) []
                 -- What plays is what the list says.
-                let shown = [(title', path) | (title, path) <- maybe [] id names, let title' = case Map.lookup path versions' of { Just (Version other _ _) -> other; _ -> title }]
+                let shown = sortOn (\(title, path) -> (title, path)) [(title', path) | (title, path) <- maybe [] id names, let title' = case Map.lookup path versions' of { Just (Version other _ _) -> other; _ -> title }]
                 forM_ [(title, path, effect) | Ask (Sound path title _ effect) <- done] $ \(title, path, effect) -> do
                     (seed, Map.lookup path versions') `shouldBe` (seed, Just (Version title Nothing effect))
                     (seed, shown) `shouldSatisfy` (((title, path) `elem`) . snd)
@@ -615,6 +682,11 @@ spec = do
                     _ -> pure ()
                 (seed, map (\effect -> (listedName effect, listedPath effect)) <$> shownEffects state) `shouldBe` (seed, shown <$ names)
                 let count = length shown
+                -- The highlighted one stays while it is there, unless a key was pressed.
+                (seed, effectChosen state) `shouldSatisfy` (\(_, path) -> maybe (count == 0) (`elem` map snd shown) path)
+                when (effectChosen before /= effectChosen state && not (chance `elem` pressing)) $
+                    (seed, effectChosen before) `shouldSatisfy` (maybe True (`notElem` map snd shown) . snd)
+                (seed, effectChosen state) `shouldBe` (seed, listToMaybe (drop (effectRow state) (map snd shown)))
                 (seed, effectRow state) `shouldSatisfy` (\(_, at') -> at' >= 0 && at' <= max 0 (count - 1))
                 when (panel state == Just InDetails) $ (seed, count) `shouldSatisfy` ((> 0) . snd)
                 (seed, null (details (effectView state))) `shouldBe` (seed, count == 0)

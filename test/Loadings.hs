@@ -7,7 +7,7 @@ import Control.Exception (AsyncException (ThreadKilled), finally, throwIO, try)
 import Control.Monad
 import Data.IORef
 import qualified Graphics.Vty as Vty
-import Player (Event (..), Key (..), Known (..), Player (..), Seen (..), Version (..), begin, statusLine)
+import Player (Event (..), Key (..), Known (..), Player (..), Seen (..), Version (..), begin, shownEffects, statusLine)
 import Playing
 import Akous.Live (PreparedEffect (..))
 import Live (countFreed, countMaterial, eventually, withDesk, withDeskOf, Desk (..), advance)
@@ -37,6 +37,7 @@ import Tracks (put, putBytes, tone)
 data Folder' = Folder'
     { opened' :: IO ()
     , openedFor :: Int -> IO ()
+    , openedThen :: [Key] -> IO ()
     , plays :: [Key] -> IO (Bool, Word64)
     , remain :: Int -> IO ()
     , passes :: Int -> IO ()
@@ -251,7 +252,8 @@ spec = do
             readIORef freed `shouldReturn` (9 :: Int)
 
         -- The player with a folder. 'opened' opens the panel, also again, until all are loaded or the
-        -- search is given up after some events. 'plays' presses keys, and gives whether something is
+        -- search is given up after some events, or 'openedThen' with keys before the first event comes.
+        -- 'plays' presses keys, and gives whether something is
         -- heard at once and how many were skipped so far.
         let playedIn directory action = withDeskOf 16 8000 $ \desk -> do
                 let akous = deskAkous desk
@@ -267,13 +269,15 @@ spec = do
                         modifyIORef told (event :)
                         forM_ [effectCue effect | Tried _ _ (Version _ _ effect) <- [event]] $ \cue -> modifyIORef' given (+ 1) >> countFreed freed cue
                     happens event = readIORef player >>= \now -> follow akous background now event >>= \(next, _) -> writeIORef player $! next
-                    openedFor count = do
+                    openedFor count = openedWith count []
+                    openedWith count keys = do
                         writeIORef left count
                         isOpen <- (/= Nothing) . panel <$> readIORef player
                         when isOpen (happens (Pressed EffectsKey))
                         happens (Pressed EffectsKey)
                         events <- reverse <$> readIORef told
-                        writeIORef told [] >> mapM_ happens events
+                        writeIORef told []
+                        mapM_ (happens . Pressed) keys >> mapM_ happens events
                     plays keys = do
                         mapM_ (happens . Pressed) keys
                         output <- advance desk 80
@@ -281,7 +285,7 @@ spec = do
                     -- As many as were given and are not freed, one for each time it was given.
                     remain expected = eventually ("only " ++ show expected ++ " held") $
                         performMajorGC >> threadDelay 1000 >> ((== expected) <$> ((-) <$> readIORef given <*> readIORef freed))
-                () <- action (Folder' (openedFor maxBound) openedFor plays remain (void . advance desk) (readIORef player))
+                () <- action (Folder' (openedFor maxBound) openedFor (openedWith maxBound) plays remain (void . advance desk) (readIORef player))
                 pure ()
             long file = put file ["instruments = ['patch.toml']", "key = 60", "hold_ms = 60000", "limit = 1"]
         it "that have not changed go on, with their limit, and those that have begin anew" $ inTemporaryDirectory $ \directory -> playedIn directory $ \Folder' {opened', plays} -> do
@@ -329,6 +333,16 @@ spec = do
             remain 1
             renameFile (name 30) (name 0) >> opened' >> remain 1
             effectLevels <$> state `shouldReturn` Map.fromList [(name 0, 95)]
+        it "that are gone or changed are freed with the panel closed too" $ inTemporaryDirectory $ \directory -> playedIn directory $ \Folder' {opened', openedThen, plays, remain} -> do
+            let name letter = directory </> letter : ".toml"
+            put (directory </> "patch.toml") tone >> mapM_ (long . name) "ab"
+            opened' >> remain 2
+            -- The highlighted one is gone, and the other is another.
+            removeFile (name 'a') >> put (name 'b') ["instruments = ['patch.toml']", "key = 61", "hold_ms = 1"]
+            openedThen [EffectsKey] >> remain 1
+            removeFile (name 'b')
+            openedThen [EffectsKey] >> remain 0
+            plays [] `shouldReturn` (False, 0)
         it "that are gone are held only while they sound, however often is searched" $ inTemporaryDirectory $ \directory -> playedIn directory $ \Folder' {opened', plays, remain, passes} -> do
             let name n = directory </> "e" ++ show (n :: Int) ++ ".toml"
                 others = forM_ [2 .. 60] (long . name)
@@ -383,6 +397,29 @@ spec = do
                 opened' >> plays all' `returns` (True, soFar + 3)
             mapM_ (removeFile . name) "abc" >> opened'
             passes 9000 >> remain 0
+        it "are in the order of their titles, also if one was edited after the search and before it was loaded" $ inTemporaryDirectory $ \directory -> silently $ \akous -> do
+            let file name title = put (directory </> name ++ ".toml") ["title = '" ++ title ++ "'", "instruments = ['patch.toml']", "key = 60", "hold_ms = 5"]
+            put (directory </> "patch.toml") tone >> file "one" "Buzz" >> file "two" "Strike"
+            told <- newIORef []
+            remembered <- newMVar Map.empty
+            player <- newIORef (begin directory ([], []))
+            let background = Background (const (pure ())) $ \number -> findEffects akous remembered directory number $ \event -> do
+                    modifyIORef told (event :)
+                    -- The first is loaded, and the second not yet.
+                    case event of { Tried {} -> file "two" "Ash"; _ -> pure () }
+                happens event = readIORef player >>= \now -> follow akous background now event >>= \(next, _) -> writeIORef player $! next
+                names = map listedName . concat . shownEffects <$> readIORef player
+            happens (Pressed EffectsKey)
+            [first', second, third] <- reverse <$> readIORef told
+            happens first' >> names `returns` ["Buzz", "Strike"]
+            happens second >> names `returns` ["Buzz", "Strike"]
+            happens third >> names `returns` ["Ash", "Buzz"]
+            -- The first number is the first row, and Enter still plays Buzz.
+            forM_ [(One, "two"), (Enter, "one")] $ \(key, name) -> do
+                modifyIORef player (\now -> now {lights = Map.empty})
+                happens (Pressed key)
+                Map.keys . lights <$> readIORef player `shouldReturn` [directory </> name ++ ".toml"]
+
         it "are the same for two searches at once" $ inTemporaryDirectory $ \directory -> silently $ \akous -> do
             -- Long, so that preparing one takes a while.
             Bytes.writeFile (directory </> "take.wav") (wav pcm16 (Bytes.replicate 2000000 1))

@@ -30,6 +30,7 @@ module Player
     , Row (..)
     , rows
     , shownEffects
+    , effectRow
     , Light (..)
     , lit
     , View (..)
@@ -53,7 +54,7 @@ import qualified Data.Set as Set
 import Data.Word (Word64)
 import Layout (clean, cut, detailPane, effectPane, wrap)
 import System.FilePath (addTrailingPathSeparator)
-import TrackList (Entry (..), Listed (..))
+import TrackList (Entry (..), Listed (..), byName)
 
 -- | The player, given what a track is once it can be played, and a name that tells one such
 -- track from another without holding its recordings, and what an effect is once it can be
@@ -92,10 +93,12 @@ data Player name effect prepared = Player
     , searches :: Int
     -- ^ How often effects have been looked for. Only what the last search gives counts.
     , effects :: Maybe [Listed]
-    -- ^ As the last search found them, see 'shownEffects'. There are none before the first has.
+    -- ^ What the last search found. What there is to see of it is 'shownEffects'. There are none
+    -- before the first has ended.
     , versions :: Map.Map FilePath (Version effect)
     -- ^ How each of them was when it was last loaded. One that has not been is not here.
-    , effectRow :: Int
+    , effectChosen :: Maybe FilePath
+    -- ^ The highlighted one, if there are any. Its row can change, see 'effectRow'.
     , effectReading :: Reading
     , effectLevels :: Map.Map FilePath Int
     -- ^ In percent, where it is not 100.
@@ -189,7 +192,7 @@ begin folder' (found, problems) = Player
     { folder = folder', entries = found, opened = Set.empty, row = 0, pane = Tracks, inspected = Nothing, reading = atStart, size = (80, 24)
     , levels = Map.empty, known = Map.empty, loading = Idle, notice = first, repeating = False, mayRepeat = False
     , seen = Seen Nothing Stopped 0 0 1 [] 0 0, played = Map.empty
-    , panel = Nothing, searches = 0, effects = Nothing, versions = Map.empty, effectRow = 0, effectReading = atStart
+    , panel = Nothing, searches = 0, effects = Nothing, versions = Map.empty, effectChosen = Nothing, effectReading = atStart
     , effectLevels = Map.empty, lights = Map.empty }
   where
     first | null problems, null found = Just (Problem ("No tracks found in " ++ folder'))
@@ -317,12 +320,11 @@ lightTime = 180000000
 -- | The effects are these from now on. Those that were there before stay as they were loaded last,
 -- until they are loaded again.
 listed :: [Listed] -> Player name effect prepared -> Player name effect prepared
-listed found player = case findIndex ((== before) . Just . listedPath) found of
-    Just index -> now {effectRow = index}
-    -- It is gone, and so are its details.
-    Nothing -> now {effectRow = within (length found) (effectRow player), effectReading = atStart, panel = InList <$ panel player}
+listed found player
+    | isJust (chosenEffect now) = now
+    -- It is gone, and so are its details. The one in its row is highlighted now, or the last.
+    | otherwise = now {effectChosen = pathInRow (within (length found) (effectRow player)) now, effectReading = atStart, panel = InList <$ panel player}
   where
-    before = listedPath <$> chosenEffect player
     now = player {effects = Just found, versions = Map.restrictKeys (versions player) (Set.fromList (map listedPath found))}
 
 -- | The notice after a search that met these problems.
@@ -380,18 +382,17 @@ pressInPanel part key player = case key of
     Enter -> Just (playEffect (chosenEffect player))
     Quieter -> only (change (-5))
     Louder -> only (change 5)
-    _ | key >= One -> Just (playEffect (listToMaybe (drop (fromEnum key - fromEnum One) found)))
+    _ | key >= One -> Just (playEffect (inRow (fromEnum key - fromEnum One) player))
       | otherwise -> Nothing
   where
     only next = Just (next, Nothing)
-    found = fromMaybe [] (shownEffects player)
     closed = player {panel = Nothing}
     back = if part == InDetails then player {panel = Just InList} else closed
     move by
         | part == InDetails = player {effectReading = moved by (effectView player)}
         | next == effectRow player = player
-        | otherwise = player {effectRow = next, effectReading = atStart}
-      where next = within (length found) (effectRow player + by)
+        | otherwise = player {effectChosen = pathInRow next player, effectReading = atStart}
+      where next = within (maybe 0 length (effects player)) (effectRow player + by)
     change by = case chosenEffect player of
         Just effect | part == InDetails, highlighted (effectView player) == Level ->
             player {effectLevels = Map.insert (listedPath effect) (changed by (effectLevelOf (listedPath effect) player)) (effectLevels player)}
@@ -510,10 +511,11 @@ rows player = concatMap shown (entries player)
 titleOf :: Player name effect prepared -> Listed -> String
 titleOf player track = maybe (listedName track) knownTitle (Map.lookup (listedPath track) (known player))
 
--- | The effects in the list, in the order of the last search. Each has the title of the version
--- that plays, which can be an earlier one, or that in the list if none does.
+-- | The effects in the list, in the order of the titles that they have there. That is the title of
+-- the version that plays, which can be older or newer than what the last search found, or if none
+-- plays that of the search.
 shownEffects :: Player name effect prepared -> Maybe [Listed]
-shownEffects player = map titled <$> effects player
+shownEffects player = byName . map titled <$> effects player
   where
     titled effect = case Map.lookup (listedPath effect) (versions player) of
         Just (Version title _ _) -> effect {listedName = title}
@@ -521,7 +523,21 @@ shownEffects player = map titled <$> effects player
 
 -- | The highlighted one.
 chosenEffect :: Player name effect prepared -> Maybe Listed
-chosenEffect player = listToMaybe (drop (effectRow player) (fromMaybe [] (shownEffects player)))
+chosenEffect player = find ((== effectChosen player) . Just . listedPath) (fromMaybe [] (shownEffects player))
+
+-- | Its row, or the first if there is none.
+effectRow :: Player name effect prepared -> Int
+effectRow player = fromMaybe 0 (findIndex ((== effectChosen player) . Just . listedPath) (fromMaybe [] (shownEffects player)))
+
+-- | The effect in a row, counted from zero.
+inRow :: Int -> Player name effect prepared -> Maybe Listed
+inRow index = listToMaybe . drop index . fromMaybe [] . shownEffects
+
+-- | Its path, worked out at once, or it would hold the versions that there are now.
+pathInRow :: Int -> Player name effect prepared -> Maybe FilePath
+pathInRow index player = case inRow index player of
+    Just (Listed _ !path _) -> Just path
+    Nothing -> Nothing
 
 effectLevelOf :: FilePath -> Player name effect prepared -> Int
 effectLevelOf path = Map.findWithDefault 100 path . effectLevels

@@ -231,12 +231,13 @@ spec = do
         map (\count -> heightsAt (80, 24) sampled {seen = (seen sampled) {seenProblems = replicate count "x"}}) [0 .. 10] `shouldBe` [[10, 9], [9, 9], [8, 9], [7, 9], [6, 9], [5, 9], [5, 8], [5, 7], [5, 6], [5, 5], [9]]
 
     it "keeps the highlighted effect in sight in a list that is longer than the panel, with numbers for nine" $ do
-        let state = withEffects ["Effect " ++ show n ++ "." | n <- [1 .. 30 :: Int]] sample
+        let state = withEffects (map name [1 .. 30]) sample
+            name n = "Effect " ++ ['0' | n < 10] ++ show (n :: Int) ++ "."
             list keys' = [trimmed (take 23 (drop 33 r)) | r <- drop 11 (take 18 (rowsOf (80, 24) (press keys' state)))]
-        list [] `shouldBe` "› · 1 Effect 1." : ["  · " ++ show n ++ " Effect " ++ show n ++ "." | n <- [2 .. 7 :: Int]]
+        list [] `shouldBe` "› · 1 Effect 01." : ["  · " ++ show n ++ ' ' : name n | n <- [2 .. 7]]
         forM_ ([replicate n Down | n <- [0 .. 29]] ++ [replicate 29 Down ++ replicate n Up | n <- [0 .. 29]]) $ \keys' -> do
             let number = effectRow (press keys' state) + 1
-            [r | r <- list keys', "›" `isPrefixOf` r] `shouldBe` ["› · " ++ (if number < 10 then show number else " ") ++ " Effect " ++ show number ++ "."]
+            [r | r <- list keys', "›" `isPrefixOf` r] `shouldBe` ["› · " ++ (if number < 10 then show number else " ") ++ ' ' : name number]
 
     it "says that there are no effects, and that they are looked for" $ do
         let says state = trimmed (drop 33 (rowsOf (80, 24) state !! 11))
@@ -246,7 +247,7 @@ spec = do
     it "names each effect after the version that plays" $ do
         let known = (withEffects ["Ash", "Buzz", "Strike"] sample) {versions = Map.fromList [(effectAt "Ash", Version "Earlier" Nothing 1), (effectAt "Buzz", Broken "is broken")]}
             panelRows = [take 22 (drop 33 line) | line <- drop 11 (rowsOf (80, 24) known)]
-        [name | line <- take 3 panelRows, name <- take 1 [name | name <- ["Earlier", "Ash", "Buzz", "Strike"], name `isInfixOf` line]] `shouldBe` ["Earlier", "Buzz", "Strike"]
+        [name | line <- take 3 panelRows, name <- take 1 [name | name <- ["Earlier", "Ash", "Buzz", "Strike"], name `isInfixOf` line]] `shouldBe` ["Buzz", "Earlier", "Strike"]
 
     it "marks the half of the panel that is in use, and has a colour for each light" $ do
         let looks keys' column = [(char, Vty.attrForeColor look, Vty.attrStyle look) | r <- shot (80, 24) (press keys' sampled), (char, look) <- take 1 (drop column r), char `elem` "›●○!·"]

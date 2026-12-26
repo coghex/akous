@@ -4,6 +4,7 @@ module TrackList
     , Entry (..)
     , listTracks
     , listEffects
+    , byName
     , nameOf
     ) where
 
@@ -54,7 +55,7 @@ listTracks folder = inFolder folder $ do
         pure $ (,) problems $ case tracks of
             [] -> []
             [track] -> [Track track]
-            _ -> [Heading name path (inOrder listed tracks)]
+            _ -> [Heading name path (byName tracks)]
     place (Track track) = listed track
     place (Heading name path _) = (name, path)
 
@@ -64,7 +65,7 @@ listTracks folder = inFolder folder $ do
 listEffects :: FilePath -> IO ([Listed], [LoadError])
 listEffects folder = inFolder folder $ do
     (problems, found) <- filesIn "instruments" folder
-    pure (inOrder listed found, problems)
+    pure (byName found, problems)
 
 -- | Look for something in a folder, if it is one, and put the problems in the order of their paths.
 inFolder :: FilePath -> IO ([a], [LoadError]) -> IO ([a], [LoadError])
@@ -72,6 +73,10 @@ inFolder folder search = try (fileType folder) >>= \kind -> case kind of
     Left err -> pure ([], [unlisted folder err])
     Right Directory -> fmap (sortOn loadErrorFile) <$> search
     Right _ -> pure ([], [loadError folder "is not a folder"])
+
+-- | Files in the order to show them.
+byName :: [Listed] -> [Listed]
+byName = inOrder listed
 
 listed :: Listed -> (String, FilePath)
 listed file = (listedName file, listedPath file)
