@@ -89,8 +89,8 @@ climbs controller line = foldr join [] [(seconds frame, value) | Event frame _ (
     join change runs = [change] : runs
 
 -- An effect of the portfolio: its name, its title, the most milliseconds that it can last,
--- and whether it varies.
-data Expected = Expected { named :: String, titled :: String, longest :: Int, varies :: Bool }
+-- and whether a player hears it often.
+data Expected = Expected { named :: String, titled :: String, longest :: Int, common :: Bool }
 
 six :: [Expected]
 six =
@@ -120,6 +120,27 @@ eachTime atRate count ms effect = do
 
 peakOf :: Vector.Vector Float -> Float
 peakOf = Vector.foldl' (\peak value -> max peak (abs value)) 0
+
+energy :: Vector.Vector Float -> Float
+energy = Vector.sum . Vector.map (^ (2 :: Int))
+
+-- The left side of a part of a sound, from one millisecond to another.
+stretch :: Int -> Int -> Int -> Vector.Vector Float -> Vector.Vector Float
+stretch atRate from to sound = Vector.generate (frame to - frame from) (\n -> sound Vector.! (2 * (frame from + n)))
+  where frame ms = ms * atRate `div` 1000
+
+-- The mean frequency of a sound, where each counts by its energy, squared before the mean.
+meanHz :: Int -> Vector.Vector Float -> Float
+meanHz atRate wave = fromIntegral atRate / pi * asin (sqrt (energy steps / energy wave) / 2)
+  where steps = Vector.zipWith (-) (Vector.drop 1 wave) wave
+
+-- How strong a frequency is, under a window that hides what is further away.
+strengthAt :: Int -> Float -> Vector.Vector Float -> Float
+strengthAt atRate hz wave = sqrt (against cos ^ (2 :: Int) + against sin ^ (2 :: Int))
+  where
+    size = fromIntegral (Vector.length wave)
+    against turn = Vector.sum (Vector.imap (\n value -> value * (1 - cos (2 * pi * fromIntegral n / size))
+        * turn (2 * pi * hz * fromIntegral n / fromIntegral atRate)) wave)
 
 -- The command of the README that plays the effects over the piece, as arguments of akous.
 readmeCommand :: IO [String]
@@ -250,7 +271,7 @@ spec = do
                 (name, any ("# " `isPrefixOf`) text) `shouldBe` (name, True)
             forM_ (zip six effects) $ \(expected, effect) -> do
                 (named expected, isJust (effectLimit effect)) `shouldBe` (named expected, True)
-                when (varies expected) $ do
+                when (common expected) $ do
                     length (effectInstruments effect) `shouldSatisfy` (>= 2)
                     effectPitchVariationCents effect `shouldSatisfy` (> 0)
                     effectLevelVariationDb effect `shouldSatisfy` (> 0)
@@ -273,18 +294,67 @@ spec = do
                         -- It fades out, and is not cut off with a click.
                         check "last millisecond" (peakOf (Vector.slice (end - frames 1) (frames 1) sound) < peak / 20)
 
-            when (varies expected) $ it ("never sound the same twice in a row: " ++ titled expected) $ do
-                effect <- loadEffect (fileOf expected) >>= loaded
-                -- The noise differs each time, so the rest has to differ without it: by the
-                -- instrument alone, and by the variations of one instrument alone.
-                let quiet = effect {effectInstruments = [patch {noises = []} | patch <- effectInstruments effect]}
-                    still = quiet {effectPitchVariationCents = 0, effectLevelVariationDb = 0}
-                    single = quiet {effectInstruments = take 1 (effectInstruments quiet)}
-                    energy = Vector.sum . Vector.map (^ (2 :: Int))
-                forM_ [44100, 48000] $ \atRate -> forM_ [(effect, 0.01), (still, 0.01), (single, 0)] $ \(version, least) -> do
-                    sounds <- eachTime atRate 30 (longest expected) version
-                    [ n | (n, one, next) <- zip3 [1 :: Int ..] sounds (drop 1 sounds)
-                        , energy (Vector.zipWith (-) one next) <= least * energy one ] `shouldBe` []
+        it "never sound the same twice in a row, if the file sets a variation" $ do
+            effects <- mapM (\expected -> loadEffect (fileOf expected) >>= loaded) six
+            forM_ (zip six effects) $ \(expected, effect) -> do
+                let several = length (effectInstruments effect) > 1
+                    decibels = effectLevelVariationDb effect
+                    -- As long as it lasts, which the test before this one limits.
+                    whole = ceiling (effectHoldMs effect + maximum (map (releaseMs . amplitudeEnvelope) (effectInstruments effect)))
+                    pitched = effectPitchVariationCents effect > 0
+                    same version = forM [44100, 48000] $ \atRate -> do
+                        sounds <- eachTime atRate 30 whole version
+                        pure [n | (n, one, next) <- zip3 [1 :: Int ..] sounds (drop 1 sounds), energy (Vector.zipWith (-) one next) <= 0.01 * energy one]
+                    never what version = same version >>= \found -> (named expected, what :: String, found) `shouldBe` (named expected, what, [[], []])
+                    -- The noise differs each time, so the rest has to differ without it.
+                    still = effect {effectInstruments = [patch {noises = []} | patch <- effectInstruments effect], effectPitchVariationCents = 0, effectLevelVariationDb = 0}
+                when (several || pitched || decibels > 0) $ never "as it is" effect
+                when several $ never "by its instruments alone" still
+                when pitched $ never "by its pitch alone"
+                    still {effectInstruments = take 1 (effectInstruments still), effectPitchVariationCents = effectPitchVariationCents effect}
+                -- The same sounds without this variation, noise included, are louder by its gains.
+                when (decibels > 0) $ forM_ [44100, 48000] $ \atRate -> do
+                    [with, without] <- forM [effect, effect {effectLevelVariationDb = 0}] $ \version ->
+                        map peakOf <$> eachTime atRate 30 whole version
+                    let gains = zipWith (/) with without
+                    (named expected, [gain | gain <- gains, gain > 1.0001 || gain < 10 ** (-(realToFrac decibels / 20)) - 0.0001]) `shouldBe` (named expected, [])
+                    (named expected, [gain | (gain, next) <- zip gains (drop 1 gains), gain == next]) `shouldBe` (named expected, [])
+                    maximum gains - minimum gains `shouldSatisfy` (> (1 - 10 ** (-(realToFrac decibels / 20))) / 2)
+
+        -- Only what numbers can show, with much room. How they sound is for a person to judge.
+        it "are what their descriptions say" $ do
+            [strike, thud, tick, buzz, vent, signal] <- mapM (\expected -> loadEffect (fileOf expected) >>= loaded) six
+            let atRate = 48000
+                first effect = eachTime atRate 10 3000 effect
+                hz from to = meanHz atRate . stretch atRate from to
+                each what sounds test = [n | (n, sound) <- zip [1 :: Int ..] sounds, not (test sound)] `shouldBe'` what
+                found `shouldBe'` what = (what :: String, found) `shouldBe` (what, [])
+            -- A bright crack, then a ring. No two of its tones are near a simple ratio.
+            strikes <- first strike
+            each "Strike" strikes (\sound -> hz 0 10 sound > 2000 && hz 0 10 sound > 1.5 * hz 300 400 sound)
+            forM_ (effectInstruments strike) $ \patch -> do
+                let pitches = [1200 * logBase 2 (8 / footage tone) + detuneCents tone | tone <- oscillators patch]
+                    simple = nub [1200 * logBase 2 (fromIntegral n / fromIntegral m) | n <- [1 .. 5 :: Int], m <- [1 .. 5 :: Int], n >= m]
+                length pitches `shouldSatisfy` (>= 3)
+                [(low, high) | low <- pitches, high <- pitches, high > low, any (\cents -> abs (high - low - cents) < 25) simple] `shouldBe` []
+            thuds <- first thud
+            each "Thud" thuds ((< 200) . hz 0 400)
+            ticks <- first tick
+            each "Tick" ticks ((> 1000) . hz 0 30)
+            buzzes <- first buzz
+            each "Buzz" buzzes ((< 1000) . hz 0 200)
+            -- It closes over a second or two.
+            vents <- first vent
+            each "Vent" vents (\sound -> hz 0 50 sound > 4000 && hz 1000 1100 sound < 1000 && energy (stretch atRate 1000 1100 sound) > 0
+                && energy (stretch atRate 2100 3000 sound) == 0)
+            map (null . oscillators) (effectInstruments vent) `shouldBe` [True]
+            -- Two notes, with little between them, below or above.
+            signals <- first signal
+            let keyHz cents = 440 * 2 ** ((fromIntegral (effectKey signal) - 69 + realToFrac cents / 100) / 12)
+                tones = sort (nub [fromIntegral (round (detuneCents tone / 100) * 100 :: Int) | patch <- effectInstruments signal, tone <- oscillators patch]) :: [Double]
+            [low, high] <- pure (map keyHz tones)
+            each "Signal" signals (\sound -> let strong at' = strengthAt atRate at' (stretch atRate 0 260 sound) in
+                minimum (map strong [low, high]) > 5 * maximum (map strong [low * 0.8, sqrt (low * high), high * 1.2]))
 
         aroundAll withStandIns $ it "play over the piece by the command in the README, with nothing clamped or skipped" $ \(directory, _) -> do
             createDirectoryIfMissing True (directory </> effectsFolder)

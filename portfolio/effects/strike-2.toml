@@ -17,7 +17,7 @@ level = 0.25
 
 [[oscillator]]
 waveform = "square"
-footage = 2.27
+footage = 2.4
 level = 0.26
 
 [[oscillator]]
