@@ -55,7 +55,7 @@ busy = render (RenderSettings 44100 5 3 77) music effects [220500]
         [ Strike (3001 * n) patch key velocity (0.3 + fromIntegral (n `mod` 5) / 10) (fromIntegral (n `mod` 9) / 4 - 1) hold
         | n <- [0 .. 69]
         , let (patch, key, velocity, hold) = sounds !! fromIntegral (n * 5 `mod` 7) ] 0.7
-    sounds = [(1, 60, 127, 30), (1, 47, 90, 80), (2, 64, 100, 400), (2, 81, 127, 17.3), (3, 72, 80, 0), (3, 90, 127, 55.5), (4, 52, 110, 120)]
+    sounds = [(1, 60, 127, 30), (3, 47, 90, 80), (2, 64, 100, 400), (2, 81, 127, 17.3), (3, 72, 80, 0), (3, 90, 127, 55.5), (4, 52, 110, 120)]
     swept = Instrument [Oscillator Saw 8 (-6) 0.4 (-0.5), Oscillator Square 16 3 0.3 0.5] [Noise Pink 0.1] []
         (Just (LadderFilter 700 0.4 (Envelope 3 90 0.4 60) 2 1)) (Envelope 4 60 0.7 90) 0.3 0.8 0 Poly
         [Control 74 FilterCutoff 200 5000] []
