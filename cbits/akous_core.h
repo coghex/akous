@@ -15,17 +15,26 @@
  * the state of its compressors, softener and reverbs. Its material must outlive it. Only
  * one thread at a time may use a performance.
  *
- * Effects are played over a performance, and belong to neither. They have instruments and
- * voices of their own, and only one thread at a time may use them.
+ * Effects are played over a performance, and belong to neither. They are made of three
+ * parts too. An AkousEffect is what one effect plays: its instruments and recordings, and
+ * how it varies. Once akous_effect_prepare has completed it, it never changes. AkousEffects
+ * are the voices, the level and the count that all effects share. An AkousCue joins the
+ * two. It has what these voices need to play this effect, and remembers what the effect
+ * played last.
  *
- * The render thread may call akous_block, akous_render, akous_pause, akous_resume, the
- * functions of a line and those that only read. None of these allocates. Everything else
- * allocates or takes long, and belongs on another thread. Inputs are validated by the
- * caller. */
+ * Effects are prepared and cues made on any thread, also while the voices play others. Only
+ * one thread at a time may use the voices and the cues made for them.
+ *
+ * The render thread may call akous_block, akous_render, akous_pause, akous_resume,
+ * akous_trigger, the functions of a line and those that only read. None of these
+ * allocates. Everything else allocates or takes long, and belongs on another thread.
+ * Inputs are validated by the caller. */
 typedef struct AkousInstruments AkousInstruments;
 typedef struct AkousMaterial AkousMaterial;
 typedef struct AkousPerformance AkousPerformance;
+typedef struct AkousEffect AkousEffect;
 typedef struct AkousEffects AkousEffects;
+typedef struct AkousCue AkousCue;
 
 /* Set the instruments, events, changes and levels of a material exactly once, and its
  * groups and bus processors at most once, then call akous_prepare. A zero or null return
@@ -36,15 +45,22 @@ AkousMaterial *akous_material_create(unsigned rate, uint64_t seed, size_t instru
                                      size_t change_count);
 void akous_material_destroy(AkousMaterial *material);
 
-/* The same for effects: set their instruments and triggers, then call
- * akous_effects_prepare. */
-AkousEffects *akous_effects_create(unsigned rate, uint64_t seed, size_t voice_count,
-                                   size_t instrument_count, size_t trigger_count, double level);
-void akous_effects_destroy(AkousEffects *effects);
+/* The same for an effect, which has at least one instrument: set them, and then call
+ * akous_effect_prepare. All of them play its key at its velocity, and have a source there.
+ *
+ * It is held for some frames, and its level applies after that of the instrument. Each
+ * time, its pitch is moved by up to some cents either way, from 0 to 1200, and its level
+ * lowered by up to some decibels. The limit is the number of its notes that can sound at
+ * once, or zero for none. */
+AkousEffect *akous_effect_create(unsigned rate, size_t instrument_count, unsigned key,
+                                 unsigned velocity, double hold, double level, double cents,
+                                 double decibels, size_t limit);
+/* First destroy its cues. */
+void akous_effect_destroy(AkousEffect *effect);
 
-/* The instruments to set, which belong to the material or the effects. */
+/* The instruments to set, which belong to the material or the effect. */
 AkousInstruments *akous_material_instruments(AkousMaterial *material);
-AkousInstruments *akous_effects_instruments(AkousEffects *effects);
+AkousInstruments *akous_effect_instruments(AkousEffect *effect);
 
 /* A note cuts the others of every instrument with the same cut group, or none if it is
  * zero. A group is one more than the index of an instrument in it. */
@@ -85,10 +101,6 @@ void akous_filter(AkousInstruments *set, size_t instrument, double cutoff,
  * note-on, or zero for an unmatched note-off. */
 void akous_event(AkousMaterial *material, size_t index, uint64_t frame, size_t instrument,
                  uint64_t note_id, int note_on, unsigned key, unsigned velocity);
-/* Triggers are in frame/list order. Their frames are counted from the first that is
- * rendered, whatever the music does. */
-void akous_trigger(AkousEffects *effects, size_t index, uint64_t frame, size_t instrument,
-                   unsigned key, unsigned velocity, double level, double pan, double hold);
 /* From its frame, a change moves a setting of an instrument of the music to a value, in
  * 50 ms: the level in a straight line and the cutoff in octaves. The value is one that
  * the setting itself could have, and only an instrument with a filter has a cutoff.
@@ -114,7 +126,19 @@ void akous_music_levels(AkousMaterial *material, double saturation, double level
                         double ceiling);
 
 int akous_prepare(AkousMaterial *material);
-int akous_effects_prepare(AkousEffects *effects);
+int akous_effect_prepare(AkousEffect *effect);
+
+/* The voices of all effects, which are played at the rate that these were prepared for.
+ * Null if allocation fails, as for a cue. */
+AkousEffects *akous_effects_create(uint64_t seed, size_t voice_count, double level);
+void akous_effects_destroy(AkousEffects *effects);
+
+/* A cue is for one effect and the voices that it was made for, and neither is changed by
+ * making it. It takes the effect's own turns through its instruments and takes, so an
+ * effect has one cue for its voices. */
+AkousCue *akous_cue_create(const AkousEffects *effects, const AkousEffect *effect);
+/* Only when no voice plays it any more, or after the voices have been destroyed. */
+void akous_cue_destroy(AkousCue *cue);
 
 /* A performance that goes on from a frame of the score, or waits there, paused. Nothing
  * from before that frame sounds, and each setting has the value that it has there. Null if
@@ -178,7 +202,26 @@ int akous_render(AkousPerformance *performance, AkousEffects *effects, size_t fr
  * made, paused or resumed, it is already what it will be in the next. */
 double akous_setting(const AkousPerformance *performance, size_t instrument, int setting);
 
-/* How many effects have found no free voice so far. */
+/* Start an effect at the next frame rendered, with a level and pan that apply after its
+ * own, or skip it and count that. The number, which is above zero and below 2^63, counts
+ * the triggers of all effects, and those that were skipped too.
+ *
+ * How the effect varies depends on the seed, the number, the effect and the instrument of
+ * its last note that started. It plays any other instrument than that, if it has one. It is
+ * skipped if as many of its notes sound as its limit allows, or if no voice is free, and
+ * then changes nothing else. A note sounds until its release has ended or it is cut, and
+ * one that the new note cuts does not count. Its voice is free 5 ms after the cut, or at
+ * once if it started at this same frame.
+ *
+ * The time that this takes is bounded by the number of voices and the sources of the
+ * instrument. */
+void akous_trigger(AkousEffects *effects, AkousCue *cue, uint64_t number, double level, double pan);
+
+/* Whether a voice plays a cue at the next frame. If none does, the cue can be destroyed. The
+ * time that this takes is bounded by the number of voices. */
+int akous_cue_sounds(const AkousEffects *effects, const AkousCue *cue);
+
+/* How many effects have been skipped so far. */
 uint64_t akous_skipped(const AkousEffects *effects);
 
 #endif

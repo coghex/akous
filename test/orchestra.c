@@ -275,8 +275,8 @@ AkousMaterial *prepare_at(const Orchestra *orchestra, const Score *score, int mi
 Playing begin(const AkousMaterial *material, size_t voices, uint64_t frame, int playing)
 {
     Playing made = {akous_performance_create(material, voices, frame, playing),
-                    akous_effects_create(RATE, 0, 1, 0, 0, 1), 0};
-    check(made.performance && made.effects && akous_effects_prepare(made.effects));
+                    akous_effects_create(0, 1, 1), 0};
+    check(made.performance && made.effects);
     return made;
 }
 

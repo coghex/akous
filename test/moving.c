@@ -12,7 +12,7 @@ int test_settings(unsigned rate, double cutoff, double level,
                   size_t count, const uint64_t *wanted, double *cutoffs, double *levels)
 {
     AkousMaterial *material = akous_material_create(rate, 0, 1, 0, 0, changes);
-    AkousEffects *effects = akous_effects_create(rate, 0, 1, 0, 0, 1.0);
+    AkousEffects *effects = akous_effects_create(0, 1, 1.0);
     AkousPerformance *performance = NULL;
     int ready = material && effects;
     if (ready) {
@@ -23,7 +23,7 @@ int test_settings(unsigned rate, double cutoff, double level,
         for (size_t i = 0; i < changes; ++i)
             akous_change(material, i, frames[i], 0, settings[i], values[i]);
         akous_music_levels(material, 0.0, 1.0, 1.0);
-        ready = ready && akous_prepare(material) && akous_effects_prepare(effects);
+        ready = ready && akous_prepare(material);
     }
     if (ready)
         performance = akous_performance_create(material, 1, 0, 1);

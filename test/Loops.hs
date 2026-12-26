@@ -5,12 +5,13 @@ import Control.Monad (forM, forM_, unless, when)
 import Data.List (sortOn)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
-import Foreign.C.Types (CFloat, CInt (..), CSize (..), CUInt (..))
+import Foreign.C.Types (CDouble (..), CFloat, CInt (..), CSize (..), CUInt (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Array (allocaArray, peekArray, withArrayLen)
 import Foreign.Ptr (Ptr, castPtr)
 import Foreign.Storable (peek)
 import Mono hiding (spec)
+import Strikes (Strike (..), effectOf, striking)
 import Test.Hspec hiding (before)
 
 -- A loop in samples: its start, end and crossfade.
@@ -80,17 +81,21 @@ up x = let (m, e) = decodeFloat x in encodeFloat (m + 1) e
 down x = let (m, e) = decodeFloat x in if m == 2 ^ (52 :: Int) then encodeFloat (2 * m - 1) (e - 1) else encodeFloat (m - 1) e
 
 foreign import ccall safe "test_read" cRead
-    :: CUInt -> CUInt -> Ptr CFloat -> CSize -> CSize -> CSize -> CSize -> CInt -> CInt
+    :: CUInt -> CUInt -> Ptr CFloat -> CSize -> CSize -> CSize -> CSize -> CInt -> CInt -> CDouble
     -> CSize -> Ptr Word64 -> Ptr Double -> Ptr Double -> Ptr Double -> Ptr Word64 -> IO CInt
 
 -- The place and value read at each age, the speed of the copy that is read, and how
 -- many samples all copies hold. Prepared for any transposition up to 127 semitones.
 readAt :: Int -> Recording -> Points -> Int -> [Word64] -> IO ([(Double, Double)], Double, Integer)
-readAt rate (Recording own audio) (start, end, crossfade) semitones ages =
+readAt rate recording points semitones = readMoved rate recording points semitones 0
+
+-- The same moved by cents, and prepared for as many up.
+readMoved :: Int -> Recording -> Points -> Int -> Double -> [Word64] -> IO ([(Double, Double)], Double, Integer)
+readMoved rate (Recording own audio) (start, end, crossfade) semitones cents ages =
     Vector.unsafeWith audio $ \values -> withArrayLen ages $ \count wanted ->
         allocaArray count $ \places -> allocaArray count $ \heard -> alloca $ \speed -> alloca $ \held -> do
             ready <- cRead (fromIntegral rate) (fromIntegral own) (castPtr values) (fromIntegral (Vector.length audio))
-                (fromIntegral start) (fromIntegral end) (fromIntegral crossfade) 127 (fromIntegral semitones)
+                (fromIntegral start) (fromIntegral end) (fromIntegral crossfade) 127 (fromIntegral semitones) (realToFrac cents)
                 (fromIntegral count) wanted places heard speed held
             ready `shouldBe` 1
             (,,) <$> (zip <$> peekArray count places <*> peekArray count heard) <*> peek speed <*> (toInteger <$> peek held)
@@ -156,7 +161,7 @@ spec = do
                         | k < 450 = inside
                         | otherwise = let t = fromIntegral (k - 450) / 250 * pi / 2 in inside * cos t + before * sin t :: Double
                 run part = render (settings 48000) (Music [] [] [] defaultMusicBus)
-                    (Effects [playing [part]] [Trigger 0 1 60 127 1 0 1000] 1) [2000] >>= either (fail . show) pure
+                    (striking [playing [part]] [Strike 0 1 60 127 1 0 1000] 1) [2000] >>= either (fail . show) pure
                 heard = fmap lefts . audioSamples . renderedAudio
             when (before == inside) $ maximum (map abs table) `shouldSatisfy` (> 1.414)
             quiet <- run sample {sampleLevel = 0.5}
@@ -171,10 +176,10 @@ spec = do
             loops = [(1, (0, 1, 0)), (30, (20, 21, 1)), (30, (20, 22, 0)), (40, (20, 23, 3)), (300, (150, 250, 50)), (300, (150, 251, 50)), (4096, (0, 4096, 0)), (5000, (900, 4999, 900))]
 
         it "keep their place up to 2^40 frames, at any speed" $
-            forM_ [ (own, rate, semitones, loop) | (own, rate) <- [(48000, 48000), (44100, 48000), (384000, 8000), (1, 4294967295), (4294967295, 1), (4294967291, 4294967295)]
-                  , semitones <- [-127, -24, 0, 7, 127], loop <- loops ] $ \(own, rate, semitones, (len, points@(start, end, _))) -> do
-                (reads', speed, _) <- readAt rate (grit own len) points semitones far
-                let whole = fromIntegral own / fromIntegral rate * 2 ** (fromIntegral semitones / 12) :: Double
+            forM_ [ (own, rate, semitones, cents, loop) | (own, rate) <- [(48000, 48000), (44100, 48000), (384000, 8000), (1, 4294967295), (4294967295, 1), (4294967291, 4294967295)]
+                  , (semitones, cents) <- [(-127, 0), (-24, 0), (0, 0), (7, 0), (127, 0), (-127, -1200), (0, 1200), (3, -70.3), (127, 1200)], loop <- loops ] $ \(own, rate, semitones, cents, (len, points@(start, end, _))) -> do
+                (reads', speed, _) <- readMoved rate (grit own len) points semitones cents far
+                let whole = fromIntegral own / fromIntegral rate * 2 ** (fromIntegral semitones / 12 + cents / 1200) :: Double
                     halvings = round (logBase 2 (whole / speed)) :: Int
                     scale = 2 ^ halvings :: Integer
                     size = toInteger (end - start)
@@ -280,7 +285,7 @@ spec = do
         it "held as an effect for longer than the recording" $ do
             let config = (settings 48000) {effectVoiceCount = 1}
                 patch = (playing [sample]) {amplitudeEnvelope = Envelope 0 0 1 10}
-                triggers = [Trigger 0 1 62 127 1 0 100, Trigger 5279 1 60 127 1 0 10, Trigger 5280 1 60 127 1 0 10]
+                triggers = [Strike 0 1 62 127 1 0 100, Strike 5279 1 60 127 1 0 10, Strike 5280 1 60 127 1 0 10]
             (output, skipped) <- struck config [patch] triggers 7000
             (expected, _) <- struck config [writtenIn 48000 7000 12 patch] triggers 7000
             output `close` expected
@@ -316,7 +321,7 @@ spec = do
             notes = sortOn eventFrame (concat
                 [ [on (311 * n) channel 69 velocity, off (311 * n + 900 + 700 * (n `mod` 5)) channel 69]
                 | (n, velocity) <- zip [0 .. 40] (cycle [127, 60, 90, 30, 110, 75, 20]), let channel = 1 + fromIntegral (n `mod` 3) `div` 2 ])
-            triggers = [Trigger (411 * n) 1 69 100 1 0 (fromIntegral (n `mod` 4) * 23) | n <- [0 .. 30]]
+            triggers = [Strike (411 * n) 1 69 100 1 0 (fromIntegral (n `mod` 4) * 23) | n <- [0 .. 30]]
         forM_ [(mode, voices) | mode <- [Poly, Mono], voices <- [1, 2, 4, 64]] $ \(mode, voices) -> do
             let config = (settings 44000) {voiceCount = voices, effectVoiceCount = min 3 voices}
             output <- played config [shape mode loops, other] notes 16000
@@ -348,7 +353,7 @@ spec = do
                     , Sample 60 False (0, 127) (0, 127) 0.3 [0] (Just (loopAt 48000 (5, 8, 1))) [grit 48000 10] ]
             patch = (playing parts) {amplitudeEnvelope = Envelope 1 40 0.5 20, instrumentDrive = 0.2, instrumentLevel = 0.3}
             score = sortOn eventFrame (concat [[on (150 * n) 1 key 100, off (150 * n + 3000) 1 key] | (n, key) <- zip [0 ..] [60, 60, 67, 84, 40, 120, 60, 61]])
-            effects = Effects [patch] [Trigger (333 * n) 1 key 90 0.5 0 40 | (n, key) <- zip [0 ..] [60, 72, 53, 60]] 1
+            effects = striking [patch] [Strike (333 * n) 1 key 90 0.5 0 40 | (n, key) <- zip [0 ..] [60, 72, 53, 60]] 1
             run = perform (settings 48000) {voiceCount = 5, effectVoiceCount = 2} (Music [seat patch Nothing] [] score defaultMusicBus) effects
         whole <- run [6000]
         fst whole `shouldSatisfy` any (/= 0)
@@ -360,7 +365,7 @@ spec = do
             tried loop takes = forM [(1 :: Int), 2] $ \place -> do
                 let patch = playing [following Nothing [recording], following (Just loop) takes]
                     (channels, others) = if place == 1 then ([seat patch Nothing], []) else ([], [patch])
-                render (settings 48000) (Music channels [] [] defaultMusicBus) (Effects others [] 1) [1]
+                render (settings 48000) (Music channels [] [] defaultMusicBus) (Effects [effectOf other 60 100 10 | other <- others] [] 1) [1]
             accepts loop = tried loop [recording] >>= mapM_ (either (expectationFailure . show . (,) loop) (const (pure ())))
             refuses field loop takes = tried loop takes >>= mapM_ (either (`shouldBe` RenderError field) (const (expectationFailure (show loop))))
             huge = 1.7976931348623157e308

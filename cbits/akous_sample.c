@@ -84,13 +84,13 @@ static double wrap(double position, size_t length, size_t period)
     return (double)(first + (whole - first) % period) + (position - (double)whole);
 }
 
-static double transposition(int semitones)
+static double ratio(Transposition by)
 {
-    return exp2(semitones / 12.0);
+    /* Added up first, so that those that make whole octaves together give exactly that. */
+    return exp2((100.0 * by.semitones + by.cents) / 1200.0);
 }
 
-/* Beyond any age that could be reached, but small enough to play ten octaves
- * down without overflow. */
+/* Beyond any age that could be reached. */
 #define LONGEST (UINT64_C(1) << 53)
 
 static void measure(Take *take, unsigned rate, unsigned recorded_rate, size_t length)
@@ -102,20 +102,24 @@ static void measure(Take *take, unsigned rate, unsigned recorded_rate, size_t le
     take->rest = rest % recorded_rate;
 }
 
-/* The first whole frame at or after the end. Whole octaves are the only
- * transpositions with a rational ratio, and their end is exact. Any other is at
- * most one frame out, for an end below 2^51 frames. */
-static uint64_t end_of(const Take *take, int semitones)
+/* The first whole frame at or after the end, or the highest if there is no room for that.
+ * Whole octaves are the only transpositions with a rational ratio, and their end is
+ * exact. Any other is at most one frame out, for an end below 2^51 frames. */
+static uint64_t end_of(const Take *take, Transposition by)
 {
-    if (semitones % 12 == 0) {
-        int octaves = semitones / 12;
+    int octaves;
+    if (frexp(ratio(by), &octaves) == 0.5) {
+        --octaves;
         unsigned down = octaves < 0 ? -octaves : 0, up = octaves > 0 ? octaves : 0;
+        if (take->whole >= UINT64_MAX >> down)
+            return UINT64_MAX;
         uint64_t rest = (take->rest << down) + take->recorded_rate - 1;
         uint64_t frames = (take->whole << down) + rest / take->recorded_rate;
         return (frames + (UINT64_C(1) << up) - 1) >> up;
     }
     double duration = (double)take->whole + (double)take->rest / take->recorded_rate;
-    return (uint64_t)ceil(duration / transposition(semitones));
+    double end = ceil(duration / ratio(by));
+    return end < 0x1p64 ? (uint64_t)end : UINT64_MAX;
 }
 
 /* Fade the end of a loop into what comes before its start, at equal power, and go
@@ -135,7 +139,7 @@ static void close_loop(float *copy, size_t length, const float *audio, Loop loop
 
 int akous_take_prepare(Take *take, const double *kernel, unsigned rate,
                        unsigned recorded_rate, const float *audio, size_t length,
-                       Loop loop, int highest)
+                       Loop loop, Transposition highest)
 {
     size_t period = loop.end - loop.start;
     take->speed = (double)recorded_rate / rate;
@@ -152,7 +156,7 @@ int akous_take_prepare(Take *take, const double *kernel, unsigned rate,
     take->lengths[0] = length;
     take->periods[0] = period;
     take->level_count = 1;
-    for (double speed = take->speed * transposition(highest); speed >= 2.0 && length > 1
+    for (double speed = take->speed * ratio(highest); speed >= 2.0 && length > 1
          && take->level_count < TAKE_LEVELS; speed /= 2.0) {
         const float *previous = take->levels[take->level_count - 1];
         size_t half = length / 2 + length % 2, half_period = 0;
@@ -184,9 +188,9 @@ void akous_take_release(Take *take)
     take->level_count = 0;
 }
 
-Playback akous_play(const Take *take, int semitones)
+Playback akous_play(const Take *take, Transposition by)
 {
-    double increment = take->speed * transposition(semitones);
+    double increment = take->speed * ratio(by);
     size_t level = 0;
     while (increment >= 2.0 && level + 1 < take->level_count) {
         increment /= 2.0;
@@ -194,7 +198,7 @@ Playback akous_play(const Take *take, int semitones)
     }
     size_t period = take->periods[level];
     return (Playback){take->levels[level], take->lengths[level], period, increment,
-                      period ? UINT64_MAX : end_of(take, semitones)};
+                      period ? UINT64_MAX : end_of(take, by)};
 }
 
 double akous_playback_place(const Playback *playback, uint64_t age)

@@ -7,6 +7,7 @@ import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import InstrumentFiles (above, below, notFinite)
 import Mono hiding (spec)
+import Strikes (Strike (..), striking)
 import Test.Hspec hiding (before)
 
 choked :: Int -> Instrument -> Channel
@@ -85,7 +86,7 @@ spec = do
         let patch = lasting tone {instrumentLevel = 0.3}
             channels = [choked 1 patch, choked 1 patch, choked 2 patch]
             events = [on 0 1 69 100, on 10 3 69 100, on 500 2 72 100]
-            effects = Effects [mono patch, patch, mono patch] [Trigger frame n key 100 0.5 0 40 | (frame, n, key) <- [(5, 1, 60), (300, 2, 62), (400, 3, 64), (600, 1, 65), (700, 2, 66)]] 1
+            effects = striking [mono patch, patch, mono patch] [Strike frame n key 100 0.5 0 40 | (frame, n, key) <- [(5, 1, 60), (300, 2, 62), (400, 3, 64), (600, 1, 65), (700, 2, 66)]] 1
         music <- heard (settings 48000) channels events 1500
         (alone, _) <- perform (settings 48000) (scoreOf [] []) effects [1500]
         (both, _) <- perform (settings 48000) (scoreOf channels events) effects [1500]

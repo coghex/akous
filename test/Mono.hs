@@ -10,6 +10,7 @@ import Data.List (sortOn)
 import Data.Maybe (listToMaybe)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
+import Strikes (Strike (..), sourced, striking)
 import Test.Hspec hiding (before)
 
 -- A channel that only adds an instrument to a group, if any.
@@ -37,8 +38,8 @@ perform config score effects blocks = do
 played :: RenderSettings -> [Instrument] -> [Event] -> Int -> IO [Float]
 played config patches events frames = fst <$> perform config (music patches events) noEffects [frames]
 
-struck :: RenderSettings -> [Instrument] -> [Trigger] -> Int -> IO ([Float], Word64)
-struck config patches triggers frames = perform config (music [] []) (Effects patches triggers 1) [frames]
+struck :: RenderSettings -> [Instrument] -> [Strike] -> Int -> IO ([Float], Word64)
+struck config patches triggers frames = perform config (music [] []) (striking patches triggers 1) [frames]
 
 near :: [Float] -> [Float] -> Expectation
 near actual expected = do
@@ -129,15 +130,19 @@ cutsChannels rate channels events frames = do
         NoteOn key _ | i /= n -> event {eventAction = NoteOn key 0}
         _ -> event
 
-cutsEffects :: Int -> [Instrument] -> [Trigger] -> Int -> Expectation
-cutsEffects rate patches triggers frames = do
+cutsEffects :: Int -> [Instrument] -> [Strike] -> Int -> Expectation
+cutsEffects rate patches every frames = do
     (actual, skipped) <- struck (settings rate) patches triggers frames
     skipped `shouldBe` 0
     waves <- forM [0 .. length triggers - 1] $ \n -> fst <$> struck (settings rate) (map poly patches)
-        [if i == n then t else t {triggerVelocity = 0} | (i, t) <- zip [0 ..] triggers] frames
+        [if i == n then t else t {strikeLevel = 0} | (i, t) <- zip [0 ..] triggers] frames
     actual `near` mixed frames (cutParts rate
-        [ Part (triggerFrame t) (cutsOf (triggerInstrument t) (seat patch Nothing)) (sounds patch (triggerKey t))
-        | t <- triggers, let patch = patches !! (triggerInstrument t - 1) ] waves)
+        [ Part (strikeFrame t) (if instrumentMode patch == Mono then Just (Own (effect t)) else Nothing) True
+        | t <- triggers, let patch = patches !! (strikeInstrument t - 1) ] waves)
+  where
+    triggers = [t | t <- every, sourced (patches !! (strikeInstrument t - 1)) (strikeKey t) (strikeVelocity t)]
+    -- An instrument has one hold time and velocity here, so each of its keys is one effect.
+    effect t = 128 * strikeInstrument t + strikeKey t
 
 -- Numbers that depend only on a seed.
 randoms :: Int -> [Int]
@@ -223,8 +228,8 @@ spec = do
                     {amplitudeEnvelope = Envelope 0 0 1 6, instrumentLevel = 0.3}
                 patches = [mono swept, mono swept, mono recorded, hiss {instrumentLevel = 0.2}]
             cutsMusic rate patches scene 1600
-            cutsEffects rate patches [Trigger f c k 100 1 0 (fromIntegral l * 1000 / fromIntegral rate)
-                                     | ((f, c), (k, l)) <- sortOn (fst . fst) notes] 1600
+            cutsEffects rate patches [Strike f c k 100 1 0 (fromIntegral (lengths !! c) * 1000 / fromIntegral rate)
+                                     | ((f, c), (k, _)) <- sortOn (fst . fst) notes] 1600
 
     it "are not cut by a key that has no source, by another channel or by an effect" $ do
         let patch = mono (sampled [0] [grit 48000 9000, constant 48000 0.2]) {instrumentLevel = 0.4}
@@ -235,8 +240,8 @@ spec = do
         cutsMusic 48000 [patch, patch] uncut 2000
         beside <- played config [patch] [on 300 1 69 127] 2000
         played config [patch, patch] uncut 2000 >>= (`near` zipWith (+) whole beside)
-        (effect, _) <- struck config [patch] [Trigger 300 1 69 127 1 0 20, Trigger 900 1 70 127 1 0 20] 2000
-        (both, _) <- perform config (music [patch] [on 0 1 69 127, on 600 1 69 127]) (Effects [patch] [Trigger 300 1 69 127 1 0 20] 1) [2000]
+        (effect, _) <- struck config [patch] [Strike 300 1 69 127 1 0 20] 2000
+        (both, _) <- perform config (music [patch] [on 0 1 69 127, on 600 1 69 127]) (striking [patch] [Strike 300 1 69 127 1 0 20] 1) [2000]
         later <- played config [patch] [on 0 1 69 127, on 600 1 69 127] 2000
         both `near` zipWith (+) later effect
 
@@ -247,7 +252,7 @@ spec = do
             values output = [fst (pairs output !! place) | place <- [999, 1300, 2300]]
         output <- played (settings 48000) [patch] [on frame 1 69 127 | frame <- starts] 2400
         values output `near` wanted
-        (effects, skipped) <- struck (settings 48000) [patch] [Trigger frame 1 69 127 1 0 100 | frame <- starts] 2400
+        (effects, skipped) <- struck (settings 48000) [patch] [Strike frame 1 69 127 1 0 100 | frame <- starts] 2400
         skipped `shouldBe` 0
         effects `near` output
         -- Only the first of them cut the note before, and none of them was ever heard.
@@ -264,28 +269,28 @@ spec = do
     it "start several effects at one frame with one voice free, and skip them with none" $ do
         let patch = mono (sampled [-1] [constant 48000 value | value <- [0.1, 0.2, 0.3, 0.4, 0.5]])
             other = sampled [1] [constant 48000 0.25]
-            strike frame instrument hold = Trigger frame instrument 69 127 1 0 hold
-            burst = replicate 3 (strike 1000 1 100)
-            run voices triggers places = do
-                (output, skipped) <- struck (settings 48000) {effectVoiceCount = voices} [patch, other] triggers 6000
+            burst = replicate 3 (1000, 1)
+            run voices hold triggers places = do
+                (output, skipped) <- struck (settings 48000) {effectVoiceCount = voices} [patch, other]
+                    [Strike frame instrument 69 127 1 0 hold | (frame, instrument) <- triggers] 6000
                 pure (map (pairs output !!) places, skipped)
             left' values = [(value, 0) | value <- values]
         -- Three for one free voice, beside another instrument and beside an earlier note.
-        run 2 (strike 0 2 200 : burst) [999, 1000, 1300] >>= (`shouldBe` ([(0, 0.25), (0.3, 0.25), (0.3, 0.25)], 0))
-        run 2 (strike 0 1 200 : burst) [999, 1300] >>= (`shouldBe` (left' [0.1, 0.4], 0))
-        run 1 (burst ++ [strike 5900 1 1]) [1000, 1300, 5900] >>= (`shouldBe` (left' [0.3, 0.3, 0.4], 0))
+        run 2 100 ((0, 2) : burst) [999, 1000, 1300] >>= (`shouldBe` ([(0, 0.25), (0.3, 0.25), (0.3, 0.25)], 0))
+        run 2 100 ((0, 1) : burst) [999, 1300] >>= (`shouldBe` (left' [0.1, 0.4], 0))
+        run 1 100 (burst ++ [(5900, 1)]) [1000, 1300, 5900] >>= (`shouldBe` (left' [0.3, 0.3, 0.4], 0))
         -- With none free nothing is cut and no take is used.
-        run 2 ([strike 0 1 50, strike 0 2 50] ++ burst ++ [strike 3000 1 10]) [1000, 1300, 2399, 3000]
+        run 2 50 ([(0, 1), (0, 2)] ++ burst ++ [(3000, 1)]) [1000, 1300, 2399, 3000]
             >>= (`shouldBe` ([(0.1, 0.25), (0.1, 0.25), (0.1, 0.25), (0.2, 0)], 3))
-        run 1 ([strike 0 1 50] ++ burst ++ [strike 3000 1 10]) [1300, 2399, 3000] >>= (`shouldBe` (left' [0.1, 0.1, 0.2], 3))
+        run 1 50 ([(0, 1)] ++ burst ++ [(3000, 1)]) [1300, 2399, 3000] >>= (`shouldBe` (left' [0.1, 0.1, 0.2], 3))
         -- Another instrument gets no voice from it, and keeps its own.
-        run 1 [strike 1000 1 100, strike 1000 2 100, strike 1000 1 100] [1000, 1300] >>= (`shouldBe` (left' [0.2, 0.2], 1))
-        run 1 [strike 1000 2 100, strike 1000 1 100, strike 1000 1 100] [1000, 1300] >>= (`shouldBe` ([(0, 0.25), (0, 0.25)], 2))
+        run 1 100 [(1000, 1), (1000, 2), (1000, 1)] [1000, 1300] >>= (`shouldBe` (left' [0.2, 0.2], 1))
+        run 1 100 [(1000, 2), (1000, 1), (1000, 1)] [1000, 1300] >>= (`shouldBe` ([(0, 0.25), (0, 0.25)], 2))
 
     it "free the voice of a cut note at the first whole frame after 5 ms" $
         forM_ [(44100, 221), (48000, 240), (96000, 480), (11025, 56), (8000, 40), (201, 2), (200, 1), (100, 1), (1, 1)] $ \(rate, frames) -> do
             let patch = mono (sampled [0] [constant rate 0.5])
-                strike frame instrument = Trigger frame instrument 69 127 0.4 0 1e6
+                strike frame instrument = Strike frame instrument 69 127 0.4 0 1e6
                 run at = snd <$> struck (settings rate) {effectVoiceCount = 2} [patch, patch]
                     [strike 0 1, strike 700 1, strike (700 + at) 2] 1500
             run (frames - 1) >>= (`shouldBe` 1)
@@ -305,11 +310,12 @@ spec = do
             clean = patch {instrumentLevel = 1, instrumentPan = 0}
             output wave = zipWith (*) (map (drive 0.7) wave) (cycle [0.6 * 0.8, 0.6])
             notes a b = [on 0 1 69 a, on 700 1 76 b]
-            triggers a b = [Trigger 0 1 69 a 1 0 100, Trigger 700 1 76 b 1 0 100]
         first <- zipWith (*) (cutLine 48000 700) <$> played (settings 48000) [clean] (notes 127 0) 1200
         second <- played (settings 48000) [clean] (notes 0 100) 1200
         played (settings 48000) [driven] (notes 127 100) 1200 >>= (`near` output (zipWith (+) first second))
-        struck (settings 48000) [driven] (triggers 127 100) 1200 >>= (`near` zipWith (+) (output first) (output second)) . fst
+        again <- played (settings 48000) [clean] [on 700 1 69 127] 1200
+        struck (settings 48000) [driven] [Strike frame 1 69 127 1 0 100 | frame <- [0, 700]] 1200
+            >>= (`near` zipWith (+) (output first) (output again)) . fst
 
     -- A cut note on the left and a released tone on the right compete, beside an
     -- older held note and the silent one that made the cut.
@@ -394,7 +400,7 @@ spec = do
                                                | n <- [0 .. 80], let n' = fromIntegral n, let c = 1 + n' `mod` 3 ])
             score = (music [swept, recorded, hiss] events)
                 {musicChannels = [seat swept (Just 1), seat recorded (Just 1), seat hiss Nothing], musicGroups = [group], musicBus = defaultMusicBus}
-            effects = Effects [recorded, swept] [Trigger (71 * n) (1 + fromIntegral n `mod` 2) 69 100 0.2 0 4 | n <- [0 .. 110]] 1
+            effects = striking [recorded, swept] [Strike (71 * n) (1 + fromIntegral n `mod` 2) 69 100 0.2 0 4 | n <- [0 .. 110]] 1
             run voices = perform (settings 48000) {voiceCount = voices, effectVoiceCount = 3} score effects
         forM_ [3, 20] $ \voices -> do
             whole <- run voices [8200]

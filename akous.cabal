@@ -39,7 +39,7 @@ library files
 library live
     import: language
     hs-source-dirs: live
-    exposed-modules: Akous.Engine, Akous.Live, Akous.RenderError, Akous.Request
+    exposed-modules: Akous.Cues, Akous.Engine, Akous.Live, Akous.RenderError, Akous.Request
     build-depends: base >=4.22 && <4.23, containers
     c-sources: cbits/akous_core.c, cbits/akous_engine.c, cbits/akous_formant.c, cbits/akous_mix.c, cbits/akous_output.c, cbits/akous_sample.c, cbits/akous_setting.c
     include-dirs: cbits
@@ -93,9 +93,9 @@ test-suite akous-test
     type: exitcode-stdio-1.0
     hs-source-dirs: test, first-listen, command, stand-ins
     main-is: Main.hs
-    other-modules: Chokes, Controls, Engines, FirstListen, Formants, HeldUp, InstrumentFiles, Kits, Layout, Live, Loadings, Loops, Mono, Places, Placing, Player, Players, Playing, Portfolio, Ranges, Report, SampleFiles, Scores, Screen, Screens, StandIn, Temporary, Terminals, Titles, TrackList, TrackLists, Tracks
+    other-modules: Chokes, Controls, Effects, Engines, FirstListen, Formants, HeldUp, InstrumentFiles, Kits, Layout, Live, Loadings, Loops, Mono, Places, Placing, Player, Players, Playing, Portfolio, Ranges, Report, SampleFiles, Scores, Screen, Screens, StandIn, Strikes, Temporary, Terminals, Titles, TrackList, TrackLists, Tracks, Unchanged
     ghc-options: -threaded
-    c-sources: test/card.c, test/engine.c, test/moving.c, test/orchestra.c, test/places.c, test/reading.c, test/ringing.c
+    c-sources: test/arithmetic.c, test/card.c, test/effects.c, test/engine.c, test/moving.c, test/orchestra.c, test/places.c, test/reading.c, test/ringing.c
     include-dirs: cbits, test
     cc-options: -std=c11 -Wall -Wextra
     if !flag(command)

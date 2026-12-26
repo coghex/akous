@@ -33,11 +33,18 @@ typedef struct {
     unsigned recorded_rate;
 } Take;
 
-/* Copies the audio. It will be transposed up by at most highest semitones.
+/* How far a take is transposed: a number of semitones, up to 127 either way, and then
+ * cents, up to 1200 either way. */
+typedef struct {
+    int semitones;
+    double cents;
+} Transposition;
+
+/* Copies the audio. It will be transposed up by at most the highest.
  * Returns zero if allocation fails, and the take must be released even then. */
 int akous_take_prepare(Take *take, const double *kernel, unsigned rate,
                        unsigned recorded_rate, const float *audio, size_t length,
-                       Loop loop, int highest);
+                       Loop loop, Transposition highest);
 void akous_take_release(Take *take);
 
 /* A take being played. It has run out at the age, in frames, given by end, which
@@ -49,8 +56,7 @@ typedef struct {
     uint64_t end;
 } Playback;
 
-/* Transposed by a number of semitones, up to 127 either way. */
-Playback akous_play(const Take *take, int semitones);
+Playback akous_play(const Take *take, Transposition by);
 /* The place in the audio that is read at an age. */
 double akous_playback_place(const Playback *playback, uint64_t age);
 double akous_playback_read(const Playback *playback, const double *kernel, uint64_t age);

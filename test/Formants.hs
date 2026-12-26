@@ -14,6 +14,7 @@ import Foreign.Ptr (Ptr)
 import InstrumentFiles (above, below)
 import Mono hiding (spec)
 import Numeric (log1p)
+import Strikes (Strike (..), effectOf, striking)
 import Test.Hspec hiding (after)
 
 -- The core's filter by itself.
@@ -282,7 +283,7 @@ spec = do
                 rights loud `agrees` map driven (note (rights dry))
                 -- An effect has noise of its own, so it is without any here.
                 let quiet = patch {noises = []}
-                    strike = Trigger 0 1 69 100 0.5 0 (4000 * 1000 / fromIntegral rate)
+                    strike = Strike 0 1 69 100 0.5 0 (4000 * 1000 / fromIntegral rate)
                 silent <- played (settings rate) [source {noises = []}] [on 0 1 69 127] count
                 (struck', _) <- struck (settings rate) [(shaped vowels quiet) {instrumentDrive = 0.6}] [strike] count
                 lefts struck' `agrees` map ((* 0.5) . driven) (note (lefts silent))
@@ -340,7 +341,7 @@ spec = do
                 bare = shaped [Formant 20000 100 8, Formant 20 0.1 8] tone {instrumentLevel = 0.3}
                 score = inOrder (concat [[on (400 * n) (1 + fromIntegral n `mod` 2) 69 100, off (400 * n + 900) (1 + fromIntegral n `mod` 2) 69] | n <- [0 .. 14]])
                 scene = Music [seat patch Nothing, seat bare Nothing] [] score defaultMusicBus
-                effects = Effects [patch] [Trigger (701 * n) 1 69 90 0.4 0.2 15 | n <- [0 .. 7]] 1
+                effects = striking [patch] [Strike (701 * n) 1 69 90 0.4 0.2 15 | n <- [0 .. 7]] 1
                 run = perform (settings 44101) {voiceCount = 3, effectVoiceCount = 2} scene effects
             (whole, _) <- run [9000]
             any (/= 0) whole `shouldBe` True
@@ -350,7 +351,7 @@ spec = do
 
     describe "in render" $ do
         let verdict rate patch asEffect = either (\(RenderError message) -> message) (const "") <$>
-                render (settings rate) (Music [seat patch Nothing | not asEffect] [] [] (MusicBus Nothing Nothing Nothing 1 1)) (Effects [patch | asEffect] [] 1) [1]
+                render (settings rate) (Music [seat patch Nothing | not asEffect] [] [] (MusicBus Nothing Nothing Nothing 1 1)) (Effects [effectOf patch 69 100 10 | asEffect] [] 1) [1]
             accepts rate formant = forM_ [False, True] $ \asEffect -> verdict rate (shaped [Formant 440 4 1, formant] tone) asEffect >>= (`shouldBe` "")
             refuses rate formant name = forM_ [False, True] $ \asEffect -> verdict rate (shaped [Formant 440 4 1, formant] tone) asEffect >>= (`shouldSatisfy` isPrefixOf name)
 

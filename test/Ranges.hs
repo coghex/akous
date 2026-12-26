@@ -1,11 +1,12 @@
 module Ranges (spec) where
 
 import Akous
-import Control.Monad (forM, forM_)
-import Data.List (sortOn)
+import Control.Monad (forM_)
+import Data.List (isInfixOf, sortOn)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import Mono hiding (spec)
+import Strikes (Strike (..), effectOf, striking)
 import Test.Hspec
 
 recorded :: [Sample] -> Instrument
@@ -34,9 +35,9 @@ pick :: Int -> Int -> [a] -> [a]
 pick seed place list = [list !! (number `mod` length list) | number <- drop (1000 * place) (randoms seed)]
 
 -- The same note as an effect, with its hold in frames at 48 kHz.
-struckBy :: Word64 -> Event -> [Trigger]
+struckBy :: Word64 -> Event -> [Strike]
 struckBy hold (Event frame instrument (NoteOn key velocity)) =
-    [Trigger frame instrument key velocity 1 0 (fromIntegral hold * 1000 / 48000)]
+    [Strike frame instrument key velocity 1 0 (fromIntegral hold * 1000 / 48000)]
 struckBy _ _ = []
 
 spec :: Spec
@@ -56,11 +57,16 @@ spec = do
                     output <- played one [patch, other] [on 0 2 69 127, on 100 1 key velocity] 110
                     (value, sidesFrom 97 output) `shouldBe` (value, (False, True))
                     (value, sidesFrom 100 output) `shouldBe` (value, (plays && velocity > 0, not plays))
-                    -- It leaves no voice for a later effect.
-                    (struckOutput, skipped) <- struck one [patch, other] [Trigger 0 1 key velocity 1 0 1000, Trigger 10 2 69 127 1 0 1000] 20
-                    (value, sidesFrom 0 struckOutput) `shouldBe` (value, (plays && velocity > 0, False))
-                    (value, sidesFrom 10 struckOutput, skipped)
-                        `shouldBe` (value, (plays && velocity > 0, not plays), if plays then 1 else 0)
+                    -- As an effect it leaves no voice for a later one.
+                    if plays
+                        then do
+                            (struckOutput, skipped) <- struck one [patch, other] [Strike 0 1 key velocity 1 0 1000, Strike 10 2 69 127 1 0 1000] 20
+                            (value, sidesFrom 0 struckOutput) `shouldBe` (value, (velocity > 0, False))
+                            (value, sidesFrom 10 struckOutput, skipped) `shouldBe` (value, (velocity > 0, False), 1)
+                        -- An effect must have a source.
+                        else do
+                            result <- render one (Music [] [] [] defaultMusicBus) (Effects [effectOf patch key velocity 10] [] 1) [1]
+                            (value, either show (const "") result) `shouldSatisfy` isInfixOf "effectInstruments (no source" . snd
 
     it "play as recorded on every key they cover if they do not follow pitch, whatever their own key is" $
         forM_ [(rate, own) | rate <- [44100, 48000, 96000], own <- [0, 50, 61, 127]] $ \(rate, own) -> do
@@ -70,7 +76,7 @@ spec = do
             forM_ [59 .. 64] $ \key -> do
                 let wanted = if key >= 60 && key <= 63 then expected else map (const 0) expected
                 played (settings rate) [patch] [on 5 1 key 127] 325 >>= (`shouldBe` wanted)
-                struck (settings rate) [patch] [Trigger 5 1 key 127 1 0 1000] 325 >>= (`shouldBe` (wanted, 0))
+                struck (settings rate) [patch] [Strike 5 1 key 127 1 0 1000] 325 >>= (`shouldBe` (wanted, 0))
 
     it "are transposed from their own key if they follow pitch, whether it is below, within or above the range" $
         forM_ [(rate, own) | rate <- [44100, 48000], own <- [0, 40, 60, 62, 64, 80, 127]] $ \(rate, own) -> do
@@ -112,15 +118,19 @@ spec = do
                 quiet samples' = (recorded samples') {instrumentLevel = 0.03}
                 event (frame, key, velocity) = on frame 1 key velocity
                 -- One sample on every key and velocity, for one note, from the take that is next.
-                alone = [ (note, sample {sampleKeys = (0, 127), sampleVelocities = (0, 127), sampleTakes = rotate turn (sampleTakes sample)})
-                        | sample <- parts, (n, note@(_, key, _)) <- zip [0 ..] notes, covers sample note
-                        , let turn = length [() | earlier@(_, key', _) <- take n notes, key' == key, covers sample earlier] ]
+                aloneBy alike = [ (note, sample {sampleKeys = (0, 127), sampleVelocities = (0, 127), sampleTakes = rotate turn (sampleTakes sample)})
+                        | sample <- parts, (n, note) <- zip [0 ..] notes, covers sample note
+                        , let turn = length [() | earlier <- take n notes, alike earlier note, covers sample earlier] ]
+                alone = aloneBy (\(_, key, _) (_, key', _) -> key == key')
+                -- Each velocity is an effect of its own, with its own turns.
+                aloneInEffects = aloneBy (\(_, key, velocity) (_, key', velocity') -> (key, velocity) == (key', velocity'))
                 covers sample (_, key, velocity) = within (sampleKeys sample) key && within (sampleVelocities sample) velocity
                 within (lowest, highest) value = value `elem` [lowest .. highest]
-            waves <- forM alone $ \(note, sample) -> played (settings 48000) [quiet [sample]] [event note] 1600
+            let wavesOf = mapM (\(note, sample) -> played (settings 48000) [quiet [sample]] [event note] 1600)
+            waves <- wavesOf alone
             played (settings 48000) [quiet parts] (map event notes) 1600 >>= (`near` mixed 1600 waves)
             (hits, skipped) <- struck (settings 48000) [quiet parts] (concatMap (struckBy 5000 . event) notes) 1600
-            hits `near` mixed 1600 waves
+            wavesOf aloneInEffects >>= (hits `near`) . mixed 1600
             skipped `shouldBe` 0
 
     -- Four samples of the same recording, each for a quarter of the notes.
@@ -154,7 +164,12 @@ spec = do
             wanted = [value * fromIntegral velocity / 127 | (_, velocity, value) <- notes]
         played (settings 48000) [recorded [soft, hard]] score 1600 >>= (`near` wanted) . heard
         (output, skipped) <- struck (settings 48000) [recorded [soft, hard]] (concatMap (struckBy 90) score) 1600
-        heard output `near` wanted
+        -- As effects each key and velocity has takes of its own.
+        let own n (key, velocity, _) = fromIntegral velocity / 127 * turns !! length [() | (key', velocity', _) <- take n notes, (key', velocity') == (key, velocity)]
+              where turns | velocity < 64 = cycle [0.1, 0.2, 0.3]
+                          | velocity > 64 = cycle [0.4, 0.5]
+                          | otherwise = repeat 0
+        heard output `near` zipWith own [0 ..] notes
         skipped `shouldBe` 0
 
     describe "leave a note that only its velocity keeps from a source" $ do
@@ -170,26 +185,11 @@ spec = do
             forM_ [0, 1, 63] $ \velocity -> run velocity 2000 >>= \output -> (output == expected) `shouldBe` True
             run 64 2000 >>= \output -> (output == expected) `shouldBe` False
 
-        it "without cutting a note of a mono instrument, in music or in effects" $ do
+        it "without cutting a note of a mono instrument" $ do
             let run extra = played (settings 48000) [mono loud, hiss] [on 0 1 69 100, extra, on 600 2 69 100, on 1500 1 69 100] 2000
-                hit extra = struck (settings 48000) [mono loud] ([Trigger 0 1 69 100 1 0 1000] ++ extra ++ [Trigger 1500 1 69 100 1 0 1000]) 2000
             expected <- run (unplayed 500)
-            hits <- hit []
-            forM_ [0, 63] $ \velocity -> do
-                run (on 500 1 69 velocity) >>= \output -> (output == expected) `shouldBe` True
-                hit [Trigger 500 1 69 velocity 1 0 1000] >>= \output -> (output == hits) `shouldBe` True
+            forM_ [0, 63] $ \velocity -> run (on 500 1 69 velocity) >>= \output -> (output == expected) `shouldBe` True
             run (on 500 1 69 64) >>= \output -> (output == expected) `shouldBe` False
-            hit [Trigger 500 1 69 64 1 0 1000] >>= \output -> (output == hits) `shouldBe` False
-
-        it "out of the count of skipped effects when none has a voice free" $ do
-            let hit extra = struck (settings 48000) {effectVoiceCount = 1} [loud, tone]
-                    ([Trigger 0 2 69 100 1 0 20] ++ extra ++ [Trigger 700 2 69 100 1 0 1000, Trigger 1000 1 69 100 1 0 20, Trigger 2000 1 69 100 1 0 20]) 2900
-            (expected, 1) <- hit []
-            forM_ [0, 63] $ \velocity -> do
-                (output, skipped) <- hit [Trigger 500 1 69 velocity 1 0 1000]
-                (output == expected, skipped) `shouldBe` (True, 1)
-            (_, skipped) <- hit [Trigger 500 1 69 64 1 0 1000]
-            skipped `shouldBe` 2
 
         it "out of the level that a mono note is judged by in its first 25 ms" $ do
             -- Its loudest part comes after the cut that the second note would make.
@@ -225,7 +225,7 @@ spec = do
                 | (n, r) <- zip [0 .. 80] (pairs (randoms 3)), let channel = 1 + fromIntegral n `mod` 2
                 , let key = 45 + fst r `mod` 50, let velocity = snd r `mod` 128 ])
             score = Music [seat patch (Just 1), seat (mono patch) Nothing] [group] events defaultMusicBus
-            effects = Effects [patch, mono patch] [Trigger (71 * n) (1 + fst r `mod` 2) (45 + snd r `mod` 50) (snd r `div` 50 `mod` 128) 0.2 0 4
+            effects = striking [patch, mono patch] [Strike (71 * n) (1 + fst r `mod` 2) (45 + snd r `mod` 50) (snd r `div` 50 `mod` 128) 0.2 0 4
                                                   | (n, r) <- zip [0 .. 110] (pairs (randoms 4))] 1
             run = perform (settings 48000) {voiceCount = 4, effectVoiceCount = 2} score effects
         whole <- run [8200]
