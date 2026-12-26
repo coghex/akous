@@ -1,8 +1,8 @@
 # The first player: C core and instrument files
 
 Status: proposed, 22 December 2026, and partly built. Sections 3 and 4 say which
-instrument and track fields can be read today. The other field names are a
-starting point and will change as real patches are written.
+instrument, track and effect fields can be read today. New ones will come as real
+patches are written.
 
 This covers how Akous turns a score, some instruments and a burst of effects
 into sound. It serves the first milestone in the [vision](../vision.md): one
@@ -531,14 +531,12 @@ These can be read today:
   names gives the field and then that file's whole message:
   `wall.toml: channels.3.instrument: bass.toml: oscillator 2: waveform: is required`.
 
-`akous render TRACK OUTPUT` writes a track to a WAV file, at 48 kHz and without
-effects. The same files give the same bytes each time. A track of more than an hour,
-with its tail, is refused. The output is replaced only once it is complete, and it
-cannot be one of the files that the track was loaded from.
+`akous render TRACK OUTPUT` writes a track to a WAV file, at 48 kHz. The same files give
+the same bytes each time. A track of more than an hour, with its tail, is refused. The
+output is replaced only once it is complete, and it cannot be one of the files that the
+track was loaded from.
 
 ### Effect files
-
-These are planned for step 4, and cannot be read yet.
 
 An effect plays one note of an instrument, with small variations:
 
@@ -551,6 +549,8 @@ pitch_variation_cents = 60
 level_variation_db = 2
 limit = 3
 ```
+
+These can be read today:
 
 | Field | Value | When absent |
 | --- | --- | --- |
@@ -580,12 +580,24 @@ limit = 3
 - The variations come from a seed and from how many effects were triggered before, so a
   render can be repeated exactly.
 - Paths are relative to the effect file. An instrument that would have no source at this
-  `key` and `velocity` is an error, and so are a drum kit and a path that is listed twice. Files are read as strictly as
-  instrument files.
+  `key` and `velocity` is an error, and so are a drum kit and a path that is listed twice,
+  written the same way.
+- Files are read as strictly as instrument files. An error in an instrument gives its place in
+  the list, counted from one, and then that file's whole message:
+  `strike.toml: instruments 2: hat.toml: envelope: is required`.
 
 `akous render --effect FILE@SECONDS TRACK OUTPUT` plays an effect over the track at that time.
-The option can be given any number of times. The command says how many effects were
-skipped, if any were.
+The option can be given any number of times.
+
+- The time follows the last `@`. It is a decimal number, zero or more, whose exact value is
+  rounded to the nearest frame, the later of two that are equally near. It must then be one of
+  the track's frames, and the output is as long as the track.
+- Effects play at full level, in the centre, with 16 voices for all of them. Those at one frame
+  start in the order in which they were given.
+- A path that is given again, written the same way, is the same effect, so its limit, takes and
+  variations go on.
+- The command says how many effects were skipped, if any were. The output cannot be one of the
+  files that an effect was loaded from.
 
 ## 5. What a game sees
 
@@ -607,8 +619,8 @@ setEffectsLevel ∷ Akous → Double → IO Accepted
 status        ∷ Akous → IO Status
 ```
 
-All of these exist today except `loadEffect`, `prepareEffect`, `trigger` and
-`setEffectsLevel`, which come with effects in step 4.
+All of these exist today except `prepareEffect`, `trigger` and `setEffectsLevel`, which
+come with live effects in step 4.
 
 `prepareTrack` does the slow work, at the rate of the sound card, so that `play` can start
 a few milliseconds later. A prepared track can be played any number of times.
@@ -629,7 +641,8 @@ each one to the audio thread.
   paused or finished, where it is and how long it is. A track is finished once its tail has
   ended. Two prepared tracks are equal only if they come from the same call of `prepareTrack`.
 - `preparedSeconds` gives the length of a prepared track before it is played, and
-  `trackInstruments` the instrument files and kits that a track's channels name.
+  `trackInstruments` the instrument files and kits that a track's channels name. A loaded
+  effect has its title, its files and the instrument files that it names in the same way.
 - A request is either accepted or refused without any effect. It is refused when the queue is
   full, and after `withAkous` has ended.
 
