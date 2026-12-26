@@ -1,0 +1,14 @@
+# Strike: metal hit hard. A bright crack, and then a short ring of tones that are not in
+# tune with each other.
+title = "Strike"
+# One of these plays each time, and never the same one twice in a row.
+instruments = ["strike-1.toml", "strike-2.toml", "strike-3.toml"]
+# A higher key is a smaller piece of metal.
+key = "G3"
+# The crack. The ring after it is release_ms in the [envelope] of each instrument.
+hold_ms = 60
+# Each time it is higher or lower by up to this much, and quieter by up to that much.
+pitch_variation_cents = 60
+level_variation_db = 2
+# This many can ring at once. One more is skipped.
+limit = 4

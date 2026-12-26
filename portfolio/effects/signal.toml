@@ -1,0 +1,9 @@
+# Signal: a cold electronic tone of two notes at once.
+title = "Signal"
+instruments = ["signal-1.toml"]
+# The lower of the two notes. The instrument sets the distance to the other.
+key = "A3"
+# How long it is held, and then it dies away over release_ms in the instrument.
+hold_ms = 260
+# This many can sound at once. One more is skipped.
+limit = 2

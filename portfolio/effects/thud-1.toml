@@ -1,0 +1,35 @@
+# Thud, the heavier one.
+level = 0.4
+drive = 0.35
+
+# The weight.
+[[oscillator]]
+waveform = "sine"
+level = 1
+
+# The body, a little higher. A smaller footage is a smaller, harder thing.
+[[oscillator]]
+waveform = "square"
+footage = 5.1
+level = 0.4
+
+# The dust in the knock.
+[[noise]]
+color = "white"
+level = 0.5
+
+# The knock: the filter is open for a moment and then closes. More envelope_octaves knocks
+# harder, and a longer decay_ms makes it less dull.
+[filter]
+kind = "ladder"
+cutoff_hz = 70
+resonance = 0.1
+envelope_octaves = 6
+envelope = { attack_ms = 0, decay_ms = 40, sustain = 0.45, release_ms = 300 }
+
+# A longer release_ms is heavier. With hold_ms it is the whole length.
+[envelope]
+attack_ms = 0.5
+decay_ms = 40
+sustain = 0.9
+release_ms = 420

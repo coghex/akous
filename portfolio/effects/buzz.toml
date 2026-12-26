@@ -1,0 +1,8 @@
+# Buzz: a short, rough, low buzz, for a choice that was refused.
+title = "Buzz"
+instruments = ["buzz-1.toml"]
+key = "E1"
+# How long it lasts, and then the short release_ms in the instrument.
+hold_ms = 240
+# One at a time. Another is skipped until it has ended.
+limit = 1

@@ -1,0 +1,24 @@
+# Vent. White noise through a filter that closes slowly.
+level = 0.6
+# This holds the peaks of the noise together.
+drive = 0.3
+
+[[noise]]
+color = "white"
+level = 0.8
+
+# The filter starts envelope_octaves above cutoff_hz and ends at it. More resonance whistles.
+# Its release_ms is how long the air takes to close.
+[filter]
+kind = "ladder"
+cutoff_hz = 250
+resonance = 0.35
+envelope_octaves = 5.5
+envelope = { attack_ms = 0, decay_ms = 180, sustain = 0.85, release_ms = 1700 }
+
+# A lower sustain makes the burst stand out more from what follows.
+[envelope]
+attack_ms = 1
+decay_ms = 180
+sustain = 0.6
+release_ms = 1800

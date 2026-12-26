@@ -175,6 +175,38 @@ stand-in, put a recording with the same name in `portfolio/first-wall/samples/`:
   writes all 24 stand-ins again, over your recordings too.
 - Git ignores the folder.
 
+## The portfolio's effects
+
+[`portfolio/effects/`](portfolio/effects) holds six effects. All of them are synthesized, so
+they need no recordings:
+
+| File | Title | What it is |
+| --- | --- | --- |
+| `strike.toml` | Strike | Metal hit hard: a bright crack and a short ring |
+| `thud.toml` | Thud | A heavy, low blow, felt more than heard |
+| `tick.toml` | Tick | A very short, dry click, for a choice that was made |
+| `buzz.toml` | Buzz | A short, rough, low buzz, for one that was refused |
+| `vent.toml` | Vent | Air let out under pressure |
+| `signal.toml` | Signal | A cold electronic tone of two notes at once |
+
+This renders all six over First wall, first in its quiet beginning and then during the wall:
+
+```sh
+cabal run stand-ins
+cabal run exe:akous -- render \
+  --effect portfolio/effects/strike.toml@5 --effect portfolio/effects/strike.toml@70 \
+  --effect portfolio/effects/thud.toml@9 --effect portfolio/effects/thud.toml@75 \
+  --effect portfolio/effects/tick.toml@13 --effect portfolio/effects/tick.toml@80 \
+  --effect portfolio/effects/buzz.toml@17 --effect portfolio/effects/buzz.toml@85 \
+  --effect portfolio/effects/vent.toml@21 --effect portfolio/effects/vent.toml@90 \
+  --effect portfolio/effects/signal.toml@25 --effect portfolio/effects/signal.toml@95 \
+  portfolio/first-wall/first-wall.toml effects.wav
+```
+
+Comments in the files say what the settings are for. The tests check that each effect starts
+at once, ends in time and peaks between 0.25 and 0.5 of full scale. If one does not after a
+change, its instruments' `level` is the first thing to adjust.
+
 ## First listen
 
 This renders a short original piece, a dense wall of chords with sharp pick

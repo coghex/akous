@@ -1,0 +1,11 @@
+# Vent: air let out under pressure, a burst of noise that closes over two seconds.
+title = "Vent"
+instruments = ["vent-1.toml"]
+# It is all noise, so the key changes nothing.
+key = "C3"
+# The burst. How long it takes to close is release_ms, twice, in the instrument.
+hold_ms = 180
+# Each time it is quieter by up to this much. The noise itself is never the same.
+level_variation_db = 1
+# This many can sound at once. One more is skipped.
+limit = 2
