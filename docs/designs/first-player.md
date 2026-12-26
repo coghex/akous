@@ -182,7 +182,7 @@ These can be read today:
   ends. Of several notes that start at one frame, only the last sounds.
 - A note with no source cuts nothing, and nor does an effect that is
   skipped. Two channels with the same mono instrument do not cut each other, and
-  neither do music and effects.
+  neither do two effects, or music and effects.
 - Formants are resonances that stay in place while the melody moves. Each is a band-pass
   filter over the sum of a note's sources: a steady tone at `hz` comes through at
   `gain`, and a higher `q` lets less through beside it. The note is then the sum of what
@@ -201,8 +201,8 @@ These can be read today:
   covers.
 - Every sample that covers a note plays, together with the oscillators and noise.
   Oscillators and noise are sources for every note. In an instrument without them, a
-  note that no sample covers has no source: it takes no voice and no take, and an
-  effect like that is not counted as skipped.
+  note that no sample covers has no source: it takes no voice and no take. An effect
+  like that is refused.
 - A sample keeps its place in its takes for each key, and moves on only when it plays
   there.
 - `lanes` and `takes` cannot be empty. Each take is a path relative to the
