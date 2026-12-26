@@ -1,6 +1,6 @@
 # Tick, the duller one.
-level = 0.43
-drive = 0.2
+level = 0.42
+drive = 0.4
 
 # Two tones that are not in tune, so that the click has no note.
 [[oscillator]]

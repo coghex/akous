@@ -10,7 +10,7 @@ category: Sound
 build-type: Simple
 tested-with: GHC ==9.14.1
 extra-doc-files: README.md
-extra-source-files: portfolio/first-wall/*.mid, portfolio/first-wall/*.toml, cbits/*.h, cbits/miniaudio/miniaudio.h, cbits/miniaudio/LICENSE, test/*.h
+extra-source-files: portfolio/first-wall/*.mid, portfolio/first-wall/*.toml, portfolio/effects/*.toml, cbits/*.h, cbits/miniaudio/miniaudio.h, cbits/miniaudio/LICENSE, test/*.h
 
 -- Off, so that a project that uses only the library does not get what the terminal needs into
 -- its plan. cabal.project turns it on.

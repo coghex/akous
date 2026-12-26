@@ -258,7 +258,8 @@ spec = do
         forM_ six $ \expected -> do
             it ("start at once, peak between 0.25 and 0.5 and end in time: " ++ titled expected) $ do
                 effect <- loadEffect (fileOf expected) >>= loaded
-                forM_ [44100, 48000] $ \atRate -> do
+                -- White noise has less energy in the audible range at a high rate.
+                forM_ [44100, 48000, 192000] $ \atRate -> do
                     sounds <- eachTime atRate 40 (longest expected) effect
                     forM_ (zip [1 :: Int ..] sounds) $ \(n, sound) -> do
                         let frames ms = 2 * (ms * atRate `div` 1000)
