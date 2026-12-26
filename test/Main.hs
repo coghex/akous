@@ -12,6 +12,7 @@ import Data.List (isInfixOf, nub, sort, sortOn, tails)
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import FirstListen
+import qualified Effects
 import qualified Engines
 import qualified Formants
 import GHC.Float (castFloatToWord32)
@@ -38,6 +39,7 @@ import System.IO.Error (isDoesNotExistError)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, readProcessWithExitCode, waitForProcess)
 import Temporary (inTemporaryDirectory)
 import qualified Terminals
+import Strikes (Strike (..), effectOf, striking)
 import Test.Hspec
 import qualified Titles
 import qualified TrackLists
@@ -244,11 +246,12 @@ wall = Music
         (Just (LadderFilter 900 0.3 (Envelope 3 50 0.7 20) 2 1)) (Envelope 5 30 0.8 15) 0.2 1 (-0.1) Poly [] []
 
 strikes :: Effects
-strikes = Effects [pick]
-    [ Trigger 100 1 69 127 0.4 (-0.5) 5, Trigger 1023 1 76 100 0.4 0.5 20
-    , Trigger 1023 1 81 90 0.3 0 1, Trigger 4096 1 60 127 0.4 0 30 ] 0.8
-  where
-    pick = Instrument [Oscillator Square 8 0 0.5 0] [Noise White 0.3] [] Nothing (Envelope 0 20 0.2 10) 0.3 0.8 0 Poly [] []
+strikes = striking [pick]
+    [ Strike 100 1 69 127 0.4 (-0.5) 5, Strike 1023 1 76 100 0.4 0.5 20
+    , Strike 1023 1 81 90 0.3 0 1, Strike 4096 1 60 127 0.4 0 30 ] 0.8
+
+pick :: Instrument
+pick = Instrument [Oscillator Square 8 0 0.5 0] [Noise White 0.3] [] Nothing (Envelope 0 20 0.2 10) 0.3 0.8 0 Poly [] []
 
 -- An instrument that only plays samples, with key 69 as recorded.
 sampled :: [Double] -> [Recording] -> Instrument
@@ -736,18 +739,18 @@ main = hspec $ do
         it "ends a take made at another rate on the exact frame" $
             forM_ [(44100, 441, 480), (96000, 1000, 500), (32000, 1001, 1502), (48000, 480, 480)] $ \(rate, frames, len) -> do
                 let patch = sampled [0] [Recording rate (Vector.replicate frames 0.5)]
-                    strike frame = Trigger frame 1 69 127 1 0 1000
+                    strike frame = Strike frame 1 69 127 1 0 1000
                     run second = skipped <$> perform settings {effectVoiceCount = 1} silence
-                        (Effects [patch] [strike 5, strike second] 1) [2000]
+                        (striking [patch] [strike 5, strike second] 1) [2000]
                 run (4 + len) >>= (`shouldBe` 1)
                 run (5 + len) >>= (`shouldBe` 0)
 
         it "ends a take at the first whole frame after its end at other transpositions" $
             forM_ [(69 + 7, 1000 / 2 ** (7 / 12)), (69 - 5, 1000 * 2 ** (5 / 12)), (69 + 25, 1000 / 2 ** (25 / 12))] $ \(key, len) -> do
                 let patch = following (sampled [0] [flat 1000 0.5])
-                    strike frame = Trigger frame 1 key 127 1 0 1000
+                    strike frame = Strike frame 1 key 127 1 0 1000
                     run second = skipped <$> perform settings {effectVoiceCount = 1} silence
-                        (Effects [patch] [strike 0, strike second] 1) [2000]
+                        (striking [patch] [strike 0, strike second] 1) [2000]
                     end = ceiling (len :: Double)
                 run (end - 1) >>= (`shouldBe` 1)
                 run end >>= (`shouldBe` 0)
@@ -759,11 +762,11 @@ main = hspec $ do
                   , (44100, 48000, 1001, -3), (44100, 48000, 1001, 2), (96000, 44100, 77777, 4) ] $
                 \(from, to, frames, octaves) -> do
                     let patch = following (sampled [0] [Recording from (Vector.replicate frames 0.5)])
-                        strike frame = Trigger frame 1 (69 + 12 * octaves) 127 1 0 1000
+                        strike frame = Strike frame 1 (69 + 12 * octaves) 127 1 0 1000
                         over = toInteger from * 2 ^ max 0 octaves
                         len = fromInteger ((toInteger frames * toInteger to * 2 ^ max 0 (negate octaves) + over - 1) `div` over)
                         run second = skippedEffects <$> rendered settings {sampleRate = to, effectVoiceCount = 1} silence
-                            (Effects [patch] [strike 0, strike second] 1) [fromIntegral len + 1]
+                            (striking [patch] [strike 0, strike second] 1) [fromIntegral len + 1]
                     run (len - 1) >>= (`shouldBe` 1)
                     run len >>= (`shouldBe` 0)
 
@@ -999,21 +1002,16 @@ main = hspec $ do
             map (output !!) [5, 80] `shouldSatisfy` \actual -> and (zipWith (\a b -> abs (a - b) < 0.01) actual [0.25, 0.5])
 
         it "takes no voice for a note that has no source" $ do
-            let config = settings {voiceCount = 1, effectVoiceCount = 1}
+            let config = settings {voiceCount = 1}
                 patch = sampled [0] [flat 1000 0.5]
-                strike key = Trigger 100 1 key 127 1 0 1000
-                run triggers = perform config silence (Effects [patch, sine] triggers 1) [500]
             alone <- samples config [patch] [on 0 69 127] [500]
             samples config [patch] [on 0 69 127, on 100 70 127, off 150 70] [500] >>= (`same` alone)
-            playing <- run [Trigger 0 2 69 127 1 0 1000]
-            run [Trigger 0 2 69 127 1 0 1000, strike 70] >>= (`sameResult` playing)
-            run [Trigger 0 2 69 127 1 0 1000, strike 69] >>= (`sameResult` playing {skipped = 1})
 
         it "skips a sampled effect when the pool is full, without disturbing what plays" $ do
             let config = settings {effectVoiceCount = 2}
                 patch = (sampled [-0.5, 0.5] [grit 3000, flat 2000 0.2, flat 1500 0.1]) {instrumentLevel = 0.2}
-                strike frame = Trigger frame 1 69 127 1 0 1000
-                run music triggers = perform config music (Effects [patch] triggers 1) [4000]
+                strike frame = Strike frame 1 69 127 1 0 1000
+                run music triggers = perform config music (striking [patch] triggers 1) [4000]
             playing <- run silence [strike 0, strike 100]
             crowded <- run silence [strike 0, strike 100, strike 100, strike 500, strike 1000]
             crowded `sameResult` playing {skipped = 3}
@@ -1027,7 +1025,7 @@ main = hspec $ do
 
         it "releases a sampled effect at its hold time" $ do
             let patch = (sampled [0] [flat 3000 0.5]) {amplitudeEnvelope = Envelope 0 0 1 10}
-            output <- left . heard <$> perform settings silence (Effects [patch] [Trigger 0 1 69 127 1 0 10] 1) [1200]
+            output <- left . heard <$> perform settings silence (striking [patch] [Strike 0 1 69 127 1 0 10] 1) [1200]
             near (map (output !!) [479, 480, 720, 959, 960]) [0.5, 0.5, 0.25, 0.5 / 480, 0]
 
         it "is bit-identical at all block sizes, in music and effects, and from one render to the next" $ do
@@ -1040,7 +1038,7 @@ main = hspec $ do
                 music = wall { musicChannels = [seat patch (Just 1), seat bare Nothing]
                              , musicEvents = [ on 0 69 127, on 63 50 90, Event 64 2 (NoteOn 90 127), off 700 69, on 1021 69 80
                                              , Event 1022 2 (NoteOn 69 127), off 1500 50, on 2000 69 127 ] }
-                effects = Effects [bare, patch] [Trigger 5 1 69 127 1 0.3 30, Trigger 1021 2 72 100 1 (-0.3) 5, Trigger 1022 1 69 127 1 0 90] 0.5
+                effects = striking [bare, patch] [Strike 5 1 69 127 1 0.3 30, Strike 1021 2 72 100 1 (-0.3) 5, Strike 1022 1 69 127 1 0 90] 0.5
                 total = 4085
                 -- Few enough voices that notes are stolen.
                 config = settings {voiceCount = 2}
@@ -1063,7 +1061,7 @@ main = hspec $ do
                     -- More than one chunk, with full scale both ways.
                     recording = (grit 5000) {recordingRate = rate}
                     extremes = recording {recordingAudio = recordingAudio recording Vector.// [(0, 1), (1, -1), (2, 0.5), (3, -0.25), (4, 2 ** (-23))]}
-                    effects = Effects [sampled [0.5] [extremes]] [Trigger 0 1 69 127 1 0 1000] 1
+                    effects = striking [sampled [0.5] [extremes]] [Strike 0 1 69 127 1 0 1000] 1
                 Bytes.writeFile path (Bytes.replicate 100000 1)
                 rendering <- rendered settings {sampleRate = rate} silence effects [5000]
                 let audio = renderedAudio rendering
@@ -1091,13 +1089,13 @@ main = hspec $ do
             forM_ [([0.25, -0.75, 0.5], 0.75), ([0.25, -0.5, 0.625], 0.625)] $ \(audio, expected) ->
                 forM_ [-1, 1] $ \pan -> do
                     let patch = sampled [pan] [Recording 48000 (Vector.fromList audio)]
-                    rendering <- rendered settings silence (Effects [patch] [Trigger 1 1 69 127 1 0 10] 1) [10]
+                    rendering <- rendered settings silence (striking [patch] [Strike 1 1 69 127 1 0 10] 1) [10]
                     audioPeak (renderedAudio rendering) >>= (`shouldBe` expected)
 
         it "come with the peak level of all of a long render" $
             forM_ [0, 32767, 32768, 65535, 70000] $ \frame -> do
                 let patch = sampled [1] [Recording 48000 (Vector.fromList [-0.75])]
-                rendering <- rendered settings silence (Effects [patch] [Trigger frame 1 69 127 1 0 10] 1) [70001]
+                rendering <- rendered settings silence (striking [patch] [Strike frame 1 69 127 1 0 10] 1) [70001]
                 audioPeak (renderedAudio rendering) >>= (`shouldBe` 0.75)
 
     describe "the first-listen command" $ do
@@ -1130,7 +1128,7 @@ main = hspec $ do
         it "reports length, peak level and the safety clamp" $ do
             let take' = (flat 100 0.5) {recordingRate = 8000}
                 run level = rendered settings {sampleRate = 8000} silence
-                    (Effects [sampled [0] [take']] [Trigger 0 1 69 127 1 0 1000] level) [12000] >>= report
+                    (striking [sampled [0] [take']] [Strike 0 1 69 127 1 0 1000] level) [12000] >>= report
             run 1 >>= (`shouldBe` "Length: 1.5 seconds\nPeak level: 0.500 of full scale (-6.0 dB)\nSafety clamp: not reached\n")
             run 4 >>= (`shouldBe` "Length: 1.5 seconds\nPeak level: 1.000 of full scale (0.0 dB)\nSafety clamp: REACHED\n")
 
@@ -1225,7 +1223,7 @@ main = hspec $ do
                         abs (sum (map (^ (2 :: Int)) gains) - 1) `shouldSatisfy` (< 1e-9)
 
         it "strikes with an immediate attack" $ do
-            forM_ (effectInstruments pieceEffects) $ \strike -> do
+            forM_ (concatMap effectInstruments (effectsList pieceEffects)) $ \strike -> do
                 attackMs (amplitudeEnvelope strike) `shouldBe` 0
                 forM_ (concatMap sampleTakes (instrumentSamples strike)) $ \take' -> do
                     let audio = recordingAudio take'
@@ -1486,6 +1484,8 @@ main = hspec $ do
                 peak (heard result) `shouldSatisfy` (>= musicCeiling bus * 0.9999)
                 clamped result `shouldBe` False
 
+    describe "varied and limited effects" Effects.spec
+
     describe "effects" $ do
         it "pass through untouched by the music's processing" $ do
             let run music effects = perform settings music effects [9600]
@@ -1503,8 +1503,7 @@ main = hspec $ do
 
         it "cannot disturb the music by overflowing their voices" $ do
             let config = settings {effectVoiceCount = 2, voiceCount = 4}
-                burst = strikes {effectTriggers =
-                    [Trigger frame 1 (60 + key) 127 0.1 0 50 | frame <- [100, 200], key <- [0 .. 4]]}
+                burst = striking [pick] [Strike frame 1 (60 + key) 127 0.1 0 50 | frame <- [100, 200], key <- [0 .. 4]] 0.8
             both <- perform config wall burst [4800]
             music <- perform config wall noEffects [4800]
             effects <- perform config silence burst [4800]
@@ -1522,10 +1521,10 @@ main = hspec $ do
         it "each have their own noise, whatever the music does and whichever are skipped" $
             forM_ [0, 1] $ \seed -> do
                 let run voices music triggers = left . heard <$> perform
-                        settings {noiseSeed = seed, effectVoiceCount = voices} music (Effects [hiss] triggers 1) [2300]
-                    burst frame = Trigger frame 1 69 127 1 0 (256 / 48)
+                        settings {noiseSeed = seed, effectVoiceCount = voices} music (striking [hiss] triggers 1) [2300]
+                    burst frame = Strike frame 1 69 127 1 0 (256 / 48)
                     from frame = take 256 . drop frame
-                    long = (burst 0) {triggerHoldMs = 20}
+                    long = (burst 0) {strikeHoldMs = 20}
                 consecutive <- run 1 silence [burst 0, burst 256, burst 512]
                 unrelated (from 0 consecutive) (from 256 consecutive)
                 unrelated (from 0 consecutive) (from 512 consecutive)
@@ -1539,10 +1538,10 @@ main = hspec $ do
 
         it "gives the last voice to the first trigger in the list at every block size" $ do
             let config = settings {effectVoiceCount = 2}
-                playing = Trigger 0 1 57 127 0.3 0 100
-                first = Trigger 100 1 69 127 0.3 (-1) 100
-                second = Trigger 100 1 76 127 0.3 1 100
-                run triggers = perform config silence (Effects [sine] triggers 1)
+                playing = Strike 0 1 57 127 0.3 0 100
+                first = Strike 100 1 69 127 0.3 (-1) 100
+                second = Strike 100 1 76 127 0.3 1 100
+                run triggers = perform config silence (striking [sine] triggers 1)
             expected <- run [playing, first] [1000]
             forM_ (partitions 1000) $ \blocks ->
                 run [playing, first, second] blocks >>= (`sameResult` expected {skipped = 1})
@@ -1552,8 +1551,8 @@ main = hspec $ do
         it "start at exactly their frame, end after hold and release, and free their voice" $ do
             let config = settings {effectVoiceCount = 1}
                 sustained release = sine {amplitudeEnvelope = Envelope 0 0 1 release}
-                run release triggers = perform config silence (Effects [sustained release] triggers 1) [3000]
-                strike frame = Trigger frame 1 69 127 1 0 10
+                run release triggers = perform config silence (striking [sustained release] triggers 1) [3000]
+                strike frame = Strike frame 1 69 127 1 0 10
             forM_ [(0, 480), (10, 960)] $ \(release, frames) -> do
                 once <- run release [strike 100]
                 let output = left (heard once)
@@ -1569,10 +1568,10 @@ main = hspec $ do
 
         it "round their hold time to the nearest frame" $ do
             let config = settings {sampleRate = 44100, effectVoiceCount = 1}
-                run triggers = skipped <$> perform config silence (Effects [sine] triggers 1) [200]
+                run triggers = skipped <$> perform config silence (striking [sine] triggers 1) [200]
             -- 44.1 frames and 30.87 frames.
             forM_ [(1, 44), (0.7, 31)] $ \(hold, frames) -> do
-                let strike frame = Trigger frame 1 69 127 1 0 hold
+                let strike frame = Strike frame 1 69 127 1 0 hold
                 run [strike 10, strike (9 + frames)] >>= (`shouldBe` 1)
                 run [strike 10, strike (10 + frames)] >>= (`shouldBe` 0)
 
@@ -1580,34 +1579,34 @@ main = hspec $ do
             -- The last is a millionth of a frame more than 1000, so it does not end until 1001.
             forM_ (wholeFrameTimes ++ [(48000, 1000.000001 / 48, 1001)]) $ \(rate, release, frames) -> do
                 let patch = sine {amplitudeEnvelope = Envelope 0 0 1 release}
-                    strike frame = Trigger frame 1 69 127 1 0 0
+                    strike frame = Strike frame 1 69 127 1 0 0
                     run second = skipped <$> perform settings {sampleRate = rate, effectVoiceCount = 1} silence
-                        (Effects [patch] [strike 5, strike second] 1) [fromIntegral frames + 10]
+                        (striking [patch] [strike 5, strike second] 1) [fromIntegral frames + 10]
                 run (4 + frames) >>= (`shouldBe` 1)
                 run (5 + frames) >>= (`shouldBe` 0)
 
         it "with no hold or release time are silent and keep no voice" $ do
             let config = settings {effectVoiceCount = 1}
-                run triggers = perform config silence (Effects [sine] triggers 1) [600]
-                next = Trigger 10 1 69 127 1 0 5
+                run triggers = perform config silence (striking [sine] triggers 1) [600]
+                next = Strike 10 1 69 127 1 0 5
             alone <- run [next]
-            run [Trigger 10 1 80 127 1 0 0, next] >>= (`sameResult` alone)
+            run [Strike 10 1 80 127 1 0 0, next] >>= (`sameResult` alone)
 
         it "each play their own key, velocity, level, pan and hold time" $ do
-            let triggers = [Trigger 100 1 57 64 0.5 (-0.5) 5, Trigger 1000 1 81 100 0.8 0.25 8]
+            let triggers = [Strike 100 1 57 64 0.5 (-0.5) 5, Strike 1000 1 81 100 0.8 0.25 8]
                 tone frequency amplitude start frames = [ if i < start || i >= start + frames then 0
                     else amplitude * sin (2 * pi * frequency * fromIntegral (i - start) / 48000)
                     | i <- [0 .. 1999 :: Int] ] :: [Double]
                 side low high = map realToFrac
                     (zipWith (+) (tone 220 (low * 0.5 * 64 / 127) 100 240) (tone 880 (high * 0.8 * 100 / 127) 1000 384))
-            result <- perform settings silence (Effects [sine] triggers 1) [2000]
+            result <- perform settings silence (striking [sine] triggers 1) [2000]
             near (left (heard result)) (side 1 0.75)
             near (left (drop 1 (heard result))) (take 1999 (side 0.5 1))
 
         it "each play the instrument they name" $ do
             let bright = sine {oscillators = [Oscillator Saw 4 0 0.5 0, Oscillator Square 8 0 0.2 0]}
-                run instruments triggers = heard <$> perform settings silence (Effects instruments triggers 1) [2000]
-                strike frame instrument = Trigger frame instrument 69 127 0.4 0 10
+                run instruments triggers = heard <$> perform settings silence (striking instruments triggers 1) [2000]
+                strike frame instrument = Strike frame instrument 69 127 0.4 0 10
             both <- run [sine, bright] [strike 0 2, strike 300 1, strike 1200 2]
             sines <- run [sine] [strike 300 1]
             brights <- run [bright] [strike 0 1, strike 1200 1]
@@ -1617,14 +1616,14 @@ main = hspec $ do
             let patch = sine {instrumentDrive = 0.5, instrumentLevel = 0.5}
                 input = sin (2 * pi * 440 / 48000) :: Double
                 driven = input + 0.5 * (tanh (5.5 * input) - input)
-                triggers = [Trigger 0 1 69 127 0.5 (-0.5) 10, Trigger 0 1 69 127 0.25 1 10]
-            result <- perform settings silence (Effects [patch] triggers 2) [2]
+                triggers = [Strike 0 1 69 127 0.5 (-0.5) 10, Strike 0 1 69 127 0.25 1 10]
+            result <- perform settings silence (striking [patch] triggers 2) [2]
             near (heard result) [0, 0, realToFrac (0.5 * driven), realToFrac (0.5 * driven)]
 
     describe "output" $ do
         it "clamps to full scale and reports it only when needed" $ do
             let run level = perform settings silence
-                    (Effects [sine] [Trigger 0 1 69 127 1 0 100] level) [2000]
+                    (striking [sine] [Strike 0 1 69 127 1 0 100] level) [2000]
             full <- run 1
             clamped full `shouldBe` False
             peak (heard full) `shouldSatisfy` (> 0.999)
@@ -1636,7 +1635,7 @@ main = hspec $ do
         it "clamps music and effects that exceed full scale only together" $ do
             let quieter = sine {instrumentLevel = 0.7}
                 music = plain [quieter] [on 0 69 127]
-                effects = Effects [quieter] [Trigger 0 1 69 127 1 0 100] 1
+                effects = striking [quieter] [Strike 0 1 69 127 1 0 100] 1
                 run m e = perform settings m e [2000]
             alone <- run music noEffects
             struck <- run silence effects
@@ -1662,8 +1661,10 @@ main = hspec $ do
                 squeezed c = group (Group Nothing (Just c) Nothing)
                 echoing v = group (Group Nothing Nothing (Just v))
                 bus b = silence {musicBus = b}
-                trigger = Trigger 5 1 69 127 1 0 10
-                struck t = Effects [sine] [t] 1
+                trigger = Trigger 5 1 (Placement 1 0)
+                effect = effectOf sine 69 127 10
+                struck t = Effects [effect] [t] 1
+                varied e = Effects [effect, e] [] 1
                 music =
                     [ (group (Group (Just 1.1) Nothing Nothing), "groupDrive")
                     , (squeezed compressor {thresholdDb = 1}, "groupCompressor.thresholdDb")
@@ -1686,15 +1687,26 @@ main = hspec $ do
                     , (bus plainBus {musicCeiling = 1.1}, "musicCeiling")
                     ]
                 effects =
-                    [ (Effects [sine {instrumentPan = 2}] [] 1, "instrumentPan")
-                    , (Effects [sine] [trigger, trigger {triggerFrame = 4}] 1, "triggerFrame")
-                    , (struck trigger {triggerInstrument = 2}, "triggerInstrument")
-                    , (struck trigger {triggerInstrument = 0}, "triggerInstrument")
-                    , (struck trigger {triggerKey = -1}, "triggerKey")
-                    , (struck trigger {triggerVelocity = 128}, "triggerVelocity")
-                    , (struck trigger {triggerLevel = nan}, "triggerLevel")
-                    , (struck trigger {triggerPan = -1.1}, "triggerPan")
-                    , (struck trigger {triggerHoldMs = 1 / 0}, "triggerHoldMs")
+                    [ (varied effect {effectInstruments = [sine, sine {instrumentPan = 2}]}, "instrumentPan")
+                    , (varied effect {effectInstruments = []}, "effectInstruments")
+                    , (varied effect {effectInstruments = [sine, sampled [0] [flat 1 0]], effectKey = 70}, "effectInstruments")
+                    , (varied effect {effectInstruments = [sine {oscillators = []}]}, "effectInstruments")
+                    , (varied effect {effectKey = -1}, "effectKey")
+                    , (varied effect {effectVelocity = 128}, "effectVelocity")
+                    , (varied effect {effectHoldMs = 1 / 0}, "effectHoldMs")
+                    , (varied effect {effectHoldMs = -1}, "effectHoldMs")
+                    , (varied effect {effectLevel = nan}, "effectLevel")
+                    , (varied effect {effectPitchVariationCents = nan}, "effectPitchVariationCents")
+                    , (varied effect {effectLevelVariationDb = nan}, "effectLevelVariationDb")
+                    , (varied effect {effectLimit = Just 0}, "effectLimit")
+                    , (varied effect {effectLimit = Just (-1)}, "effectLimit")
+                    , (varied effect {effectLimit = Just minBound}, "effectLimit")
+                    , (Effects [effect] [trigger, trigger {triggerFrame = 4}] 1, "triggerFrame")
+                    , (struck trigger {triggerEffect = 2}, "triggerEffect")
+                    , (struck trigger {triggerEffect = 0}, "triggerEffect")
+                    , (struck trigger {triggerEffect = minBound}, "triggerEffect")
+                    , (struck trigger {triggerPlacement = Placement nan 0}, "placementLevel")
+                    , (struck trigger {triggerPlacement = Placement 1 (-1.1)}, "placementPan")
                     , (Effects [] [] (-1), "effectsLevel")
                     ]
             forM_ music $ \(input, field) -> render settings input noEffects [1] >>= refused field
@@ -1709,8 +1721,8 @@ main = hspec $ do
                 patch change v = (settings, plain [change v] [], noEffects)
                 group change v = (settings, grouping (change v) sine [], noEffects)
                 bus change v = (settings, silence {musicBus = change v}, noEffects)
-                struck change v = (settings, silence, Effects [sine] [change v] 1)
-                trigger = Trigger 0 1 69 127 1 0 10
+                placed change v = (settings, silence, Effects [effectOf sine 69 127 10] [Trigger 0 1 (change v)] 1)
+                varied change v = (settings, silence, Effects [change v (effectOf sine 69 127 10)] [Trigger 0 1 (Placement 1 0)] 1)
                 accepts (config, music, effects) = do
                     result <- render config music effects [1]
                     either (expectationFailure . show) (const (pure ())) result
@@ -1738,8 +1750,11 @@ main = hspec $ do
                     , ("musicLevel", 0, 4, bus (\v -> plainBus {musicLevel = v}))
                     , ("musicCeiling", 0, 1, bus (\v -> plainBus {musicCeiling = v}))
                     , ("effectsLevel", 0, 4, \v -> (settings, silence, Effects [] [] v))
-                    , ("triggerLevel", 0, 1, struck (\v -> trigger {triggerLevel = v}))
-                    , ("triggerPan", -1, 1, struck (\v -> trigger {triggerPan = v})) ]
+                    , ("effectLevel", 0, 1, varied (\v effect -> effect {effectLevel = v}))
+                    , ("effectPitchVariationCents", 0, 1200, varied (\v effect -> effect {effectPitchVariationCents = v}))
+                    , ("effectLevelVariationDb", 0, 60, varied (\v effect -> effect {effectLevelVariationDb = v}))
+                    , ("placementLevel", 0, 1, placed (\v -> Placement v 0))
+                    , ("placementPan", -1, 1, placed (Placement 1)) ]
                 keys =
                     [ ("sampleKey", patch (\v -> recorded (Sample v False (0, 127) (0, 127) 1 [0] Nothing [flat 4 0])))
                     , ("sampleKeys", patch (\v -> recorded (Sample 69 True (v, 127) (0, 127) 1 [0] Nothing [flat 4 0])))
@@ -1751,11 +1766,12 @@ main = hspec $ do
                     , ("velocity", \v -> (settings, plain [sine] [on 0 69 v], noEffects))
                     , ("controller", \v -> (settings, plain [sine] [Event 0 1 (ControlChange v 0)], noEffects))
                     , ("value", \v -> (settings, plain [sine] [Event 0 1 (ControlChange 0 v)], noEffects))
-                    , ("triggerKey", struck (\v -> trigger {triggerKey = v}))
-                    , ("triggerVelocity", struck (\v -> trigger {triggerVelocity = v})) ]
+                    , ("effectKey", varied (\v effect -> effect {effectKey = v}))
+                    , ("effectVelocity", varied (\v effect -> effect {effectVelocity = v})) ]
             forM_ ranges $ \(field, low, high, input) -> do
                 mapM_ (accepts . input) [low, high]
                 mapM_ (refuses field . input) [low - tiny, high + tiny]
+            mapM_ (accepts . varied (\v effect -> effect {effectLimit = v})) [Nothing, Just 1, Just maxBound]
             forM_ keys $ \(field, input) -> do
                 mapM_ (accepts . input) [0, 127]
                 -- The last three would be valid again in 32 bits.
@@ -1768,12 +1784,12 @@ main = hspec $ do
             refuses "sampleTakes" (patch id (sampled [0] []))
             let spanning field across velocities = [(field, input) | input <-
                     [ patch id (recorded (Sample 69 True across velocities 1 [0] Nothing [flat 4 0]))
-                    , (settings, silence, Effects [recorded (Sample 69 True across velocities 1 [0] Nothing [flat 4 0])] [] 1) ]]
+                    , (settings, silence, Effects [effectOf (recorded (Sample 69 True across velocities 1 [0] Nothing [flat 4 0])) (fst across) (fst velocities) 10] [] 1) ]]
             forM_ [(0, 0), (127, 127), (64, 64), (63, 64)] $ \span' ->
                 mapM_ (accepts . snd) (spanning "" span' (0, 127) ++ spanning "" (0, 127) span')
             forM_ [(1, 0), (127, 126), (64, 63), (127, 0)] $ \span' ->
                 mapM_ (uncurry refuses) (spanning "sampleKeys" span' (0, 127) ++ spanning "sampleVelocities" (0, 127) span')
-            refuses "sampleLanes" (settings, silence, Effects [sampled [2] [flat 1 0]] [] 1)
+            refuses "sampleLanes" (settings, silence, Effects [effectOf (sampled [2] [flat 1 0]) 69 100 10] [] 1)
             let ratioOf v = group (\x -> Group Nothing (Just compressor {ratio = x}) Nothing) v
                 slowTop hz = (settings {sampleRate = 8000}, silence {musicBus = plainBus {musicTopHz = Just hz}}, noEffects)
             accepts (ratioOf 1)
@@ -1789,7 +1805,7 @@ main = hspec $ do
                     , ("releaseMs", plain [sine {amplitudeEnvelope = Envelope 0 0 1 time}] score, noEffects)
                     , ("compressorAttackMs", silence {musicBus = plainBus {musicCompressor = Just (Compressor (-20) 4 time 0)}}, noEffects)
                     , ("compressorReleaseMs", silence {musicBus = plainBus {musicCompressor = Just (Compressor (-20) 4 0 time)}}, noEffects)
-                    , ("triggerHoldMs", silence, Effects [sine] [Trigger 0 1 69 127 1 0 time] 1) ]
+                    , ("effectHoldMs", silence, striking [sine] [Strike 0 1 69 127 1 0 time] 1) ]
                 score = [on 0 69 127, off 5 69]
             forM_ [(1, largest), (1000, largest), (48000, 3e306), (4294967295, 4e301), (48000, 5e-324)] $ \(rate, time) ->
                 forM_ (timed rate time) $ \(_, config, music, effects) -> do

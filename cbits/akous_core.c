@@ -29,6 +29,8 @@ typedef struct {
 typedef struct {
     int waveform;
     double left, right;
+    /* Null for a sine. */
+    const double *tables;
     Pitch pitches[KEY_COUNT];
 } Oscillator;
 
@@ -76,9 +78,11 @@ typedef struct {
 
 struct AkousInstruments {
     unsigned rate;
-    uint64_t seed, span;
+    uint64_t span;
     /* The 5 ms that a cut takes, in frames and not rounded. */
     double cut_length;
+    /* The most by which a note is moved up or down. */
+    double cents;
     size_t count;
     Instrument *instruments;
     double *saw_tables, *square_tables, *kernel;
@@ -117,6 +121,7 @@ typedef struct {
 
 struct AkousMaterial {
     AkousInstruments set;
+    uint64_t seed;
     /* The 50 ms that a setting takes to move, in frames and not rounded. */
     double move_length;
     size_t group_count, event_count;
@@ -134,16 +139,34 @@ struct AkousMaterial {
 };
 
 typedef struct {
-    uint64_t frame;
-    size_t instrument;
-    unsigned key, velocity;
-    double left, right, hold;
-} Trigger;
-
-typedef struct {
     Playback playback;
     double left, right;
 } Lane;
+
+/* An oscillator in a note. */
+typedef struct {
+    double phase;
+    Pitch pitch;
+} Tone;
+
+/* An instrument in use. */
+typedef struct {
+    Movement level, cutoff;
+    /* These follow the level and the cutoff. */
+    double left, right, filter_gain;
+    double sum_left, sum_right;
+} Player;
+
+/* What a number of voices keep for each source and formant, with room in each voice for
+ * any of some instruments. */
+typedef struct {
+    size_t tone_count, pink_count, lane_count, formant_count;
+    Tone *tones;
+    PinkState *pink;
+    Lane *lanes;
+    /* The left and right of each formant. */
+    Resonance (*formants)[2];
+} Room;
 
 typedef struct {
     /* The order counts the notes that an ensemble starts. */
@@ -154,15 +177,19 @@ typedef struct {
     /* A pause released it, or it came back after one, so its opening level, which was made
      * for the score, does not fit it. */
     int unforeseen;
-    unsigned key;
+    /* What it plays. The cue is that of an effect, and null in music. */
+    const AkousInstruments *set;
+    const Instrument *patch;
+    const Player *player;
+    const AkousCue *cue;
     size_t instrument;
     double velocity, release_level, filter_release_level;
-    double *phases;
+    /* Its part of a room. */
+    Tone *tones;
     PinkState *pink;
     Lane *lanes;
-    size_t lane_count;
-    /* The left and right of each formant. */
     Resonance (*formants)[2];
+    size_t lane_count;
     double ladder_left[4], ladder_right[4];
     /* Peaks of its latest spans on each side, before the envelope. */
     double heard[SPANS][2];
@@ -171,27 +198,33 @@ typedef struct {
     double left, right, hold;
 } Voice;
 
-/* An instrument in use. */
+/* Voices that share a clock. Its frames are those rendered so far, and what sounds
+ * follows them. */
 typedef struct {
-    Movement level, cutoff;
-    /* These follow the level and the cutoff. */
-    double left, right, filter_gain;
-    double sum_left, sum_right;
-} Player;
-
-/* The voices that play the notes of some instruments. Its frames are those rendered
- * so far, and what sounds follows them. */
-typedef struct {
-    const AkousInstruments *set;
-    Player *players;
+    uint64_t seed;
     Voice *voices;
     size_t voice_count;
     uint64_t frame, started;
 } Ensemble;
 
+/* A note about to start. The turns are those of the samples that it plays, as take_turns
+ * gives them. */
+typedef struct {
+    uint64_t note_id;
+    const AkousInstruments *set;
+    const Player *players;
+    const AkousCue *cue;
+    size_t instrument;
+    unsigned key, velocity;
+    double cents;
+    const size_t *turns;
+} Note;
+
 struct AkousPerformance {
     const AkousMaterial *material;
     Ensemble ensemble;
+    Player *players;
+    Room room;
     Group *groups;
     MusicBus bus;
     /* The next frame of the score, and its next event. */
@@ -202,18 +235,41 @@ struct AkousPerformance {
     uint64_t *returning;
 };
 
-struct AkousEffects {
+struct AkousEffect {
     AkousInstruments set;
-    Ensemble ensemble;
-    double level;
-    Trigger *triggers;
-    size_t trigger_count, next_trigger;
+    /* These stay where they begin. */
+    Player *players;
+    unsigned key, velocity;
+    double hold, level, decibels;
+    size_t limit;
+};
+
+struct AkousCue {
+    const AkousEffect *effect;
+    /* One more than the index of the instrument that played last, or zero. */
+    size_t last;
     /* The take that starts the next note of each sample on each key. */
     size_t (*places)[KEY_COUNT];
-    /* Room for the takes of one note. */
+    /* Room for the takes of one note, and for every voice of the pool. */
     size_t *turns;
+    Room room;
+};
+
+struct AkousEffects {
+    Ensemble ensemble;
+    double level;
     uint64_t skipped;
 };
+
+/* Zeroed memory for a number of things in each of a number of places, and never null unless
+ * that fails. */
+static void *obtain(size_t places, size_t each, size_t size)
+{
+    if (each && places > SIZE_MAX / each)
+        return NULL;
+    size_t count = places * each;
+    return calloc(count ? count : 1, size);
+}
 
 static void balance(double level, double pan, double *left, double *right)
 {
@@ -257,10 +313,9 @@ static double *make_tables(int square)
     return tables;
 }
 
-static int create_instruments(AkousInstruments *set, unsigned rate, uint64_t seed, size_t count)
+static int create_instruments(AkousInstruments *set, unsigned rate, size_t count)
 {
     set->rate = rate;
-    set->seed = seed;
     set->span = rate / 200 + (rate % 200 != 0);
     set->cut_length = rate / 200.0;
     set->count = count;
@@ -275,13 +330,14 @@ AkousMaterial *akous_material_create(unsigned rate, uint64_t seed, size_t instru
     AkousMaterial *material = calloc(1, sizeof(*material));
     if (!material)
         return NULL;
+    material->seed = seed;
     material->move_length = rate / 20.0;
     material->group_count = group_count;
     material->event_count = event_count;
     material->groups = calloc(group_count, sizeof(Group));
     material->events = calloc(event_count, sizeof(Event));
     material->changes = calloc(change_count, sizeof(Change));
-    if (!create_instruments(&material->set, rate, seed, instrument_count)
+    if (!create_instruments(&material->set, rate, instrument_count)
         || (group_count && !material->groups)
         || (event_count && !material->events)
         || (change_count && !material->changes)) {
@@ -291,22 +347,25 @@ AkousMaterial *akous_material_create(unsigned rate, uint64_t seed, size_t instru
     return material;
 }
 
-AkousEffects *akous_effects_create(unsigned rate, uint64_t seed, size_t voice_count,
-                                   size_t instrument_count, size_t trigger_count, double level)
+AkousEffect *akous_effect_create(unsigned rate, size_t instrument_count, unsigned key,
+                                 unsigned velocity, double hold, double level, double cents,
+                                 double decibels, size_t limit)
 {
-    AkousEffects *effects = calloc(1, sizeof(*effects));
-    if (!effects)
+    AkousEffect *effect = calloc(1, sizeof(*effect));
+    if (!effect)
         return NULL;
-    effects->level = level;
-    effects->ensemble.voice_count = voice_count;
-    effects->trigger_count = trigger_count;
-    effects->triggers = calloc(trigger_count, sizeof(Trigger));
-    if (!create_instruments(&effects->set, rate, seed, instrument_count)
-        || (trigger_count && !effects->triggers)) {
-        akous_effects_destroy(effects);
+    effect->key = key;
+    effect->velocity = velocity;
+    effect->hold = hold;
+    effect->level = level;
+    effect->set.cents = cents;
+    effect->decibels = decibels;
+    effect->limit = limit;
+    if (!create_instruments(&effect->set, rate, instrument_count)) {
+        akous_effect_destroy(effect);
         return NULL;
     }
-    return effects;
+    return effect;
 }
 
 AkousInstruments *akous_material_instruments(AkousMaterial *material)
@@ -314,9 +373,9 @@ AkousInstruments *akous_material_instruments(AkousMaterial *material)
     return &material->set;
 }
 
-AkousInstruments *akous_effects_instruments(AkousEffects *effects)
+AkousInstruments *akous_effect_instruments(AkousEffect *effect)
 {
-    return &effects->set;
+    return &effect->set;
 }
 
 static void free_samples(Instrument *instrument)
@@ -351,18 +410,12 @@ static void free_instruments(AkousInstruments *set)
     free(set->kernel);
 }
 
-static void free_ensemble(Ensemble *ensemble)
+static void free_room(Room *room)
 {
-    if (ensemble->voices) {
-        for (size_t i = 0; i < ensemble->voice_count; ++i) {
-            free(ensemble->voices[i].phases);
-            free(ensemble->voices[i].pink);
-            free(ensemble->voices[i].lanes);
-            free(ensemble->voices[i].formants);
-        }
-    }
-    free(ensemble->voices);
-    free(ensemble->players);
+    free(room->tones);
+    free(room->pink);
+    free(room->lanes);
+    free(room->formants);
 }
 
 void akous_material_destroy(AkousMaterial *material)
@@ -386,21 +439,38 @@ void akous_performance_destroy(AkousPerformance *performance)
         for (size_t i = 0; i < performance->material->group_count; ++i)
             akous_reverb_release(&performance->groups[i].reverb);
     }
-    free_ensemble(&performance->ensemble);
+    free(performance->ensemble.voices);
+    free(performance->players);
+    free_room(&performance->room);
     free(performance->groups);
     free(performance->returning);
     free(performance);
+}
+
+void akous_effect_destroy(AkousEffect *effect)
+{
+    if (!effect)
+        return;
+    free_instruments(&effect->set);
+    free(effect->players);
+    free(effect);
+}
+
+void akous_cue_destroy(AkousCue *cue)
+{
+    if (!cue)
+        return;
+    free(cue->places);
+    free(cue->turns);
+    free_room(&cue->room);
+    free(cue);
 }
 
 void akous_effects_destroy(AkousEffects *effects)
 {
     if (!effects)
         return;
-    free_ensemble(&effects->ensemble);
-    free_instruments(&effects->set);
-    free(effects->triggers);
-    free(effects->places);
-    free(effects->turns);
+    free(effects->ensemble.voices);
     free(effects);
 }
 
@@ -432,6 +502,19 @@ void akous_place(AkousInstruments *set, size_t instrument, double level, double 
     balance(level, pan, &patch->place[0], &patch->place[1]);
 }
 
+/* The pitch at an increment, with the most harmonics that stay below half the rate. */
+static Pitch pitch_at(const double *tables, double increment)
+{
+    Pitch pitch = {increment, NULL};
+    if (increment >= 0.5 || !tables)
+        return pitch;
+    unsigned table = 0;
+    while (table + 1 < TABLE_LEVELS && increment * (1u << (table + 1)) < 0.5)
+        ++table;
+    pitch.table = tables + table * TABLE_SIZE;
+    return pitch;
+}
+
 int akous_oscillator(AkousInstruments *set, size_t instrument, size_t index,
                      int waveform, double footage, double detune,
                      double level, double pan)
@@ -440,27 +523,18 @@ int akous_oscillator(AkousInstruments *set, size_t instrument, size_t index,
     Oscillator *oscillator = &patch->oscillators[index];
     oscillator->waveform = waveform;
     balance(level, pan, &oscillator->left, &oscillator->right);
-    const double *tables = NULL;
     if (waveform != 0) {
         double **bank = waveform == 1 ? &set->saw_tables : &set->square_tables;
         if (!*bank)
             *bank = make_tables(waveform == 2);
         if (!*bank)
             return 0;
-        tables = *bank;
+        oscillator->tables = *bank;
     }
     for (unsigned key = 0; key < KEY_COUNT; ++key) {
-        Pitch *pitch = &oscillator->pitches[key];
         double frequency = 440.0 * exp2(((double)key - 69.0) / 12.0
                               + detune / 1200.0 + 3.0 - log2(footage));
-        pitch->increment = frequency / set->rate;
-        if (pitch->increment >= 0.5 || waveform == 0)
-            continue;
-        unsigned table = 0;
-        while (table + 1 < TABLE_LEVELS
-               && pitch->increment * (1u << (table + 1)) < 0.5)
-            ++table;
-        pitch->table = tables + table * TABLE_SIZE;
+        oscillator->pitches[key] = pitch_at(oscillator->tables, frequency / set->rate);
     }
     return 1;
 }
@@ -501,12 +575,12 @@ int akous_take(AkousInstruments *set, size_t instrument, size_t sample, size_t i
                size_t loop_start, size_t loop_end, size_t loop_crossfade)
 {
     Sample *owner = &set->instruments[instrument].samples[sample];
+    Transposition highest = {owner->follow ? KEY_COUNT - 1 - (int)owner->key : 0, set->cents};
     if (!set->kernel)
         set->kernel = akous_kernel_create();
     return set->kernel
         && akous_take_prepare(&owner->takes[index], set->kernel, set->rate, rate, audio,
-                              length, (Loop){loop_start, loop_end, loop_crossfade},
-                              owner->follow ? KEY_COUNT - 1 - (int)owner->key : 0);
+                              length, (Loop){loop_start, loop_end, loop_crossfade}, highest);
 }
 
 void akous_formant(AkousInstruments *set, size_t instrument, size_t index,
@@ -559,18 +633,6 @@ void akous_event(AkousMaterial *material, size_t index, uint64_t frame, size_t i
     material->events[index] = (Event){.frame = frame, .note_id = note_id, .instrument = instrument,
                                   .note_on = note_on, .key = key, .velocity = velocity,
                                   .held = UINT64_MAX, .uncut = UINT64_MAX, .last = UINT64_MAX};
-}
-
-void akous_trigger(AkousEffects *effects, size_t index, uint64_t frame, size_t instrument,
-                   unsigned key, unsigned velocity, double level, double pan, double hold)
-{
-    Trigger *trigger = &effects->triggers[index];
-    trigger->frame = frame;
-    trigger->instrument = instrument;
-    trigger->key = key;
-    trigger->velocity = velocity;
-    trigger->hold = hold;
-    balance(level, pan, &trigger->left, &trigger->right);
 }
 
 void akous_join_group(AkousMaterial *material, size_t instrument, size_t group)
@@ -636,52 +698,61 @@ static void apply_cutoff(const AkousInstruments *set, Player *player)
     player->filter_gain = filter_gain(player->cutoff.value, set->rate);
 }
 
-/* Give each instrument its own settings, and each voice room for any of the instruments.
- * With no instruments at all the arrays may be null, so only index them here. */
-static int prepare_ensemble(Ensemble *ensemble, const AkousInstruments *set, size_t voice_count)
+/* The instruments of a set, each at the settings that it has before any change. */
+static Player *create_players(const AkousInstruments *set)
 {
-    size_t oscillators = 0, noises = 0, lanes = 0, formants = 0;
-    ensemble->set = set;
-    ensemble->voice_count = voice_count;
-    ensemble->voices = calloc(voice_count, sizeof(Voice));
-    ensemble->players = calloc(set->count, sizeof(Player));
-    if (!ensemble->voices || (set->count && !ensemble->players))
-        return 0;
-    for (size_t i = 0; i < set->count; ++i) {
+    Player *players = obtain(set->count, 1, sizeof(Player));
+    for (size_t i = 0; players && i < set->count; ++i) {
         const Instrument *patch = &set->instruments[i];
-        Player *player = &ensemble->players[i];
-        player->level = akous_setting_begin(&patch->level);
-        player->cutoff = akous_setting_begin(&patch->cutoff);
-        apply_level(patch, player);
-        apply_cutoff(set, player);
-        if (patch->oscillator_count > oscillators)
-            oscillators = patch->oscillator_count;
-        if (patch->noise_count > noises)
-            noises = patch->noise_count;
-        if (patch->formant_count > formants)
-            formants = patch->formant_count;
-        size_t total = 0;
-        for (size_t s = 0; s < patch->sample_count; ++s)
-            total += patch->samples[s].lane_count;
-        if (total > lanes)
-            lanes = total;
+        players[i].level = akous_setting_begin(&patch->level);
+        players[i].cutoff = akous_setting_begin(&patch->cutoff);
+        apply_level(patch, &players[i]);
+        apply_cutoff(set, &players[i]);
     }
-    for (size_t i = 0; i < voice_count; ++i) {
-        Voice *voice = &ensemble->voices[i];
-        voice->phases = calloc(oscillators, sizeof(double));
-        voice->pink = calloc(noises, sizeof(PinkState));
-        voice->lanes = calloc(lanes, sizeof(Lane));
-        voice->formants = calloc(formants, sizeof(*voice->formants));
-        if ((oscillators && !voice->phases) || (noises && !voice->pink)
-            || (lanes && !voice->lanes) || (formants && !voice->formants))
-            return 0;
-    }
-    return 1;
+    return players;
 }
 
-static const Instrument *patch_of(const Ensemble *ensemble, const Voice *voice)
+static void raise(size_t *highest, size_t count)
 {
-    return &ensemble->set->instruments[voice->instrument];
+    if (count > *highest)
+        *highest = count;
+}
+
+static int create_room(Room *room, const AkousInstruments *set, size_t voice_count)
+{
+    for (size_t i = 0; i < set->count; ++i) {
+        const Instrument *patch = &set->instruments[i];
+        size_t lanes = 0;
+        for (size_t s = 0; s < patch->sample_count; ++s)
+            lanes += patch->samples[s].lane_count;
+        raise(&room->tone_count, patch->oscillator_count);
+        raise(&room->pink_count, patch->noise_count);
+        raise(&room->lane_count, lanes);
+        raise(&room->formant_count, patch->formant_count);
+    }
+    room->tones = obtain(voice_count, room->tone_count, sizeof(Tone));
+    room->pink = obtain(voice_count, room->pink_count, sizeof(PinkState));
+    room->lanes = obtain(voice_count, room->lane_count, sizeof(Lane));
+    room->formants = obtain(voice_count, room->formant_count, sizeof(*room->formants));
+    return room->tones && room->pink && room->lanes && room->formants;
+}
+
+/* Give a voice the part of a room that has its number. */
+static void move_in(const Ensemble *ensemble, Voice *voice, const Room *room)
+{
+    size_t number = (size_t)(voice - ensemble->voices);
+    voice->tones = room->tones + number * room->tone_count;
+    voice->pink = room->pink + number * room->pink_count;
+    voice->lanes = room->lanes + number * room->lane_count;
+    voice->formants = room->formants + number * room->formant_count;
+}
+
+static int create_voices(Ensemble *ensemble, uint64_t seed, size_t voice_count)
+{
+    ensemble->seed = seed;
+    ensemble->voice_count = voice_count;
+    ensemble->voices = calloc(voice_count, sizeof(Voice));
+    return ensemble->voices != NULL;
 }
 
 static double held_level(Envelope envelope, double age)
@@ -709,13 +780,12 @@ static double cut_level(const Ensemble *ensemble, const Voice *voice)
 {
     if (!voice->cut)
         return 1.0;
-    return 1.0 - (double)(ensemble->frame - voice->cut_start) / ensemble->set->cut_length;
+    return 1.0 - (double)(ensemble->frame - voice->cut_start) / voice->set->cut_length;
 }
 
 static double amplitude(const Ensemble *ensemble, const Voice *voice)
 {
-    return envelope_level(patch_of(ensemble, voice)->amplitude,
-                          voice, ensemble->frame, voice->release_level)
+    return envelope_level(voice->patch->amplitude, voice, ensemble->frame, voice->release_level)
         * voice->velocity * cut_level(ensemble, voice);
 }
 
@@ -773,10 +843,10 @@ static void latest_peak(const Voice *voice, double *left, double *right)
  * moment. */
 static double loudness(const Ensemble *ensemble, const Voice *voice)
 {
-    const Instrument *patch = patch_of(ensemble, voice);
-    const Player *player = &ensemble->players[voice->instrument];
+    const Instrument *patch = voice->patch;
+    const Player *player = voice->player;
     double left = voice->opening[0], right = voice->opening[1];
-    if (voice->unforeseen || ensemble->frame - voice->start >= OPENING_SPANS * ensemble->set->span)
+    if (voice->unforeseen || ensemble->frame - voice->start >= OPENING_SPANS * voice->set->span)
         latest_peak(voice, &left, &right);
     double level = amplitude(ensemble, voice);
     return fmax(akous_drive(left * level, patch->drive) * player->left,
@@ -787,8 +857,8 @@ static double loudness(const Ensemble *ensemble, const Voice *voice)
 static void listen(const Ensemble *ensemble, Voice *voice, double left, double right)
 {
     uint64_t age = ensemble->frame - voice->start;
-    double *peaks = voice->heard[age / ensemble->set->span % SPANS];
-    if (age % ensemble->set->span == 0)
+    double *peaks = voice->heard[age / voice->set->span % SPANS];
+    if (age % voice->set->span == 0)
         peaks[0] = peaks[1] = 0.0;
     peaks[0] = fmax(peaks[0], fabs(left));
     peaks[1] = fmax(peaks[1], fabs(right));
@@ -825,6 +895,12 @@ static uint64_t mix64(uint64_t z)
     z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
     z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
     return z ^ (z >> 31);
+}
+
+/* Where the noise of a note begins. */
+static uint64_t random_of(uint64_t seed, uint64_t note_id)
+{
+    return mix64(seed ^ (note_id * UINT64_C(0xd1b54a32d192ed03)));
 }
 
 static double white_noise(Voice *voice)
@@ -864,12 +940,12 @@ static size_t number_samples(AkousInstruments *set)
 }
 
 /* Each lane plays the take after its neighbour's. */
-static void start_lanes(Voice *voice, const Sample *sample, size_t turn)
+static void start_lanes(Voice *voice, const Sample *sample, size_t turn, const Note *note)
 {
-    int semitones = sample->follow ? (int)voice->key - (int)sample->key : 0;
+    Transposition by = {sample->follow ? (int)note->key - (int)sample->key : 0, note->cents};
     for (size_t i = 0; i < sample->lane_count; ++i) {
         const Take *take = &sample->takes[(turn + i) % sample->take_count];
-        Playback playback = akous_play(take, semitones);
+        Playback playback = akous_play(take, by);
         voice->lanes[voice->lane_count++] = (Lane){playback, sample->lanes[i][0],
                                                    sample->lanes[i][1]};
         if (playback.end > voice->end)
@@ -877,34 +953,45 @@ static void start_lanes(Voice *voice, const Sample *sample, size_t turn)
     }
 }
 
-/* The turns are those of the samples that the note plays, as take_turns gives them. */
-static void start_voice(Ensemble *ensemble, Voice *voice, uint64_t note_id,
-                        size_t instrument, unsigned key, unsigned velocity,
-                        const size_t *turns)
+/* The pitch of an oscillator in a note. What moves it chooses the table again, so that
+ * it aliases no more than any other note there. */
+static Pitch pitch_of(const Oscillator *oscillator, const Note *note)
 {
-    voice->note_id = note_id;
+    Pitch pitch = oscillator->pitches[note->key];
+    if (note->cents == 0.0)
+        return pitch;
+    return pitch_at(oscillator->tables, pitch.increment * exp2(note->cents / 1200.0));
+}
+
+static void start_voice(Ensemble *ensemble, Voice *voice, const Note *note)
+{
+    const Instrument *patch = &note->set->instruments[note->instrument];
+    voice->note_id = note->note_id;
     voice->order = ++ensemble->started;
     voice->start = ensemble->frame;
     voice->releasing = 0;
     voice->cut = 0;
     voice->unforeseen = 0;
-    voice->instrument = instrument;
-    voice->key = key;
-    voice->velocity = velocity / 127.0;
-    voice->random = mix64(ensemble->set->seed ^ (note_id * UINT64_C(0xd1b54a32d192ed03)));
-    const Instrument *patch = &ensemble->set->instruments[instrument];
+    voice->set = note->set;
+    voice->patch = patch;
+    voice->player = &note->players[note->instrument];
+    voice->cue = note->cue;
+    voice->instrument = note->instrument;
+    voice->velocity = note->velocity / 127.0;
+    voice->random = random_of(ensemble->seed, note->note_id);
     /* Oscillators, noise and loops never end by themselves. */
     voice->end = synthesizes(patch) ? UINT64_MAX : 0;
-    if (patch->oscillator_count)
-        memset(voice->phases, 0, patch->oscillator_count * sizeof(double));
+    for (size_t i = 0; i < patch->oscillator_count; ++i)
+        voice->tones[i] = (Tone){0.0, pitch_of(&patch->oscillators[i], note)};
     if (patch->noise_count)
         memset(voice->pink, 0, patch->noise_count * sizeof(PinkState));
     if (patch->formant_count)
         memset(voice->formants, 0, patch->formant_count * sizeof(*voice->formants));
     voice->lane_count = 0;
+    const size_t *turns = note->turns;
     for (size_t i = 0; i < patch->sample_count; ++i) {
-        if (sample_plays(&patch->samples[i], key, velocity))
-            start_lanes(voice, &patch->samples[i], *turns++);
+        if (sample_plays(&patch->samples[i], note->key, note->velocity))
+            start_lanes(voice, &patch->samples[i], *turns++, note);
     }
     memset(voice->heard, 0, sizeof(voice->heard));
     memset(voice->ladder_left, 0, sizeof(voice->ladder_left));
@@ -913,7 +1000,7 @@ static void start_voice(Ensemble *ensemble, Voice *voice, uint64_t note_id,
 
 static void release_voice(Ensemble *ensemble, Voice *voice)
 {
-    const Instrument *patch = patch_of(ensemble, voice);
+    const Instrument *patch = voice->patch;
     double age = (double)(ensemble->frame - voice->start);
     voice->release_level = held_level(patch->amplitude, age);
     voice->filter_release_level = held_level(patch->filter_envelope, age);
@@ -948,27 +1035,22 @@ static void cut_voice(const Ensemble *ensemble, Voice *voice)
     }
 }
 
-/* Whether a note that starts on an instrument cuts the one that a voice plays. */
-static int cuts(const Ensemble *ensemble, size_t instrument, const Voice *voice)
+/* Whether a note that is about to start cuts the one that a voice plays. Effects cut only
+ * notes of their own. */
+static int cuts(const Note *note, const Voice *voice)
 {
-    size_t group = ensemble->set->instruments[instrument].cut_group;
-    return group && patch_of(ensemble, voice)->cut_group == group;
+    size_t group = note->set->instruments[note->instrument].cut_group;
+    return group && voice->cue == note->cue && voice->patch->cut_group == group;
 }
 
 /* Make way for a note that is about to start. */
-static void cut_others(Ensemble *ensemble, size_t instrument)
+static void cut_others(Ensemble *ensemble, const Note *note)
 {
     for (size_t i = 0; i < ensemble->voice_count; ++i) {
         Voice *voice = &ensemble->voices[i];
-        if (voice->note_id && cuts(ensemble, instrument, voice))
+        if (voice->note_id && cuts(note, voice))
             cut_voice(ensemble, voice);
     }
-}
-
-/* Whether an effect that starts now would free this voice at once. */
-static int gives_way(const Ensemble *ensemble, const Voice *voice, size_t instrument)
-{
-    return cuts(ensemble, instrument, voice) && voice->start == ensemble->frame;
 }
 
 static void free_finished(Ensemble *ensemble)
@@ -979,17 +1061,18 @@ static void free_finished(Ensemble *ensemble)
             continue;
         if (ensemble->frame - voice->start >= voice->end
             || (voice->cut
-                && (double)(ensemble->frame - voice->cut_start) >= ensemble->set->cut_length)
+                && (double)(ensemble->frame - voice->cut_start) >= voice->set->cut_length)
             || (voice->releasing
                 && (double)(ensemble->frame - voice->release_start)
-                   >= patch_of(ensemble, voice)->amplitude.release))
+                   >= voice->patch->amplitude.release))
             voice->note_id = 0;
     }
 }
 
-static double oscillator_sample(const Oscillator *oscillator, unsigned key, double *phase)
+static double oscillator_sample(const Oscillator *oscillator, Tone *tone)
 {
-    Pitch pitch = oscillator->pitches[key];
+    Pitch pitch = tone->pitch;
+    double *phase = &tone->phase;
     if (pitch.increment >= 0.5)
         return 0.0;
     double sample;
@@ -1053,12 +1136,12 @@ static void resonate(const Instrument *patch, Voice *voice, double *left, double
 static void voice_sample(const Ensemble *ensemble, Voice *voice, double *out_left,
                          double *out_right)
 {
-    const Instrument *patch = patch_of(ensemble, voice);
-    const Player *player = &ensemble->players[voice->instrument];
+    const Instrument *patch = voice->patch;
+    const Player *player = voice->player;
     double left = 0.0, right = 0.0;
     for (size_t i = 0; i < patch->oscillator_count; ++i) {
         const Oscillator *oscillator = &patch->oscillators[i];
-        double sample = oscillator_sample(oscillator, voice->key, &voice->phases[i]);
+        double sample = oscillator_sample(oscillator, &voice->tones[i]);
         left += sample * oscillator->left;
         right += sample * oscillator->right;
     }
@@ -1074,7 +1157,7 @@ static void voice_sample(const Ensemble *ensemble, Voice *voice, double *out_lef
         const Lane *lane = &voice->lanes[i];
         if (!lane_sounds(ensemble, voice, lane))
             continue;
-        double sample = akous_playback_read(&lane->playback, ensemble->set->kernel,
+        double sample = akous_playback_read(&lane->playback, voice->set->kernel,
                                             ensemble->frame - voice->start);
         left += sample * lane->left;
         right += sample * lane->right;
@@ -1089,8 +1172,8 @@ static void voice_sample(const Ensemble *ensemble, Voice *voice, double *out_lef
             double octaves = patch->envelope_octaves * env
                            + patch->velocity_octaves * voice->velocity;
             double cutoff = player->cutoff.value * exp2(octaves);
-            cutoff = fmax(20.0, fmin(cutoff, fmin(20000.0, ensemble->set->rate * 0.49)));
-            g = filter_gain(cutoff, ensemble->set->rate);
+            cutoff = fmax(20.0, fmin(cutoff, fmin(20000.0, voice->set->rate * 0.49)));
+            g = filter_gain(cutoff, voice->set->rate);
         }
         left = ladder(left, voice->ladder_left, g, patch->resonance);
         right = ladder(right, voice->ladder_right, g, patch->resonance);
@@ -1113,7 +1196,7 @@ static void move_settings(AkousPerformance *performance, size_t instrument)
 {
     const AkousMaterial *material = performance->material;
     const Instrument *patch = &material->set.instruments[instrument];
-    Player *player = &performance->ensemble.players[instrument];
+    Player *player = &performance->players[instrument];
     if (akous_setting_move(&patch->level, &player->level, material->changes,
                            material->move_length, performance->position))
         apply_level(patch, player);
@@ -1132,11 +1215,14 @@ static void begin_frame(AkousPerformance *performance)
 
 static Voice *start_note(AkousPerformance *performance, const Event *event)
 {
+    const AkousMaterial *material = performance->material;
     Ensemble *ensemble = &performance->ensemble;
-    cut_others(ensemble, event->instrument);
+    Note note = {.note_id = event->note_id, .set = &material->set, .players = performance->players,
+                 .instrument = event->instrument, .key = event->key, .velocity = event->velocity,
+                 .turns = material->turns + event->turns};
+    cut_others(ensemble, &note);
     Voice *voice = choose_voice(ensemble);
-    start_voice(ensemble, voice, event->note_id, event->instrument, event->key,
-                event->velocity, performance->material->turns + event->turns);
+    start_voice(ensemble, voice, &note);
     memcpy(voice->opening, event->opening, sizeof(voice->opening));
     return voice;
 }
@@ -1238,8 +1324,12 @@ static AkousPerformance *create_performance(const AkousMaterial *material, size_
     performance->bus = material->bus;
     performance->groups = calloc(material->group_count, sizeof(Group));
     performance->returning = calloc(voice_count, sizeof(uint64_t));
+    performance->players = create_players(&material->set);
     int ready = (!material->group_count || performance->groups) && performance->returning
-        && prepare_ensemble(&performance->ensemble, &material->set, voice_count);
+        && performance->players && create_voices(&performance->ensemble, material->seed, voice_count)
+        && create_room(&performance->room, &material->set, voice_count);
+    for (size_t i = 0; ready && i < voice_count; ++i)
+        move_in(&performance->ensemble, &performance->ensemble.voices[i], &performance->room);
     for (size_t i = 0; ready && i < material->group_count; ++i) {
         Group *group = &performance->groups[i];
         *group = material->groups[i];
@@ -1339,8 +1429,8 @@ static void prepare_opening(AkousPerformance *performance, Event *event)
 {
     Ensemble *ensemble = &performance->ensemble;
     Voice *voice = &ensemble->voices[0];
-    Player *player = &ensemble->players[event->instrument];
-    uint64_t length = OPENING_SPANS * ensemble->set->span;
+    Player *player = &performance->players[event->instrument];
+    uint64_t length = OPENING_SPANS * performance->material->set.span;
     move_settings(performance, event->instrument);
     /* The next note may start before this opening ends. */
     const Player before = *player;
@@ -1384,7 +1474,7 @@ static int prepare_notes(AkousMaterial *material)
         return 0;
     }
     Ensemble *ensemble = &performance->ensemble;
-    uint64_t length = OPENING_SPANS * ensemble->set->span;
+    uint64_t length = OPENING_SPANS * material->set.span;
     for (size_t i = 0; i < material->event_count; ++i) {
         Event *event = &material->events[i];
         if (!event->note_on || !has_source(&material->set.instruments[event->instrument],
@@ -1443,7 +1533,7 @@ static void mix_music(AkousPerformance *performance, double *out_left, double *o
         Voice *voice = &ensemble->voices[i];
         if (!voice->note_id)
             continue;
-        Player *player = &ensemble->players[voice->instrument];
+        Player *player = &performance->players[voice->instrument];
         double l, r;
         voice_sample(ensemble, voice, &l, &r);
         if (performance->paused) {
@@ -1455,7 +1545,7 @@ static void mix_music(AkousPerformance *performance, double *out_left, double *o
     }
     for (size_t i = 0; i < material->set.count; ++i) {
         const Instrument *patch = &material->set.instruments[i];
-        Player *player = &ensemble->players[i];
+        Player *player = &performance->players[i];
         finish_instrument(patch, player, &player->sum_left, &player->sum_right);
         if (patch->group) {
             performance->groups[patch->group - 1].sum_left += player->sum_left;
@@ -1506,48 +1596,136 @@ static void next_music(AkousPerformance *performance, double *left, double *righ
         go_on(performance);
 }
 
-int akous_effects_prepare(AkousEffects *effects)
+int akous_effect_prepare(AkousEffect *effect)
 {
-    size_t samples = number_samples(&effects->set);
-    effects->places = calloc(samples, sizeof(*effects->places));
-    effects->turns = calloc(samples, sizeof(size_t));
-    return (!samples || (effects->places && effects->turns))
-        && prepare_ensemble(&effects->ensemble, &effects->set, effects->ensemble.voice_count);
+    number_samples(&effect->set);
+    effect->players = create_players(&effect->set);
+    return effect->players != NULL;
 }
 
-/* An effect's ID comes from its place in the list, in a range music never
- * uses, so its noise does not depend on the score or on skipped effects. */
-static void start_effect(AkousEffects *effects, size_t index)
+AkousCue *akous_cue_create(const AkousEffects *effects, const AkousEffect *effect)
 {
-    const Trigger *trigger = &effects->triggers[index];
-    const Instrument *patch = &effects->set.instruments[trigger->instrument];
+    const AkousInstruments *set = &effect->set;
+    AkousCue *cue = calloc(1, sizeof(*cue));
+    if (!cue)
+        return NULL;
+    size_t samples = 0;
+    for (size_t i = 0; i < set->count; ++i)
+        samples += set->instruments[i].sample_count;
+    cue->effect = effect;
+    cue->places = obtain(samples, 1, sizeof(*cue->places));
+    cue->turns = obtain(samples, 1, sizeof(size_t));
+    if (!create_room(&cue->room, set, effects->ensemble.voice_count) || !cue->places || !cue->turns) {
+        akous_cue_destroy(cue);
+        return NULL;
+    }
+    return cue;
+}
+
+AkousEffects *akous_effects_create(uint64_t seed, size_t voice_count, double level)
+{
+    AkousEffects *effects = calloc(1, sizeof(*effects));
+    if (!effects)
+        return NULL;
+    effects->level = level;
+    if (!create_voices(&effects->ensemble, seed, voice_count)) {
+        akous_effects_destroy(effects);
+        return NULL;
+    }
+    return effects;
+}
+
+/* The ways in which a trigger varies. Each has numbers of its own, apart from the noise. */
+enum { VARY_INSTRUMENT = 1, VARY_PITCH, VARY_LEVEL };
+
+static uint64_t variation(uint64_t random, uint64_t way)
+{
+    return mix64(random ^ (way * UINT64_C(0xa0761d6478bd642f)));
+}
+
+/* From zero to just below one. */
+static double fraction(uint64_t random)
+{
+    return (double)(random >> 11) * 0x1p-53;
+}
+
+/* Any instrument but the one that played last, if there is another. */
+static size_t choose_instrument(const AkousCue *cue, uint64_t random)
+{
+    size_t count = cue->effect->set.count;
+    if (!cue->last || count == 1)
+        return random % count;
+    size_t chosen = random % (count - 1);
+    return chosen + (chosen + 1 >= cue->last);
+}
+
+void akous_trigger(AkousEffects *effects, AkousCue *cue, uint64_t number, double level, double pan)
+{
+    const AkousEffect *effect = cue->effect;
     Ensemble *ensemble = &effects->ensemble;
-    if (!has_source(patch, trigger->key, trigger->velocity))
-        return;
+    /* The ID is in a range that music never uses. */
+    uint64_t note_id = (UINT64_C(1) << 63) | number;
+    uint64_t random = random_of(ensemble->seed, note_id);
+    size_t instrument = choose_instrument(cue, variation(random, VARY_INSTRUMENT));
+    double cents = effect->set.cents * (2.0 * fraction(variation(random, VARY_PITCH)) - 1.0);
+    double decibels = -effect->decibels * fraction(variation(random, VARY_LEVEL));
+    Note note = {.note_id = note_id, .set = &effect->set, .players = effect->players, .cue = cue,
+                 .instrument = instrument, .key = effect->key, .velocity = effect->velocity,
+                 .cents = cents, .turns = cue->turns};
+    Voice *chosen = NULL;
+    size_t sounding = 0;
     for (size_t i = 0; i < ensemble->voice_count; ++i) {
         Voice *voice = &ensemble->voices[i];
-        if (voice->note_id && !gives_way(ensemble, voice, trigger->instrument))
-            continue;
-        cut_others(ensemble, trigger->instrument);
-        take_turns(patch, trigger->key, trigger->velocity, effects->places, effects->turns);
-        start_voice(ensemble, voice, (UINT64_C(1) << 63) | (index + 1),
-                    trigger->instrument, trigger->key, trigger->velocity, effects->turns);
-        voice->left = trigger->left;
-        voice->right = trigger->right;
-        voice->hold = trigger->hold;
-        if (voice->hold <= 0.0)
-            release_voice(ensemble, voice);
+        /* One that it cuts before it was ever heard gives its voice at once. */
+        if (!voice->note_id || (cuts(&note, voice) && voice->start == ensemble->frame)) {
+            if (!chosen)
+                chosen = voice;
+        } else if (voice->cue == cue && !voice->cut && !cuts(&note, voice)) {
+            ++sounding;
+        }
+    }
+    if (!chosen || (effect->limit && sounding >= effect->limit)) {
+        ++effects->skipped;
         return;
     }
-    ++effects->skipped;
+    cut_others(ensemble, &note);
+    take_turns(&effect->set.instruments[instrument], effect->key, effect->velocity, cue->places,
+               cue->turns);
+    move_in(ensemble, chosen, &cue->room);
+    start_voice(ensemble, chosen, &note);
+    cue->last = instrument + 1;
+    balance(level * effect->level * pow(10.0, decibels / 20.0), pan, &chosen->left, &chosen->right);
+    chosen->hold = effect->hold;
+    if (chosen->hold <= 0.0)
+        release_voice(ensemble, chosen);
+}
+
+int akous_cue_sounds(const AkousEffects *effects, const AkousCue *cue)
+{
+    for (size_t i = 0; i < effects->ensemble.voice_count; ++i) {
+        const Voice *voice = &effects->ensemble.voices[i];
+        if (voice->note_id && voice->cue == cue)
+            return 1;
+    }
+    return 0;
 }
 
 static void next_effects(AkousEffects *effects, double *out_left, double *out_right)
 {
     Ensemble *ensemble = &effects->ensemble;
     double left = 0.0, right = 0.0;
-    /* Release before freeing, so a voice whose time is up can be reused
-     * by a trigger at this same frame. */
+    for (size_t i = 0; i < ensemble->voice_count; ++i) {
+        Voice *voice = &ensemble->voices[i];
+        if (!voice->note_id)
+            continue;
+        double l, r;
+        voice_sample(ensemble, voice, &l, &r);
+        finish_instrument(voice->patch, voice->player, &l, &r);
+        left += l * voice->left;
+        right += r * voice->right;
+    }
+    ++ensemble->frame;
+    /* What ends by the next frame ends now, so that a trigger there can have its voice. */
     for (size_t i = 0; i < ensemble->voice_count; ++i) {
         Voice *voice = &ensemble->voices[i];
         if (voice->note_id && !voice->releasing
@@ -1555,21 +1733,6 @@ static void next_effects(AkousEffects *effects, double *out_left, double *out_ri
             release_voice(ensemble, voice);
     }
     free_finished(ensemble);
-    while (effects->next_trigger < effects->trigger_count
-           && effects->triggers[effects->next_trigger].frame == ensemble->frame)
-        start_effect(effects, effects->next_trigger++);
-    for (size_t i = 0; i < ensemble->voice_count; ++i) {
-        Voice *voice = &ensemble->voices[i];
-        if (!voice->note_id)
-            continue;
-        double l, r;
-        voice_sample(ensemble, voice, &l, &r);
-        finish_instrument(patch_of(ensemble, voice), &ensemble->players[voice->instrument],
-                          &l, &r);
-        left += l * voice->left;
-        right += r * voice->right;
-    }
-    ++ensemble->frame;
     *out_left = left * effects->level;
     *out_right = right * effects->level;
 }
@@ -1665,7 +1828,7 @@ int akous_render(AkousPerformance *performance, AkousEffects *effects, size_t fr
 
 double akous_setting(const AkousPerformance *performance, size_t instrument, int setting)
 {
-    const Player *player = &performance->ensemble.players[instrument];
+    const Player *player = &performance->players[instrument];
     return setting == AKOUS_LEVEL ? player->level.value : player->cutoff.value;
 }
 

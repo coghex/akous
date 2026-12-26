@@ -126,14 +126,16 @@ drone = Instrument
 -- | Dry pick strikes over the wall.
 pieceEffects :: Effects
 pieceEffects = Effects
-    { effectInstruments = [strike]
+    { effectsList = [Effect [strike] key 127 1200 1 0 0 Nothing | key <- keys]
     , effectTriggers =
-        [ Trigger (at seconds) 1 key 127 1 pan 1200
+        [ Trigger (at seconds) effect (Placement 1 pan)
         | (seconds, key, pan) <-
-            [(10, 64, 0), (14.6, 69, -0.6), (17.3, 63, 0.5), (22, 64, -0.3), (24.2, 71, 0.7), (29.5, 64, 0)] ]
+            [(10, 64, 0), (14.6, 69, -0.6), (17.3, 63, 0.5), (22, 64, -0.3), (24.2, 71, 0.7), (29.5, 64, 0)]
+        , (effect, _) <- filter ((== key) . snd) (zip [1 ..] keys) ]
     , effectsLevel = 0.48
     }
   where
+    keys = [63, 64, 69, 71]
     strike = Instrument [] [] [Sample 64 True (0, 127) (0, 127) 1 [0] Nothing [strikeTake n (frequencyOf 64) | n <- [1, 2, 3]]]
         Nothing (Envelope 0 0 1 10) 0 1 0 Poly [] []
 

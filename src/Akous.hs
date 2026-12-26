@@ -42,7 +42,9 @@ module Akous
     , MusicBus (..)
     , defaultMusicBus
     , Effects (..)
+    , Effect (..)
     , Trigger (..)
+    , Placement (..)
     , Rendering (..)
     , Audio
     , audioRate
@@ -91,6 +93,7 @@ import Data.Bifunctor (first)
 import Data.Containers.ListUtils (nubOrd)
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
+import qualified Data.Vector as Boxed
 import qualified Data.Vector.Storable as Vector
 import Data.Word (Word64)
 import Foreign.C.Types (CDouble (..), CFloat (..), CInt (..), CSize (..), CUInt (..))
@@ -102,8 +105,8 @@ import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (sizeOf)
 
 -- | Music and effects have separate pools of voices. When the music's is full
--- a new note takes the voice of another. When the effects' is full a new effect
--- is skipped.
+-- a new note takes the voice of another. That of the effects is shared by all of them,
+-- and when it is full a new effect is skipped.
 data RenderSettings = RenderSettings
     { sampleRate :: Int
     , voiceCount :: Int
@@ -135,31 +138,66 @@ data Channel = Channel
     , channelChoke :: Maybe Int
     } deriving (Eq, Show)
 
--- | The effects level ranges from zero to four. One leaves them unchanged.
+-- | Effects, when each is triggered, and a level for all of them. That ranges from zero to
+-- four, and one leaves them unchanged. Triggers are in order of frame, and those sharing a
+-- frame start in list order.
 data Effects = Effects
-    { effectInstruments :: [Instrument]
+    { effectsList :: [Effect]
     , effectTriggers :: [Trigger]
     , effectsLevel :: Double
     } deriving (Eq, Show)
 
--- | Play an instrument once, starting at exactly the given frame and released
--- when the hold time ends. Instruments are numbered from one in the order of
--- 'effectInstruments'. Each effect is driven by itself, and then its own level
--- (from zero to one) and pan apply after those of its instrument. Triggers are in
--- order of frame, and those sharing a frame claim free voices in list order. One
--- that is skipped cuts nothing.
+-- | One note of an instrument, which varies each time that it is triggered.
+--
+-- One of its instruments plays, chosen at random. If there are two or more, it is never the
+-- one that played last. Each instrument by itself is driven as it would be in music, and a
+-- 'Mono' one cuts only what it plays itself in this effect. The takes of a sample go on in
+-- turn for each effect.
+--
+-- A trigger is skipped if the effect already sounds as often as its limit allows, or if no
+-- voice is free. One that is skipped cuts nothing, uses no take and did not play. A note
+-- sounds until its release has ended. One that has been cut, or that the new one would
+-- cut, does not count for the limit, but it keeps its voice for the 5 ms in which it fades.
+--
+-- The variations depend on 'noiseSeed', on the place of the trigger among all triggers, on the
+-- effect, and on which of its instruments played last.
+data Effect = Effect
+    { effectInstruments :: [Instrument]
+    -- ^ At least one, and each has a source at the key and velocity.
+    , effectKey :: Int
+    , effectVelocity :: Int
+    -- ^ Both from 0 to 127.
+    , effectHoldMs :: Double
+    -- ^ How long the note is held, to the nearest frame, before its release begins.
+    , effectLevel :: Double
+    -- ^ From zero to one. It applies after the instrument's own.
+    , effectPitchVariationCents :: Double
+    -- ^ From 0 to 1200. The note goes up or down by at most this much. That moves its
+    -- oscillators and recordings, also those that do not follow pitch, and nothing else.
+    , effectLevelVariationDb :: Double
+    -- ^ From 0 to 60. The note is quieter by at most this much.
+    , effectLimit :: Maybe Int
+    -- ^ How many of its notes can sound at once, at least 1. Without it only the voices
+    -- of all effects limit them.
+    } deriving (Eq, Show)
+
+-- | Play an effect, starting at exactly the given frame. Effects are numbered from one in the
+-- order of 'effectsList'.
 data Trigger = Trigger
     { triggerFrame :: Word64
-    , triggerInstrument :: Int
-    , triggerKey :: Int
-    , triggerVelocity :: Int
-    , triggerLevel :: Double
-    , triggerPan :: Double
-    , triggerHoldMs :: Double
+    , triggerEffect :: Int
+    , triggerPlacement :: Placement
+    } deriving (Eq, Show)
+
+-- | Where an effect sounds, this time: a level from zero to one and a pan from -1 to 1. They
+-- apply after the level and pan of its instrument, and after its own level.
+data Placement = Placement
+    { placementLevel :: Double
+    , placementPan :: Double
     } deriving (Eq, Show)
 
 -- | The output, whether any of it had to be clamped to full scale, and how many
--- effects were skipped because every effect voice was busy.
+-- effects were skipped, because of their limit or because every effect voice was busy.
 data Rendering = Rendering
     { renderedAudio :: Audio
     , outputClamped :: Bool
@@ -228,7 +266,9 @@ trackMusic rate track = do
         (Just (Right drums), ControlChange _ _) -> [Event frame place action | (place, _) <- Map.elems drums]
 
 data Instruments
-data EffectPlayer
+data CoreEffect
+data CoreEffects
+data Cue
 
 -- An unsafe call holds up every other Haskell thread, so only calls that take a
 -- short, fixed time are unsafe.
@@ -236,10 +276,17 @@ foreign import ccall safe "akous_material_create" cMaterial
     :: CUInt -> Word64 -> CSize -> CSize -> CSize -> CSize -> IO (Ptr Material)
 foreign import ccall safe "akous_material_destroy" cMaterialDestroy :: Ptr Material -> IO ()
 foreign import ccall unsafe "akous_material_instruments" cMaterialInstruments :: Ptr Material -> IO (Ptr Instruments)
-foreign import ccall safe "akous_effects_create" cEffects
-    :: CUInt -> Word64 -> CSize -> CSize -> CSize -> CDouble -> IO (Ptr EffectPlayer)
-foreign import ccall safe "akous_effects_destroy" cEffectsDestroy :: Ptr EffectPlayer -> IO ()
-foreign import ccall unsafe "akous_effects_instruments" cEffectsInstruments :: Ptr EffectPlayer -> IO (Ptr Instruments)
+foreign import ccall safe "akous_effect_create" cEffect
+    :: CUInt -> CSize -> CUInt -> CUInt -> CDouble -> CDouble -> CDouble -> CDouble -> CSize -> IO (Ptr CoreEffect)
+foreign import ccall safe "akous_effect_destroy" cEffectDestroy :: Ptr CoreEffect -> IO ()
+foreign import ccall unsafe "akous_effect_instruments" cEffectInstruments :: Ptr CoreEffect -> IO (Ptr Instruments)
+foreign import ccall safe "akous_effect_prepare" cEffectPrepare :: Ptr CoreEffect -> IO CInt
+foreign import ccall safe "akous_effects_create" cEffects :: Word64 -> CSize -> CDouble -> IO (Ptr CoreEffects)
+foreign import ccall safe "akous_effects_destroy" cEffectsDestroy :: Ptr CoreEffects -> IO ()
+foreign import ccall safe "akous_cue_create" cCue :: Ptr CoreEffects -> Ptr CoreEffect -> IO (Ptr Cue)
+foreign import ccall safe "akous_cue_destroy" cCueDestroy :: Ptr Cue -> IO ()
+foreign import ccall safe "akous_trigger" cTrigger
+    :: Ptr CoreEffects -> Ptr Cue -> Word64 -> CDouble -> CDouble -> IO ()
 foreign import ccall safe "akous_instrument" cInstrument
     :: Ptr Instruments -> CSize -> CSize -> CSize -> CSize -> CSize -> CSize -> CDouble -> CDouble -> CDouble -> IO CInt
 foreign import ccall unsafe "akous_place" cPlace :: Ptr Instruments -> CSize -> CDouble -> CDouble -> IO ()
@@ -263,8 +310,6 @@ foreign import ccall unsafe "akous_filter" cFilter
     :: Ptr Instruments -> CSize -> CDouble -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_event" cEvent
     :: Ptr Material -> CSize -> Word64 -> CSize -> Word64 -> CInt -> CUInt -> CUInt -> IO ()
-foreign import ccall unsafe "akous_trigger" cTrigger
-    :: Ptr EffectPlayer -> CSize -> Word64 -> CSize -> CUInt -> CUInt -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall unsafe "akous_change" cChange
     :: Ptr Material -> CSize -> Word64 -> CSize -> CInt -> CDouble -> IO ()
 foreign import ccall unsafe "akous_between" cBetween :: CDouble -> CDouble -> CInt -> CDouble -> CDouble
@@ -280,11 +325,10 @@ foreign import ccall unsafe "akous_music_softener" cMusicSoftener :: Ptr Materia
 foreign import ccall unsafe "akous_music_levels" cMusicLevels
     :: Ptr Material -> CDouble -> CDouble -> CDouble -> IO ()
 foreign import ccall safe "akous_prepare" cPrepare :: Ptr Material -> IO CInt
-foreign import ccall safe "akous_effects_prepare" cEffectsPrepare :: Ptr EffectPlayer -> IO CInt
 foreign import ccall safe "akous_render" cRender
-    :: Ptr Performance -> Ptr EffectPlayer -> CSize -> Ptr CFloat -> IO CInt
+    :: Ptr Performance -> Ptr CoreEffects -> CSize -> Ptr CFloat -> IO CInt
 foreign import ccall unsafe "akous_resume" cResume :: Ptr Performance -> IO ()
-foreign import ccall unsafe "akous_skipped" cSkipped :: Ptr EffectPlayer -> IO Word64
+foreign import ccall unsafe "akous_skipped" cSkipped :: Ptr CoreEffects -> IO Word64
 
 -- | Render the sum of the requested block lengths. Each length must be
 -- positive; an empty list renders zero frames. All input is validated before
@@ -294,29 +338,50 @@ render settings music effects blocks =
     case validate settings music effects blocks of
         Left err -> pure (Left err)
         Right frames -> try $ do
-            checkRecordings (effectInstruments effects)
+            checkRecordings (concatMap effectInstruments (effectsList effects))
             material <- newMaterial (sampleRate settings) (noiseSeed settings) music
             withForeignPtr material (renderAudio frames) `finally` finalizeForeignPtr material
   where
     renderAudio frames material =
-        created createEffects cEffectsDestroy $ \player -> do
-            effectSet <- cEffectsInstruments player
-            forM_ (zip3 [0..] (cutGroups [(instrument, Nothing) | instrument <- effectInstruments effects]) (effectInstruments effects)) $
-                \(index, cutGroup, instrument) -> prepareInstrument effectSet (sampleRate settings) index cutGroup instrument
-            prepareTriggers player settings (effectTriggers effects)
-            requireAllocation (cEffectsPrepare player)
-            created (createPerformance material (voiceCount settings) 0) destroyPerformance $ \performance -> do
-                cResume performance
-                buffer <- mallocForeignPtrArray (2 * frames)
-                (_, clamped) <- withForeignPtr buffer $ \samples ->
-                    foldM (renderBlock performance player) (samples, False) blocks
-                Rendering (Audio (sampleRate settings) frames buffer) clamped <$> cSkipped player
+        created (cEffects (noiseSeed settings) (fromIntegral (effectVoiceCount settings)) (realToFrac (effectsLevel effects)))
+            cEffectsDestroy $ \voices ->
+        withEach (withCue voices) (effectsList effects) $ \cues ->
+        created (createPerformance material (voiceCount settings) 0) destroyPerformance $ \performance -> do
+            cResume performance
+            buffer <- mallocForeignPtrArray (2 * frames)
+            let start = Progress 0 (zip [1 ..] (effectTriggers effects)) False
+            Progress _ _ clamped <- withForeignPtr buffer $ \samples ->
+                foldM (renderBlock performance voices (Boxed.fromList cues) samples) start blocks
+            Rendering (Audio (sampleRate settings) frames buffer) clamped <$> cSkipped voices
+    withCue voices effect act = do
+        core <- newEffect (sampleRate settings) effect
+        (withForeignPtr core $ \prepared -> created (cCue voices prepared) cCueDestroy act)
+            `finally` finalizeForeignPtr core
     created create = bracket (allocated create)
-    createEffects = cEffects (fromIntegral (sampleRate settings)) (noiseSeed settings) (fromIntegral (effectVoiceCount settings))
-        (count (effectInstruments effects)) (count (effectTriggers effects)) (realToFrac (effectsLevel effects))
-    renderBlock performance player (samples, clamped) frames = do
-        now <- cRender performance player (fromIntegral frames) samples
-        pure (samples `advancePtr` (2 * frames), clamped || now /= 0)
+
+-- How far a rendering has come: its next frame, the triggers to come with their numbers, and
+-- whether any of the output was clamped.
+data Progress = Progress !Int ![(Word64, Trigger)] !Bool
+
+-- The core starts an effect at the next frame that it renders, so render up to each trigger.
+renderBlock :: Ptr Performance -> Ptr CoreEffects -> Boxed.Vector (Ptr Cue) -> Ptr CFloat -> Progress -> Int -> IO Progress
+renderBlock _ _ _ _ progress 0 = pure progress
+renderBlock performance voices cues samples (Progress frame triggers clamped) frames = do
+    let (due, later) = span ((<= fromIntegral frame) . triggerFrame . snd) triggers
+        untilNext = case later of
+            (_, next) : _ -> fromIntegral (min (fromIntegral frames) (triggerFrame next - fromIntegral frame))
+            [] -> frames
+    forM_ due $ \(number, Trigger _ effect (Placement level pan)) ->
+        cTrigger voices (cues Boxed.! (effect - 1)) number (realToFrac level) (realToFrac pan)
+    now <- cRender performance voices (fromIntegral untilNext) (samples `advancePtr` (2 * frame))
+    renderBlock performance voices cues samples (Progress (frame + untilNext) later (clamped || now /= 0)) (frames - untilNext)
+
+-- Hold one resource for each member of a list while something runs.
+withEach :: (a -> (b -> IO r) -> IO r) -> [a] -> ([b] -> IO r) -> IO r
+withEach with = go []
+  where
+    go held [] act = act (reverse held)
+    go held (next : rest) act = with next $ \one -> go (one : held) rest act
 
 -- | Prepare a track to be played by an 'Akous', at the rate of its output. This does the slow
 -- work, so that 'play' does not have to, and no other call waits for it. The track is held
@@ -339,13 +404,10 @@ prepareTrack akous track = prepareWith akous $ \rate voices seed ->
 newMaterial :: Int -> Word64 -> Music -> IO (ForeignPtr Material)
 newMaterial rate seed music = do
     checkRecordings instruments
-    mask $ \restore -> do
-        made <- allocated $ cMaterial (fromIntegral rate) seed (count (musicChannels music))
-            (count (musicGroups music)) (count notes) (count changes)
-        material <- newForeignPtr made (cMaterialDestroy made)
-        restore (withForeignPtr material fill) `onException` finalizeForeignPtr material
-        pure material
+    newFilled create cMaterialDestroy fill
   where
+    create = cMaterial (fromIntegral rate) seed (count (musicChannels music))
+        (count (musicGroups music)) (count notes) (count changes)
     fill material = do
         set <- cMaterialInstruments material
         forM_ (zip3 [0..] (cutGroups [(channelInstrument channel, channelChoke channel) | channel <- musicChannels music]) instruments) $
@@ -368,6 +430,30 @@ newMaterial rate seed music = do
     controls = Map.fromList [ ((channel, controlNumber control), control)
                             | (channel, seat) <- zip [1 ..] (musicChannels music)
                             , control <- instrumentControls (channelInstrument seat) ]
+
+-- | What a valid effect plays, which does not change while it is used. It is freed when
+-- nothing refers to it any more.
+newEffect :: Int -> Effect -> IO (ForeignPtr CoreEffect)
+newEffect rate effect = newFilled create cEffectDestroy fill
+  where
+    instruments = effectInstruments effect
+    create = cEffect (fromIntegral rate) (count instruments) (fromIntegral (effectKey effect))
+        (fromIntegral (effectVelocity effect)) (fromInteger (round (framesIn rate (effectHoldMs effect))))
+        (realToFrac (effectLevel effect)) (realToFrac (effectPitchVariationCents effect))
+        (realToFrac (effectLevelVariationDb effect)) (maybe 0 fromIntegral (effectLimit effect))
+    fill core = do
+        set <- cEffectInstruments core
+        forM_ (zip3 [0..] (cutGroups (map (, Nothing) instruments)) instruments) $
+            \(index, cutGroup, instrument) -> prepareInstrument set rate index cutGroup instrument
+        requireAllocation (cEffectPrepare core)
+
+-- Something of the core that is created, and then filled before anything else sees it.
+newFilled :: IO (Ptr a) -> (Ptr a -> IO ()) -> (Ptr a -> IO ()) -> IO (ForeignPtr a)
+newFilled create destroy fill = mask $ \restore -> do
+    made <- allocated create
+    pointer <- newForeignPtr made (destroy made)
+    restore (withForeignPtr pointer fill) `onException` finalizeForeignPtr pointer
+    pure pointer
 
 -- The cut group of each instrument, as the core counts them, given its choke number.
 -- Those with one choke number share the group of the first of them.
@@ -478,17 +564,6 @@ prepareMix material set rate music = do
         send (realToFrac (thresholdDb compressor)) (realToFrac (ratio compressor))
             (frames (compressorAttackMs compressor)) (frames (compressorReleaseMs compressor))
 
-prepareTriggers :: Ptr EffectPlayer -> RenderSettings -> [Trigger] -> IO ()
-prepareTriggers player settings triggers =
-    forM_ (zip [0..] triggers) $ \(index, trigger) ->
-        cTrigger player index (triggerFrame trigger)
-            (fromIntegral (triggerInstrument trigger - 1))
-            (fromIntegral (triggerKey trigger)) (fromIntegral (triggerVelocity trigger))
-            (realToFrac (triggerLevel trigger)) (realToFrac (triggerPan trigger))
-            (wholeFrames (triggerHoldMs trigger))
-  where
-    wholeFrames ms = fromInteger (round (framesIn (sampleRate settings) ms))
-
 -- Pair note-offs with note-on IDs before rendering, even if the target will
 -- already have been stolen. The render thread needs only scan its voice pool.
 -- There are no controller changes among these events.
@@ -538,22 +613,19 @@ validate settings music effects blocks = do
     forM_ (musicCompressor (musicBus music)) (named "musicCompressor." . checkCompressor (Just rate))
     named "" (checkMusicBus (Just rate) (musicBus music))
     _ <- foldM validateEvent 0 (musicEvents music)
-    forM_ (effectInstruments effects) (validateInstrument rate)
+    forM_ (effectsList effects) (validateEffect rate)
     range "effectsLevel" 0 4 (effectsLevel effects)
     _ <- foldM validateTrigger 0 (effectTriggers effects)
     foldM addBlock 0 blocks
   where
     rate = sampleRate settings
     channels = length (musicChannels music)
+    effectCount = length (effectsList effects)
     validateTrigger previous trigger = do
         check "triggerFrame (out of order)" (triggerFrame trigger >= previous)
-        check "triggerInstrument" (triggerInstrument trigger >= 1
-            && triggerInstrument trigger <= length (effectInstruments effects))
-        check "triggerKey" (triggerKey trigger >= 0 && triggerKey trigger <= 127)
-        check "triggerVelocity" (triggerVelocity trigger >= 0 && triggerVelocity trigger <= 127)
-        range "triggerLevel" 0 1 (triggerLevel trigger)
-        range "triggerPan" (-1) 1 (triggerPan trigger)
-        validateTime rate "triggerHoldMs" (triggerHoldMs trigger)
+        check "triggerEffect" (triggerEffect trigger >= 1 && triggerEffect trigger <= effectCount)
+        range "placementLevel" 0 1 (placementLevel (triggerPlacement trigger))
+        range "placementPan" (-1) 1 (placementPan (triggerPlacement trigger))
         pure (triggerFrame trigger)
     validateEvent previous event = do
         check "eventFrame (out of order)" (eventFrame event >= previous)
@@ -571,6 +643,25 @@ validate settings music effects blocks = do
         check "block length" (frames > 0 && frames <= maxFrames - total)
         pure (total + frames)
     maxFrames = maxBound `div` (2 * sizeOf (undefined :: CFloat))
+
+validateEffect :: Int -> Effect -> Either RenderError ()
+validateEffect rate effect = do
+    check "effectInstruments (none)" (not (null (effectInstruments effect)))
+    forM_ (effectInstruments effect) (validateInstrument rate)
+    check "effectKey" (inMidi (effectKey effect))
+    check "effectVelocity" (inMidi (effectVelocity effect))
+    check "effectInstruments (no source at effectKey and effectVelocity)" (all hasSource (effectInstruments effect))
+    validateTime rate "effectHoldMs" (effectHoldMs effect)
+    range "effectLevel" 0 1 (effectLevel effect)
+    range "effectPitchVariationCents" 0 1200 (effectPitchVariationCents effect)
+    range "effectLevelVariationDb" 0 60 (effectLevelVariationDb effect)
+    forM_ (effectLimit effect) $ \limit -> check "effectLimit" (limit >= 1)
+  where
+    inMidi value = value >= 0 && value <= 127
+    hasSource instrument = not (null (oscillators instrument) && null (noises instrument))
+        || any plays (instrumentSamples instrument)
+    plays sample = effectKey effect `inside` sampleKeys sample && effectVelocity effect `inside` sampleVelocities sample
+    inside value (lowest, highest) = value >= lowest && value <= highest
 
 validateInstrument :: Int -> Instrument -> Either RenderError ()
 validateInstrument rate instrument = do

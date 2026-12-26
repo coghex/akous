@@ -1234,26 +1234,35 @@ static void check_effects(void)
             add_item(&score, notes[i]);
         AkousMaterial *material = prepare(&rich, &score, BARE);
         AkousPerformance *performance = akous_performance_create(material, 8, 0, 1);
-        AkousEffects *effects = akous_effects_create(RATE, 3, 4, 1, 3, 0.5);
+        AkousEffects *effects = akous_effects_create(3, 4, 0.5);
         if (!performance || !effects)
             abort();
-        AkousInstruments *set = akous_effects_instruments(effects);
-        if (!akous_instrument(set, 0, 1, 1, 0, 0, 0, 0.2, 0.4, 0.2)
-            || !akous_oscillator(set, 0, 0, 1, 8, 0, 0.5, 0))
-            abort();
-        akous_noise(set, 0, 0, 0, 0.3);
-        akous_envelope(set, 0, 0, 10, 0, 1, 300);
-        /* Before the pause, in it and after it. */
-        akous_trigger(effects, 0, 350, 0, 60, 100, 1, 0, 600);
-        akous_trigger(effects, 1, 900, 0, 67, 100, 1, 0, 100);
-        akous_trigger(effects, 2, 2100, 0, 55, 100, 1, 0, 100);
-        if (!akous_effects_prepare(effects))
-            abort();
-        akous_render(performance, effects, 400, outputs[music]);
+        static const struct { unsigned key; double hold; } sounds[] = {{60, 600}, {67, 100}, {55, 100}};
+        AkousEffect *made[3];
+        AkousCue *cues[3];
+        for (size_t i = 0; i < 3; ++i) {
+            made[i] = akous_effect_create(RATE, 1, sounds[i].key, 100, sounds[i].hold, 1, 0, 0, 0);
+            AkousInstruments *set = made[i] ? akous_effect_instruments(made[i]) : NULL;
+            if (!set || !akous_instrument(set, 0, 1, 1, 0, 0, 0, 0.2, 0.4, 0.2)
+                || !akous_oscillator(set, 0, 0, 1, 8, 0, 0.5, 0))
+                abort();
+            akous_noise(set, 0, 0, 0, 0.3);
+            akous_envelope(set, 0, 0, 10, 0, 1, 300);
+            if (!akous_effect_prepare(made[i]) || !(cues[i] = akous_cue_create(effects, made[i])))
+                abort();
+        }
+        /* One before the pause, one in it and one after it. */
+        akous_render(performance, effects, 350, outputs[music]);
+        akous_trigger(effects, cues[0], 1, 1, 0);
+        akous_render(performance, effects, 50, outputs[music] + 700);
         akous_pause(performance);
-        akous_render(performance, effects, 1600, outputs[music] + 800);
+        akous_render(performance, effects, 500, outputs[music] + 800);
+        akous_trigger(effects, cues[1], 2, 1, 0);
+        akous_render(performance, effects, 1100, outputs[music] + 1800);
         akous_resume(performance);
-        akous_render(performance, effects, 1000, outputs[music] + 4000);
+        akous_render(performance, effects, 100, outputs[music] + 4000);
+        akous_trigger(effects, cues[2], 3, 1, 0);
+        akous_render(performance, effects, 900, outputs[music] + 4200);
         if (music) {
             EXPECT(memcmp(outputs[0] + 800, outputs[1] + 800, 400) != 0, "the music has no tail");
             EXPECT(memcmp(outputs[0] + 1200, outputs[1] + 1200, 2800 * sizeof(float)) == 0,
@@ -1271,6 +1280,10 @@ static void check_effects(void)
         }
         akous_performance_destroy(performance);
         akous_effects_destroy(effects);
+        for (size_t i = 0; i < 3; ++i) {
+            akous_cue_destroy(cues[i]);
+            akous_effect_destroy(made[i]);
+        }
         akous_material_destroy(material);
         free_score(&score);
     }
@@ -1392,7 +1405,7 @@ const char *test_place(size_t index)
 int test_place_render(size_t frames, float *output)
 {
     AkousMaterial *material = akous_material_create(48000, 9, 1, 0, 3, 0);
-    AkousEffects *effects = akous_effects_create(48000, 9, 1, 0, 0, 1);
+    AkousEffects *effects = akous_effects_create(9, 1, 1);
     AkousPerformance *performance = NULL;
     int ready = material && effects;
     if (ready) {
@@ -1405,7 +1418,7 @@ int test_place_render(size_t frames, float *output)
         akous_event(material, 1, 700, 0, 2, 1, 64, 90);
         akous_event(material, 2, 1500, 0, 1, 0, 57, 0);
         akous_music_levels(material, 0, 0.5, 1);
-        ready = ready && akous_prepare(material) && akous_effects_prepare(effects);
+        ready = ready && akous_prepare(material);
     }
     if (ready)
         performance = akous_performance_create(material, 8, 0, 0);

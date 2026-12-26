@@ -10,6 +10,7 @@ import Foreign.Marshal.Array (allocaArray, peekArray, withArray, withArrayLen)
 import Foreign.Ptr (Ptr)
 import InstrumentFiles (above, below, notFinite)
 import Mono hiding (spec)
+import Strikes (Strike (..), effectOf, striking)
 import Test.Hspec hiding (after, before)
 
 -- What the controls should do, from their definition.
@@ -302,12 +303,12 @@ spec = do
     it "leave effects at the values of the file" $ do
         let own = filtered (LadderFilter 600 0.3 still 1 1) hiss
             patch = controlled [brightness 100 4000, loudness 0 0.5] own
-            struck' = [Trigger 0 1 69 100 1 1 60, Trigger 3000 1 72 100 1 1 60]
+            struck' = [Strike 0 1 69 100 1 1 60, Strike 3000 1 72 100 1 1 60]
             changes = [turn 0 1 74 127, turn 100 1 11 0, turn 1500 1 11 90]
             scene seats events = Music seats [] events (MusicBus Nothing Nothing Nothing 1 1)
-        (plain, _) <- perform (settings 48000) (scene [] []) (Effects [own] struck' 1) [7000]
+        (plain, _) <- perform (settings 48000) (scene [] []) (striking [own] struck' 1) [7000]
         -- The music has the instrument too, on the other side.
-        (output, _) <- perform (settings 48000) (scene [seat (panned (-1) patch) Nothing] (on 0 1 69 90 : changes)) (Effects [patch] struck' 1) [7000]
+        (output, _) <- perform (settings 48000) (scene [seat (panned (-1) patch) Nothing] (on 0 1 69 90 : changes)) (striking [patch] struck' 1) [7000]
         any (/= 0) plain `shouldBe` True
         any (/= 0) (lefts output) `shouldBe` True
         rights output `same` rights plain
@@ -477,7 +478,7 @@ spec = do
         let verdict rate patch = either (\(RenderError message) -> message) (const "") <$>
                 render (settings rate) (Music [seat patch Nothing] [] [] (MusicBus Nothing Nothing Nothing 1 1)) noEffects [1]
             asEffect patch = either (\(RenderError message) -> message) (const "") <$>
-                render (settings 48000) (Music [] [] [] (MusicBus Nothing Nothing Nothing 1 1)) (Effects [patch] [] 1) [1]
+                render (settings 48000) (Music [] [] [] (MusicBus Nothing Nothing Nothing 1 1)) (Effects [effectOf patch 69 100 10] [] 1) [1]
             open = filtered (LadderFilter 240 0 still 0 0) tone
             accepts rate controls = verdict rate (controlled controls open) >>= (`shouldBe` "")
             refuses rate controls name = do
