@@ -1,0 +1,34 @@
+# Tick, the brighter and shorter one.
+level = 0.42
+drive = 0.4
+
+# Two tones that are not in tune, so that the click has no note.
+[[oscillator]]
+waveform = "square"
+footage = 6.9
+level = 0.5
+
+[[oscillator]]
+waveform = "square"
+footage = 2.7
+level = 0.4
+
+# Less noise leaves more of the two tones.
+[[noise]]
+color = "white"
+level = 0.4
+
+# A higher cutoff_hz is brighter.
+[filter]
+kind = "ladder"
+cutoff_hz = 1200
+resonance = 0.1
+envelope_octaves = 4
+envelope = { attack_ms = 0, decay_ms = 6, sustain = 0.4, release_ms = 25 }
+
+# A shorter release_ms is drier still.
+[envelope]
+attack_ms = 0
+decay_ms = 6
+sustain = 0.35
+release_ms = 24

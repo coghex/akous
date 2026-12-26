@@ -1,0 +1,33 @@
+# Signal. Two square waves a bare fifth apart, and a filter that closes on them.
+level = 0.8
+
+[[oscillator]]
+waveform = "square"
+level = 0.4
+
+# The second note, in hundredths of a semitone above the first. 700 is a fifth, 600 a
+# tritone and 300 a minor third.
+[[oscillator]]
+waveform = "square"
+detune_cents = 700
+level = 0.4
+
+# The first note once more, slightly out of tune, so that it drifts like an old oscillator.
+[[oscillator]]
+waveform = "saw"
+detune_cents = 4
+level = 0.2
+
+# More resonance sings more, and a lower cutoff_hz is further away.
+[filter]
+kind = "ladder"
+cutoff_hz = 1300
+resonance = 0.4
+envelope_octaves = 2
+envelope = { attack_ms = 2, decay_ms = 200, sustain = 0.5, release_ms = 1100 }
+
+[envelope]
+attack_ms = 1
+decay_ms = 200
+sustain = 0.7
+release_ms = 1100

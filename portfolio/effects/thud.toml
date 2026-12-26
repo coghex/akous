@@ -1,0 +1,13 @@
+# Thud: a heavy, low blow, felt more than heard, and over in half a second.
+title = "Thud"
+# One of these plays each time, and never the same one twice in a row.
+instruments = ["thud-1.toml", "thud-2.toml"]
+# About 52 Hz. Small speakers may play little of it, and a higher key helps there.
+key = "G#0"
+# The blow. How it dies away is release_ms in the [envelope] of each instrument.
+hold_ms = 40
+# Each time it is higher or lower by up to this much, and quieter by up to that much.
+pitch_variation_cents = 80
+level_variation_db = 2
+# This many can sound at once. One more is skipped.
+limit = 3

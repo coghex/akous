@@ -1,0 +1,47 @@
+# Strike, a pipe: higher tones, and a longer ring.
+level = 0.38
+# More drive is rougher and denser.
+drive = 0.4
+
+# The tones. 8 divided by the footage is how many times higher than the key each one is.
+# Simple ratios such as 2 and 3 would sound like a note instead of metal.
+[[oscillator]]
+waveform = "square"
+footage = 4.7
+level = 0.24
+
+[[oscillator]]
+waveform = "square"
+footage = 3.25
+level = 0.25
+
+[[oscillator]]
+waveform = "square"
+footage = 1.71
+level = 0.26
+
+[[oscillator]]
+waveform = "square"
+footage = 0.97
+level = 0.26
+
+# The dirt in the crack.
+[[noise]]
+color = "white"
+level = 0.6
+
+# The filter opens for the crack and then closes, so the high tones die first. A higher
+# cutoff_hz rings brighter to the end, and more envelope_octaves cracks harder.
+[filter]
+kind = "ladder"
+cutoff_hz = 800
+resonance = 0.1
+envelope_octaves = 4.5
+envelope = { attack_ms = 0, decay_ms = 60, sustain = 0.6, release_ms = 700 }
+
+# sustain is how loud the ring is beside the crack, and release_ms how long it lasts.
+[envelope]
+attack_ms = 0
+decay_ms = 60
+sustain = 0.45
+release_ms = 850

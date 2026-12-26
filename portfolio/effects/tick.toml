@@ -1,0 +1,13 @@
+# Tick: a very short, dry click, for a choice that was made.
+title = "Tick"
+# One of these plays each time, and never the same one twice in a row.
+instruments = ["tick-1.toml", "tick-2.toml"]
+# A higher key is a smaller, thinner click.
+key = "C5"
+# The click itself. What is left of it is release_ms in the [envelope] of each instrument.
+hold_ms = 6
+# Each time it is higher or lower by up to this much, and quieter by up to that much.
+pitch_variation_cents = 50
+level_variation_db = 1.5
+# This many can sound at once. One more is skipped.
+limit = 3

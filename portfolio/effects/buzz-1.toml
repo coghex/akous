@@ -1,0 +1,27 @@
+# Buzz. Two low tones that do not fit each other, driven together until they are rough.
+level = 0.4
+# More drive is rougher.
+drive = 0.8
+
+[[oscillator]]
+waveform = "square"
+level = 0.5
+
+# The second tone is this many hundredths of a semitone higher. The two beat against each
+# other about 26 times a second, which is the buzz. Closer together they beat more slowly.
+[[oscillator]]
+waveform = "saw"
+detune_cents = 480
+level = 0.5
+
+# A higher cutoff_hz is harsher.
+[filter]
+kind = "ladder"
+cutoff_hz = 3000
+resonance = 0.3
+
+[envelope]
+attack_ms = 1
+decay_ms = 0
+sustain = 1
+release_ms = 60

@@ -4,12 +4,12 @@ module Portfolio (spec, withStandIns) where
 import Akous
 import Control.Concurrent (forkOn, getNumCapabilities, newEmptyMVar, putMVar, setNumCapabilities, takeMVar)
 import Control.Exception (IOException, bracket, throw, try)
-import Control.Monad (filterM, forM, forM_)
+import Control.Monad (filterM, forM, forM_, when)
 import qualified Data.ByteString as Bytes
 import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Char8 as Text
-import Data.List (find, isPrefixOf, nub, sort)
-import Data.Maybe (isJust)
+import Data.List (find, isInfixOf, isPrefixOf, isSuffixOf, nub, sort)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Vector.Storable as Vector
 import qualified Placing
 import System.Directory
@@ -18,10 +18,12 @@ import System.FilePath (takeDirectory, (</>))
 import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
 import Temporary (inTemporaryDirectory)
 import Test.Hspec
+import Text.Read (readMaybe)
 import Tracks (loaded, musicAt)
 
-piece, samples :: FilePath
+piece, samples, effectsFolder :: FilePath
 piece = "portfolio/first-wall"
+effectsFolder = "portfolio/effects"
 samples = piece </> "samples"
 
 -- A folder with a copy of the piece, without any recordings that are here.
@@ -85,6 +87,71 @@ climbs controller line = foldr join [] [(seconds frame, value) | Event frame _ (
   where
     join change (run@((_, next) : _) : rest) | next > snd change && next <= snd change + 4 = (change : run) : rest
     join change runs = [change] : runs
+
+-- An effect of the portfolio: its name, its title, the most milliseconds that it can last,
+-- and whether a player hears it often.
+data Expected = Expected { named :: String, titled :: String, longest :: Int, common :: Bool }
+
+six :: [Expected]
+six =
+    [ Expected "strike" "Strike" 3000 True
+    , Expected "thud" "Thud" 500 True
+    , Expected "tick" "Tick" 100 True
+    , Expected "buzz" "Buzz" 500 False
+    , Expected "vent" "Vent" 3000 False
+    , Expected "signal" "Signal" 3000 False
+    ]
+
+fileOf :: Expected -> FilePath
+fileOf expected = effectsFolder </> named expected ++ ".toml"
+
+-- What each of many triggers of an effect sounds like alone, for as long as it can last and
+-- a tenth of a second more. Each is the left and right of every frame in turn.
+eachTime :: Int -> Int -> Int -> Effect -> IO [Vector.Vector Float]
+eachTime atRate count ms effect = do
+    let every = (ms + 100) * atRate `div` 1000
+        silence = Music [] [] [] (MusicBus Nothing Nothing Nothing 1 1)
+        triggers = [Trigger (fromIntegral (n * every)) 1 (Placement 1 0) | n <- [0 .. count - 1]]
+    rendering <- render (RenderSettings atRate 1 1 1) silence (Effects [effect] triggers 1) [count * every]
+        >>= either (fail . show) pure
+    skippedEffects rendering `shouldBe` 0
+    output <- Vector.fromList <$> audioSamples (renderedAudio rendering)
+    pure [Vector.slice (2 * every * n) (2 * every) output | n <- [0 .. count - 1]]
+
+peakOf :: Vector.Vector Float -> Float
+peakOf = Vector.foldl' (\peak value -> max peak (abs value)) 0
+
+energy :: Vector.Vector Float -> Float
+energy = Vector.sum . Vector.map (^ (2 :: Int))
+
+-- The left side of a part of a sound, from one millisecond to another.
+stretch :: Int -> Int -> Int -> Vector.Vector Float -> Vector.Vector Float
+stretch atRate from to sound = Vector.generate (frame to - frame from) (\n -> sound Vector.! (2 * (frame from + n)))
+  where frame ms = ms * atRate `div` 1000
+
+-- The mean frequency of a sound, where each counts by its energy, squared before the mean.
+meanHz :: Int -> Vector.Vector Float -> Float
+meanHz atRate wave = fromIntegral atRate / pi * asin (sqrt (energy steps / energy wave) / 2)
+  where steps = Vector.zipWith (-) (Vector.drop 1 wave) wave
+
+-- How strong a frequency is, under a window that hides what is further away.
+strengthAt :: Int -> Float -> Vector.Vector Float -> Float
+strengthAt atRate hz wave = sqrt (against cos ^ (2 :: Int) + against sin ^ (2 :: Int))
+  where
+    size = fromIntegral (Vector.length wave)
+    against turn = Vector.sum (Vector.imap (\n value -> value * (1 - cos (2 * pi * fromIntegral n / size))
+        * turn (2 * pi * hz * fromIntegral n / fromIntegral atRate)) wave)
+
+-- The command of the README that plays the effects over the piece, as arguments of akous.
+readmeCommand :: IO [String]
+readmeCommand = do
+    text <- lines . Text.unpack <$> Bytes.readFile "README.md"
+    let commands = [ concatMap (words . filter (/= '\\')) (continued ++ take 1 rest)
+                   | (n, line) <- zip [0 ..] text, "cabal run exe:akous -- render" `isPrefixOf` line
+                   , let (continued, rest) = span ("\\" `isSuffixOf`) (drop n text) ]
+    case filter (any (effectsFolder `isInfixOf`)) commands of
+        [command] -> pure (drop 4 command)
+        found -> fail ("The README has " ++ show (length found) ++ " commands with these effects")
 
 standIn :: Builder.Builder
 standIn = Builder.string7 "a stand-in"
@@ -191,6 +258,131 @@ spec = do
                 forM_ loops $ \(Loop start end crossfade) -> do
                     let ms time = show (round time :: Int)
                     row `shouldContain` ("| " ++ ms end ++ " ms | " ++ ms start ++ " to " ++ ms end ++ " ms, crossfade " ++ ms crossfade ++ " ms |")
+
+    describe "the portfolio's effects" $ do
+        it "are six, with titles, comments and limits, and without recordings" $ do
+            effects <- mapM (\expected -> loadEffect (fileOf expected) >>= loaded) six
+            map effectTitle effects `shouldBe` map (Just . titled) six
+            found <- filter (not . ("/." `isInfixOf`)) <$> filesIn effectsFolder
+            sort (nub (concatMap effectFiles effects)) `shouldBe` sort found
+            [name | effect <- effects, name <- effectFiles effect, not (".toml" `isSuffixOf` name)] `shouldBe` []
+            forM_ found $ \name -> do
+                text <- lines . Text.unpack <$> Bytes.readFile name
+                (name, any ("# " `isPrefixOf`) text) `shouldBe` (name, True)
+            forM_ (zip six effects) $ \(expected, effect) -> do
+                (named expected, isJust (effectLimit effect)) `shouldBe` (named expected, True)
+                when (common expected) $ do
+                    length (effectInstruments effect) `shouldSatisfy` (>= 2)
+                    effectPitchVariationCents effect `shouldSatisfy` (> 0)
+                    effectLevelVariationDb effect `shouldSatisfy` (> 0)
+
+        forM_ six $ \expected -> do
+            it ("start at once, peak between 0.25 and 0.5 and end in time: " ++ titled expected) $ do
+                effect <- loadEffect (fileOf expected) >>= loaded
+                -- White noise has less energy in the audible range at a high rate.
+                forM_ [44100, 48000, 192000] $ \atRate -> do
+                    sounds <- eachTime atRate 40 (longest expected) effect
+                    forM_ (zip [1 :: Int ..] sounds) $ \(n, sound) -> do
+                        let frames ms = 2 * (ms * atRate `div` 1000)
+                            peak = peakOf sound
+                            end = maybe 0 (+ 1) (Vector.findIndexR (/= 0) sound)
+                            check what ok = (atRate, n, what :: String, ok) `shouldBe` (atRate, n, what, True)
+                        check ("peak " ++ show peak) (peak >= 0.25 && peak <= 0.5)
+                        -- A quarter of its peak is well above where it would be missed.
+                        check "start" (peakOf (Vector.take (frames 2) sound) >= peak / 4)
+                        check "end" (end <= frames (longest expected))
+                        -- It fades out, and is not cut off with a click.
+                        check "last millisecond" (peakOf (Vector.slice (end - frames 1) (frames 1) sound) < peak / 20)
+
+        it "never sound the same twice in a row, if the file sets a variation" $ do
+            effects <- mapM (\expected -> loadEffect (fileOf expected) >>= loaded) six
+            forM_ (zip six effects) $ \(expected, effect) -> do
+                let several = length (effectInstruments effect) > 1
+                    decibels = effectLevelVariationDb effect
+                    -- As long as it lasts, which the test before this one limits.
+                    whole = ceiling (effectHoldMs effect + maximum (map (releaseMs . amplitudeEnvelope) (effectInstruments effect)))
+                    pitched = effectPitchVariationCents effect > 0
+                    same version = forM [44100, 48000] $ \atRate -> do
+                        sounds <- eachTime atRate 30 whole version
+                        pure [n | (n, one, next) <- zip3 [1 :: Int ..] sounds (drop 1 sounds), energy (Vector.zipWith (-) one next) <= 0.01 * energy one]
+                    never what version = same version >>= \found -> (named expected, what :: String, found) `shouldBe` (named expected, what, [[], []])
+                    -- The noise differs each time, so the rest has to differ without it.
+                    still = effect {effectInstruments = [patch {noises = []} | patch <- effectInstruments effect], effectPitchVariationCents = 0, effectLevelVariationDb = 0}
+                when (several || pitched || decibels > 0) $ never "as it is" effect
+                when several $ never "by its instruments alone" still
+                when pitched $ never "by its pitch alone"
+                    still {effectInstruments = take 1 (effectInstruments still), effectPitchVariationCents = effectPitchVariationCents effect}
+                -- The same sounds without this variation, noise included, are louder by its gains.
+                when (decibels > 0) $ forM_ [44100, 48000] $ \atRate -> do
+                    [with, without] <- forM [effect, effect {effectLevelVariationDb = 0}] $ \version ->
+                        map peakOf <$> eachTime atRate 30 whole version
+                    let gains = zipWith (/) with without
+                    (named expected, [gain | gain <- gains, gain > 1.0001 || gain < 10 ** (-(realToFrac decibels / 20)) - 0.0001]) `shouldBe` (named expected, [])
+                    (named expected, [gain | (gain, next) <- zip gains (drop 1 gains), gain == next]) `shouldBe` (named expected, [])
+                    maximum gains - minimum gains `shouldSatisfy` (> (1 - 10 ** (-(realToFrac decibels / 20))) / 2)
+
+        -- Only what numbers can show, with much room. How they sound is for a person to judge.
+        it "are what their descriptions say" $ do
+            [strike, thud, tick, buzz, vent, signal] <- mapM (\expected -> loadEffect (fileOf expected) >>= loaded) six
+            let atRate = 48000
+                first effect = eachTime atRate 10 3000 effect
+                hz from to = meanHz atRate . stretch atRate from to
+                each what sounds test = [n | (n, sound) <- zip [1 :: Int ..] sounds, not (test sound)] `shouldBe'` what
+                found `shouldBe'` what = (what :: String, found) `shouldBe` (what, [])
+            -- A bright crack, then a ring. No two of its tones are near a simple ratio.
+            strikes <- first strike
+            each "Strike" strikes (\sound -> hz 0 10 sound > 2000 && hz 0 10 sound > 1.5 * hz 300 400 sound)
+            forM_ (effectInstruments strike) $ \patch -> do
+                let pitches = [1200 * logBase 2 (8 / footage tone) + detuneCents tone | tone <- oscillators patch]
+                    simple = nub [1200 * logBase 2 (fromIntegral n / fromIntegral m) | n <- [1 .. 5 :: Int], m <- [1 .. 5 :: Int], n >= m]
+                length pitches `shouldSatisfy` (>= 3)
+                [(low, high) | low <- pitches, high <- pitches, high > low, any (\cents -> abs (high - low - cents) < 25) simple] `shouldBe` []
+            thuds <- first thud
+            each "Thud" thuds ((< 200) . hz 0 400)
+            ticks <- first tick
+            each "Tick" ticks ((> 1000) . hz 0 30)
+            buzzes <- first buzz
+            each "Buzz" buzzes ((< 1000) . hz 0 200)
+            -- It closes over a second or two.
+            vents <- first vent
+            each "Vent" vents (\sound -> hz 0 50 sound > 4000 && hz 1000 1100 sound < 1000 && energy (stretch atRate 1000 1100 sound) > 0
+                && energy (stretch atRate 2100 3000 sound) == 0)
+            map (null . oscillators) (effectInstruments vent) `shouldBe` [True]
+            -- Two notes, with little between them, below or above.
+            signals <- first signal
+            let keyHz cents = 440 * 2 ** ((fromIntegral (effectKey signal) - 69 + realToFrac cents / 100) / 12)
+                tones = sort (nub [fromIntegral (round (detuneCents tone / 100) * 100 :: Int) | patch <- effectInstruments signal, tone <- oscillators patch]) :: [Double]
+            [low, high] <- pure (map keyHz tones)
+            each "Signal" signals (\sound -> let strong at' = strengthAt atRate at' (stretch atRate 0 260 sound) in
+                minimum (map strong [low, high]) > 5 * maximum (map strong [low * 0.8, sqrt (low * high), high * 1.2]))
+
+        aroundAll withStandIns $ it "play over the piece by the command in the README, with nothing clamped or skipped" $ \(directory, _) -> do
+            createDirectoryIfMissing True (directory </> effectsFolder)
+            found <- filesIn effectsFolder
+            forM_ found $ \name -> copyFile name (directory </> name)
+            command <- readmeCommand
+            let times = [ (reverse (drop 1 file), fromMaybe (-1) (readMaybe (reverse time)))
+                        | ("--effect", overlay) <- zip command (drop 1 command), let (time, file) = break (== '@') (reverse overlay) ] :: [(FilePath, Double)]
+            -- Each is heard over the drone alone, and over the wall of guitars.
+            (music, _) <- loadPiece directory >>= musicAt rate
+            let sounding time = [line | line <- linesOf music, or [start <= time && time < end | (start, end) <- notes line]]
+                isWall line = not (null (instrumentSamples (instrument line)))
+                passage time = case sounding time of
+                    [line] | not (isWall line) -> "quiet"
+                    several | any isWall several -> "wall"
+                    _ -> "neither"
+            sort [(file, passage time) | (file, time) <- times]
+                `shouldBe` sort [(fileOf expected, part) | expected <- six, part <- ["quiet", "wall" :: String]]
+            (code, output, problems) <- readCreateProcessWithExitCode (proc "akous" command) {cwd = Just directory} ""
+            (code, problems) `shouldBe` (ExitSuccess, "")
+            lines output `shouldSatisfy` elem "Safety clamp: not reached"
+            output `shouldSatisfy` not . ("skipped" `isInfixOf`)
+            doesFileExist (directory </> last command) >>= (`shouldBe` True)
+
+        it "are in the README with their titles" $ do
+            readme <- lines . Text.unpack <$> Bytes.readFile "README.md"
+            forM_ six $ \expected ->
+                filter (("| `" ++ named expected ++ ".toml` | " ++ titled expected ++ " |") `isPrefixOf`) readme `shouldSatisfy` ((== 1) . length)
 
     describe "the stand-ins command" $ do
         it "writes the same bytes again, and replaces a file only with --replace" $ withStandIns $ \(directory, output) -> do
