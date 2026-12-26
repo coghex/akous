@@ -6,6 +6,7 @@ import Control.Monad
 import Data.IORef
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
+import GHC.Fingerprint (fingerprintString)
 import Player
 import Players hiding (spec)
 import Test.Hspec hiding (before)
@@ -20,8 +21,12 @@ listed title = Listed title (pathOf title) Nothing
 found :: Stage -> Int -> [String] -> IO ()
 found stage number titles = happens stage (Found number (map listed titles, []))
 
+-- Each has its own contents.
 works :: Stage -> Int -> String -> Int -> IO ()
-works stage number title effect = happens stage (Tried number (pathOf title) (Version Nothing effect))
+works stage number title effect = worksAs stage number title (show effect) effect
+
+worksAs :: Stage -> Int -> String -> String -> Int -> IO ()
+worksAs stage number title contents effect = happens stage (Tried number (pathOf title) (Version Nothing (fingerprintString contents, effect)))
 
 breaks :: Stage -> Int -> String -> String -> IO ()
 breaks stage number title problem = happens stage (Tried number (pathOf title) (Broken problem))
@@ -41,9 +46,9 @@ detailsAre stage expected = details . effectView <$> readIORef (now stage) `shou
 using :: Stage -> Maybe Panel -> Expectation
 using stage expected = panel <$> readIORef (now stage) `shouldReturn` expected
 
--- The effects that the player holds, wherever a version can be.
-held :: Stage -> [Int] -> Expectation
-held stage expected = (\state -> [effect | Version _ effect <- Map.elems (versions state)]) <$> readIORef (now stage) `shouldReturn` expected
+-- The effects that the player holds: those that can be played, and the last ones of all paths.
+held :: Stage -> [Int] -> [Int] -> Expectation
+held stage expected last' = (\state -> ([effect | Version _ effect <- Map.elems (versions state)], map snd (Map.elems (playable state)))) <$> readIORef (now stage) `shouldReturn` (expected, last')
 
 onRow :: Stage -> Int -> Expectation
 onRow stage expected = effectRow <$> readIORef (now stage) `shouldReturn` expected
@@ -77,7 +82,7 @@ spec = do
             press stage keys
             using stage Nothing
             is <- readIORef (now stage)
-            is {effects = effects was, versions = versions was, searches = searches was, effectReading = effectReading was} `shouldBe` was
+            is {effects = effects was, versions = versions was, playable = playable was, searches = searches was, effectReading = effectReading was} `shouldBe` was
             -- The keys belong to that pane again.
             press stage [Up]
             (\state -> (row state, highlighted (trackView state))) <$> readIORef (now stage) `shouldReturn` (if before == Tracks then (0, Title) else (1, Title))
@@ -315,7 +320,7 @@ spec = do
             press stage [EffectsKey] >> detailsAre stage []
             found stage 1 three
             detailsAre stage [(Level, "100%"), (File, "effects/Buzz.toml")]
-            happens stage (Tried 1 (pathOf "Buzz") (Version (Just 3) 1))
+            happens stage (Tried 1 (pathOf "Buzz") (Version (Just 3) (fingerprintString "3", 1)))
             detailsAre stage [(Level, "100%"), (Limit, "3"), (File, "effects/Buzz.toml")]
             works stage 1 "Buzz" 1
             detailsAre stage [(Level, "100%"), (File, "effects/Buzz.toml")]
@@ -347,6 +352,20 @@ spec = do
             happens stage (Resized (80, 60))
             room . effectView <$> readIORef (now stage) `shouldReturn` (21, 8)
             at' (hidden - 1)
+        it "begin at the first line of another one that takes the place of the one that was read" $ withPanel $ \stage -> do
+            let long = unwords ["part-" ++ show n | n <- [1 .. 40 :: Int]]
+                at' expected = (\view -> (highlighted view, readFrom view)) . effectView <$> readIORef (now stage) `shouldReturn` expected
+                name = concat (replicate 20 "long-name-")
+            press stage [Open]
+            breaks stage 1 "Buzz" long
+            press stage (replicate 5 Down) >> at' (Error, 5)
+            works stage 1 "Buzz" 1 >> at' (File, 0)
+            breaks stage 1 "Buzz" long >> at' (Error, 5)
+            press stage [EffectsKey, EffectsKey]
+            found stage 2 [name] >> works stage 2 name 1
+            press stage (Open : replicate 4 Down) >> at' (File, 3)
+            breaks stage 2 name long >> at' (Error, 0)
+            press stage [Down] >> at' (Error, 1)
 
     describe "a level" $ do
         it "goes from 0 to 100 percent in steps of 5, and counts from the next time" $ withPanel $ \stage -> do
@@ -386,7 +405,7 @@ spec = do
             plays >> did stage [sound "Buzz" 100 1, sound "Strike" 100 2, sound "Tick" 100 3]
             -- Buzz is gone, Strike is edited, Tick is broken now, and Vent is new.
             found stage 2 ["Strike", "Tick", "Vent"]
-            held stage [2, 3]
+            held stage [2, 3] [1, 2, 3]
             forward stage 1000 >> tick stage
             shows' stage [("Strike", Usable), ("Tick", Usable), ("Vent", NotReady)]
             plays >> did stage [sound "Strike" 100 2, sound "Tick" 100 3]
@@ -398,12 +417,90 @@ spec = do
             says stage "tick.toml: is broken"
             works stage 2 "Vent" 14
             plays >> did stage [sound "Strike" 100 12, sound "Vent" 100 14]
-            held stage [12, 14]
+            held stage [12, 14] [1, 12, 3, 14]
             -- And one that is right again.
             press stage [EffectsKey, EffectsKey] >> found stage 3 ["Strike", "Tick", "Vent"]
             works stage 3 "Tick" 23
             writeIORef (actions stage) []
             press stage [Two] >> did stage [sound "Tick" 100 23]
+        it "keeps an effect whose contents are the same, also if it was broken or away in between" $ withPanel $ \stage -> do
+            let search number names = press stage [EffectsKey, EffectsKey] >> found stage number names
+                plays effects' = writeIORef (actions stage) [] >> press stage [One, Two, Three] >> did stage [sound name 100 effect | (name, effect) <- zip three effects']
+            search 2 three
+            worksAs stage 2 "Buzz" "1" 11 >> worksAs stage 2 "Strike" "edited" 12 >> breaks stage 2 "Tick" "is broken"
+            press stage [Three] >> says stage "is broken"
+            plays [1, 12]
+            -- A search that was given up before Strike, and with Buzz away.
+            search 3 ["Strike", "Tick"]
+            worksAs stage 3 "Tick" "3" 23
+            search 4 three
+            worksAs stage 4 "Buzz" "1" 31 >> worksAs stage 4 "Strike" "edited" 32 >> worksAs stage 4 "Tick" "3" 33
+            plays [1, 12, 3]
+            held stage [1, 12, 3] [1, 12, 3]
+            -- It is compared with the last one, and not with any before.
+            search 5 three
+            worksAs stage 5 "Strike" "2" 42 >> worksAs stage 5 "Tick" "edited" 43 >> worksAs stage 5 "Buzz" "3" 41
+            plays [41, 42, 43]
+        it "takes away a notice of the search before that is not true any more" $ onStage abc $ \stage -> do
+            let search number names bad = press stage [EffectsKey, EffectsKey] >> happens stage (Found number (map listed names, [loadError file "is bad" | file <- bad]))
+            press stage [EffectsKey]
+            happens stage (Found 1 (map listed three, [loadError "a.toml" "is bad", loadError "b.toml" "is bad"]))
+            says stage "a.toml: is bad (and 1 more)"
+            search 2 three ["b.toml"] >> says stage "b.toml: is bad"
+            press stage [EffectsKey, EffectsKey] >> says stage "b.toml: is bad"
+            -- That one is too late, and the next counts.
+            happens stage (Found 2 ([], [])) >> says stage "b.toml: is bad"
+            happens stage (Found 3 (map listed three, [])) >> says stage "Stopped"
+            search 4 three ["a.toml", "b.toml"] >> says stage "a.toml: is bad (and 1 more)"
+            search 5 three [] >> says stage "Stopped"
+        it "takes away what was wrong in the folder at the start too" $ do
+            let opened' at' = fst (step at' (Pressed EffectsKey)) :: Player Int Int Int
+                bad = opened' (begin "music" ([Track (listed "A")], [loadError "a.toml" "is bad"]))
+                after' at' number = statusLine (fst (step at' (Found number ([], []))))
+            after' bad 0 `shouldBe` "a.toml: is bad  ·  Repeat off"
+            after' bad 1 `shouldBe` "Stopped  ·  Repeat off"
+            -- That there are no tracks is as true as before.
+            after' (opened' (begin "music" ([], []))) 1 `shouldBe` "No tracks found in music  ·  Repeat off"
+        it "keeps the notice about an effect that did not play true" $ do
+            let said keys = \act -> withA $ \stage -> do
+                    press stage [EffectsKey]
+                    found stage 1 three >> breaks stage 1 "Strike" "is broken"
+                    press stage keys
+                    () <- act stage
+                    pure ()
+                again stage = press stage [EffectsKey, EffectsKey]
+            -- Not ready, and then ready or broken. Another effect changes nothing.
+            said [One] $ \stage -> do
+                says stage "Buzz was not ready yet"
+                works stage 1 "Tick" 3 >> says stage "Buzz was not ready yet"
+                works stage 1 "Buzz" 1 >> says stage "Playing · A"
+            said [One] $ \stage -> breaks stage 1 "Buzz" "is wrong" >> says stage "is wrong"
+            -- Broken, and then right, broken in another way, or gone.
+            said [Two] $ \stage -> do
+                again stage >> found stage 2 three >> says stage "is broken"
+                works stage 1 "Strike" 2 >> says stage "is broken"
+                works stage 2 "Buzz" 1 >> says stage "is broken"
+                works stage 2 "Strike" 2 >> says stage "Playing · A"
+            said [Two] $ \stage -> again stage >> found stage 2 three >> breaks stage 2 "Strike" "is worse" >> says stage "is worse"
+            said [Two] $ \stage -> again stage >> found stage 2 ["Buzz"] >> says stage "Playing · A"
+        it "leaves every other notice as it is" $ do
+            let skipped = "An effect was skipped, because too many sound at once"
+                others = [ (\stage -> writeIORef (places stage) [False] >> press stage [One], queueFull "Playing Buzz")
+                         , (\stage -> writeIORef (places stage) [False] >> press stage [Space], queueFull "Pausing")
+                         , (\stage -> modifyIORef' (skips stage) (+ 1) >> tick stage, skipped)
+                         , (\stage -> press stage [EffectsKey, Enter, EffectsKey], "Loading B…")
+                         , (\stage -> press stage [EffectsKey, Enter, EffectsKey] >> happens stage (Failed "music/B.toml" "B.toml: is bad"), "B.toml: is bad") ]
+            forM_ others $ \(act, notice') -> withPanel $ \stage -> do
+                -- Each comes after a notice of the search and one about an effect.
+                happens stage (Found 1 (map listed three, [loadError "a.toml" "is bad"]))
+                breaks stage 1 "Strike" "is broken" >> press stage [Two]
+                () <- act stage
+                says stage notice'
+                last' <- searches <$> readIORef (now stage)
+                press stage [EffectsKey, EffectsKey]
+                found stage (last' + 1) three
+                zipWithM_ (works stage (last' + 1)) three [1 ..]
+                says stage notice'
         it "leaves the highlighted effect highlighted if it is still there" $ forM_ [InList, InDetails] $ \part -> withPanel $ \stage -> do
             press stage [Down, EffectsKey, EffectsKey]
             onRow stage 1
@@ -465,6 +562,8 @@ spec = do
                 titles = [[letter] | letter <- "abcdefghijkl"]
             -- Of the last search: what it found, and what came of each.
             truth <- newIORef (0 :: Int, Nothing :: Maybe [String], Map.empty :: Map.Map String (Version Int))
+            -- The contents and the effect that each could be played with last.
+            lasts <- newIORef (Map.empty :: Map.Map String (Int, Int))
             replicateM_ 120 $ do
                 last' <- searches <$> readIORef (now stage)
                 chance <- roll 10
@@ -479,9 +578,16 @@ spec = do
                         (known', names, _) <- readIORef truth
                         forM_ (if known' == last' then names else Nothing) $ \there -> unless (null there) $ do
                             name <- (there !!) <$> roll (length there)
-                            version <- (\good -> if good == 0 then Broken (name ++ " is broken") else Version Nothing (seed * 1000 + good)) <$> roll 5
-                            happens stage (Tried number (pathOf name) version)
-                            when (number == last') $ modifyIORef' truth (\(a, b, old) -> (a, b, Map.insert name version old))
+                            contents <- roll 4
+                            effect <- roll 100000
+                            if contents == 0 then breaks stage number name (name ++ " is broken") else worksAs stage number name (show contents) effect
+                            when (number == last') $ do
+                                before <- Map.lookup name <$> readIORef lasts
+                                let kept = case before of
+                                        Just (same, old) | same == contents -> old
+                                        _ -> effect
+                                when (contents /= 0) $ modifyIORef' lasts (Map.insert name (contents, kept))
+                                modifyIORef' truth (\(a, b, old) -> (a, b, Map.insert name (if contents == 0 then Broken (name ++ " is broken") else Version Nothing kept) old))
                     4 -> forward stage 70 >> tick stage
                     5 -> roll 60 >>= \width -> roll 30 >>= \height -> happens stage (Resized (width, height))
                     n | n < 8 -> roll 6 >>= \key -> press stage [[EffectsKey, Open, Enter, One, Two, Three] !! key]
@@ -493,6 +599,12 @@ spec = do
                 forM_ [(title, effect) | Ask (Sound _ title _ effect) <- done] $ \(title, effect) ->
                     (seed, Map.lookup title versions') `shouldBe` (seed, Just (Version Nothing effect))
                 (seed, versions state) `shouldBe` (seed, Map.mapKeys pathOf versions')
+                forM_ (notice state) $ \shown -> case shown of
+                    OfEffect path problem -> (seed, Just problem) `shouldBe` (seed, case [(name, Map.lookup name versions') | name <- maybe [] id names, pathOf name == path] of
+                        [(name, Nothing)] -> Just (name ++ " was not ready yet")
+                        [(_, Just (Broken now'))] -> Just now'
+                        _ -> Nothing)
+                    _ -> pure ()
                 (seed, map listedName <$> effects state) `shouldBe` (seed, names)
                 let count = maybe 0 length names
                 (seed, effectRow state) `shouldSatisfy` (\(_, at') -> at' >= 0 && at' <= max 0 (count - 1))

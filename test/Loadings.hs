@@ -13,8 +13,15 @@ import Akous.Live (PreparedEffect (..))
 import Live (countFreed, countMaterial, eventually, withDesk, Desk (..), advance)
 import Strikes (effectOf)
 import Mono (sampled)
+import Data.List (nub)
 import qualified Data.Map.Strict as Map
+import qualified Data.ByteString as Bytes
 import qualified Data.Vector.Storable as Vector
+import Foreign.Concurrent (newForeignPtr)
+import Foreign.Marshal.Alloc (free)
+import Foreign.Marshal.Array (newArray)
+import GHC.Fingerprint (fingerprint0, fingerprintString)
+import SampleFiles (pcm16, wav)
 import Scores (endAt, midi, track)
 import System.Mem (performMajorGC)
 import System.FilePath ((</>))
@@ -151,7 +158,7 @@ spec = do
                                        , (7, path "d", path "d" ++ ": cannot be played: cutoffHz (Nyquist)") ]
                         [limit | Tried _ _ (Version limit _) <- loaded] `shouldBe` [Nothing, Just 3]
                         length loaded `shouldBe` 4
-                        forM_ [effect | Tried _ _ (Version _ effect) <- loaded] $ \effect -> trigger akous effect (Placement 1 0) `shouldReturn` Accepted
+                        forM_ [effect | Tried _ _ (Version _ (_, effect)) <- loaded] $ \effect -> trigger akous effect (Placement 1 0) `shouldReturn` Accepted
                     _ -> expectationFailure "Nothing found"
         it "are none where there are none" $ inTemporaryDirectory $ \directory -> silently $ \akous -> do
             [Found 1 (found, problems)] <- search akous directory 1
@@ -179,7 +186,7 @@ spec = do
             happens (Pressed EffectsKey)
             readIORef asked `shouldReturn` [1]
             happens (Found 1 ([Listed "Buzz" "music/buzz.toml" Nothing], []))
-            happens (Tried 1 "music/buzz.toml" (Version Nothing made))
+            happens (Tried 1 "music/buzz.toml" (Version Nothing (fingerprint0, made)))
             whole <- heard [Enter]
             whole `shouldSatisfy` (> 0.1)
             forM_ [(5 :: Int, 0.75 :: Double), (5, 0.5), (10, 0)] $ \(steps, share) -> do
@@ -191,7 +198,7 @@ spec = do
             put (directory </> "tone.toml") tone
             put (directory </> "a.toml") ["instruments = ['tone.toml']", "key = 'A3'", "hold_ms = 60000", "limit = 1"]
             silently $ \akous -> do
-                [_, Tried _ _ (Version _ effect)] <- search akous directory 1
+                [_, Tried _ _ (Version _ (_, effect))] <- search akous directory 1
                 start <- look akous
                 seenSkipped start `shouldBe` 0
                 replicateM_ 3 (trigger akous effect (Placement 1 0))
@@ -207,22 +214,110 @@ spec = do
             player <- newIORef (begin "music" ([], []))
             let happens event = readIORef player >>= \now -> follow akous (Background (const (pure ())) (const (pure ()))) now event >>= writeIORef player . fst
                 quiet = effectOf (sampled [0] [Recording 48000 (Vector.replicate 100 0.1)]) 69 127 1
-                again number = do
+                again number contents = do
                     mapM_ (happens . Pressed) [EffectsKey, EffectsKey]
                     happens (Found number ([Listed "Buzz" "buzz.toml" Nothing], []))
                     Right made <- prepareEffect akous quiet
                     countFreed freed (effectCue made)
-                    happens (Tried number "buzz.toml" (Version Nothing made))
+                    happens (Tried number "buzz.toml" (Version Nothing (fingerprintString contents, made)))
                     -- And one that comes too late.
                     Right late <- prepareEffect akous quiet
                     countFreed freed (effectCue late)
-                    happens (Tried (number - 1) "buzz.toml" (Version Nothing late))
+                    happens (Tried (number - 1) "buzz.toml" (Version Nothing (fingerprintString contents, late)))
             happens (Pressed EffectsKey)
-            forM_ [2 .. 6] again
+            forM_ [2 .. 6] (\number -> again number (show number))
             eventually "freed" (performMajorGC >> threadDelay 1000 >> (== 9) <$> readIORef freed)
+            -- Those that are the same as the one before are not even needed.
+            forM_ [7 .. 9] (`again` "6")
+            eventually "freed" (performMajorGC >> threadDelay 1000 >> (== 15) <$> readIORef freed)
             happens (Pressed Enter)
             seenSkipped . seen <$> readIORef player `shouldReturn` 0
-            readIORef freed `shouldReturn` (9 :: Int)
+            readIORef freed `shouldReturn` (15 :: Int)
+
+        -- The player with a folder, whose panel is opened, or opened again, until all are loaded.
+        -- Then keys are pressed, and what follows gives what is heard at once and all that was
+        -- skipped so far.
+        let playedIn directory action = withDesk 8000 $ \desk -> do
+                let akous = deskAkous desk
+                player <- newIORef (begin directory ([], []))
+                told <- newIORef []
+                let background = Background (const (pure ())) (\number -> findEffects akous directory number (\event -> modifyIORef told (event :)))
+                    happens event = readIORef player >>= \now -> follow akous background now event >>= writeIORef player . fst
+                    opened' = do
+                        isOpen <- (/= Nothing) . panel <$> readIORef player
+                        when isOpen (happens (Pressed EffectsKey))
+                        happens (Pressed EffectsKey)
+                        events <- reverse <$> readIORef told
+                        writeIORef told [] >> mapM_ happens events
+                    plays keys = do
+                        mapM_ (happens . Pressed) keys
+                        output <- advance desk 80
+                        (,) (maximum (map abs output) > 0.01) . seenSkipped <$> look akous
+                () <- action opened' plays
+                pure ()
+            long file = put file ["instruments = ['patch.toml']", "key = 60", "hold_ms = 60000", "limit = 1"]
+        it "that have not changed go on, with their limit, and those that have begin anew" $ inTemporaryDirectory $ \directory -> playedIn directory $ \opened' plays -> do
+            let hears = shouldReturn (plays [Enter])
+                patch level = put (directory </> "patch.toml") (("level = " ++ level) : tone)
+                effect = directory </> "long.toml"
+            patch "0.0" >> long effect
+            opened' >> hears (False, 0)
+            opened' >> hears (False, 1)
+            -- Not what is written counts, but what it says.
+            put effect ["# The same", "key = 'C3'", "limit = 1", "instruments = ['patch.toml']", "hold_ms = 6e4"]
+            opened' >> hears (False, 2)
+            -- Broken in between, in a way that leaves it in the list and in one that does not.
+            forM_ (zip [["instruments = ['patch.toml']"], ["= ="]] [2 ..]) $ \(broken, soFar) -> do
+                put effect broken
+                opened' >> hears (False, soFar)
+                long effect
+                opened' >> hears (False, soFar + 1)
+            patch "0.5"
+            opened' >> hears (True, 4)
+            hears (True, 5)
+        it "whose recording was replaced under its name begin anew" $ inTemporaryDirectory $ \directory -> playedIn directory $ \opened' plays -> do
+            let hears = shouldReturn (plays [Enter])
+                recorded samples = Bytes.writeFile (directory </> "take.wav") (wav pcm16 (Bytes.concat samples))
+                silence count = Bytes.replicate (2 * count) 0
+            put (directory </> "patch.toml") ["[[sample]]", "key = 60", "takes = ['take.wav']", "[envelope]", "attack_ms = 0", "decay_ms = 0", "sustain = 1", "release_ms = 0"]
+            long (directory </> "long.toml")
+            recorded [silence 48000]
+            opened' >> hears (False, 0)
+            opened' >> hears (False, 1)
+            -- The same length, and only the last sample differs.
+            recorded [silence 47999, Bytes.pack [0, 1]]
+            opened' >> hears (False, 1)
+            opened' >> hears (False, 2)
+            recorded [Bytes.pack (concat (replicate 48000 [0, 0x40]))]
+            opened' >> hears (True, 2)
+
+    describe "the contents of an effect" $ do
+        let audio count = Vector.generate count (\n -> fromIntegral (n `mod` 97) / 100) :: Vector.Vector Float
+            made takes = effectOf (sampled [0] takes) 69 127 100
+            whole = made [Recording 48000 (audio 40000), Recording 48000 (audio 100)]
+            changedAt n = audio 40000 Vector.// [(n, 0.999)]
+        it "differ if anything does" $ do
+            let effects' =
+                    [ whole, made [Recording 44100 (audio 40000), Recording 48000 (audio 100)], made [Recording 48000 (audio 100), Recording 48000 (audio 40000)]
+                    , made [Recording 48000 (audio 40000)], made [Recording 48000 (audio 40100)], made [Recording 48000 (audio 39999), Recording 48000 (audio 100)]
+                    , whole {effectKey = 70}, whole {effectVelocity = 126}, whole {effectHoldMs = 100.00000000000001}, whole {effectLevel = 0.5}, whole {effectPitchVariationCents = 1}
+                    , whole {effectLevelVariationDb = 1}, whole {effectLimit = Just 1}, whole {effectInstruments = concat (replicate 2 (effectInstruments whole))}
+                    , whole {effectInstruments = [patch {instrumentLevel = 0.3} | patch <- effectInstruments whole]}
+                    , whole {effectInstruments = [patch {instrumentSamples = [sample {sampleLoop = Just (Loop 0 1 0)} | sample <- instrumentSamples patch]} | patch <- effectInstruments whole]} ]
+                    ++ [made [Recording 48000 (changedAt n), Recording 48000 (audio 100)] | n <- [0, 16383, 16384, 32767, 32768, 39999]]
+                    -- The same samples, but cut into two takes at other places.
+                    ++ [made [Recording 48000 (Vector.take n (audio 40000)), Recording 48000 (Vector.drop n (audio 40000))] | n <- [16384, 32768, 20000]]
+            found <- mapM contentsOf effects'
+            length (nub found) `shouldBe` length effects'
+            -- And are the same for one that was made again.
+            contentsOf (made [Recording 48000 (Vector.fromList (Vector.toList (audio 40000))), Recording 48000 (audio 100)]) `shouldReturn` head' found
+        it "hold nothing of it" $ do
+            freed <- newIORef False
+            pointer <- newArray (replicate 1000 0.5)
+            samples <- newForeignPtr pointer (free pointer >> writeIORef freed True)
+            contents <- contentsOf (made [Recording 48000 (Vector.unsafeFromForeignPtr0 samples 1000)])
+            eventually "freed" (performMajorGC >> threadDelay 1000 >> readIORef freed)
+            contents `shouldBe` contents
 
     describe "what is done in the background" $ do
         it "is given up for something newer, wherever it is, and the newer goes on" $ do
@@ -257,7 +352,8 @@ spec = do
                 length [() | (21, "ready") <- events] `shouldBe` 300
                 length events `shouldSatisfy` (< 21 * 301)
   where
-    outcome :: Version PreparedEffect -> Either String ()
+    head' = foldr const fingerprint0
+    outcome :: Version effect -> Either String ()
     outcome version = case version of
         Version _ _ -> Right ()
         Broken problem -> Left problem

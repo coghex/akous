@@ -79,7 +79,9 @@ is played, `○` when it is ready, `·` until it is loaded, and `!` if it has an
 show the error. The status line says when an effect was skipped because too many sound at once.
 
 To hear a change to an effect, close the panel and open it again. That reads all effects again in
-the background. Until one is ready its earlier version plays.
+the background. Until one is ready its earlier version plays. An effect that has not changed goes
+on as it was. One that has changed begins anew, so notes of the version before do not count for
+its limit.
 
 ## Render a track
 

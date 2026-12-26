@@ -64,7 +64,7 @@ executable akous
     ghc-options: -threaded
     if !flag(command)
         buildable: False
-    build-depends: base >=4.22 && <4.23, akous, akous:files, akous:live, brick ^>=2.13, containers, deepseq, directory, filepath, unix, vty ^>=6.6, vty-crossplatform ^>=0.5
+    build-depends: base >=4.22 && <4.23, akous, akous:files, akous:live, brick ^>=2.13, containers, deepseq, directory, filepath, unix, vector, vty ^>=6.6, vty-crossplatform ^>=0.5
 
 executable first-listen
     import: language

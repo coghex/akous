@@ -8,6 +8,7 @@ module Playing
     , look
     , loadFile
     , findEffects
+    , contentsOf
     , newest
     , keyFor
     ) where
@@ -16,16 +17,19 @@ import Akous
 import Akous.Request (preparedName)
 import Brick (App (..), BrickEvent (..), EventM, customMain, get, getVtyHandle, halt, neverShowCursor, put)
 import Brick.BChan (newBChan, writeBChan)
-import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay)
+import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay, yield)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import Control.DeepSeq (force)
 import Control.Exception
-import Control.Monad (forM_, forever, void, when)
+import Control.Monad (forM, forM_, forever, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
 import Data.Unique (Unique)
+import qualified Data.Vector.Storable as Vector
+import Foreign.Ptr (castPtr)
 import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Fingerprint (Fingerprint, fingerprintData, fingerprintFingerprints, fingerprintString)
 import qualified Graphics.Vty as Vty
 import Graphics.Vty.CrossPlatform (mkVty)
 import Player hiding (Event)
@@ -156,7 +160,7 @@ findEffects akous place number tell = do
         let path = listedPath effect
         loadVersion akous path >>= tell . Tried number path
 
-loadVersion :: Akous -> FilePath -> IO (Version PreparedEffect)
+loadVersion :: Akous -> FilePath -> IO (Version (Fingerprint, PreparedEffect))
 loadVersion akous path = try loaded >>= \result -> case result of
     Right version -> pure version
     -- It was given up.
@@ -166,8 +170,25 @@ loadVersion akous path = try loaded >>= \result -> case result of
     loaded = loadEffect path >>= either throwIO ready
     ready effect = prepareEffect akous effect >>= \result -> case result of
         Left (RenderError problem) -> pure (Broken (path ++ ": cannot be played: " ++ problem))
-        -- The limit now, or it would keep the whole effect.
-        Right prepared -> (`Version` prepared) <$> evaluate (force (effectLimit effect))
+        -- Both now, or they would keep the whole effect.
+        Right prepared -> do
+            contents <- contentsOf effect
+            limit <- evaluate (force (effectLimit effect))
+            pure (Version limit (contents, prepared))
+
+-- | Two effects have the same only if everything about them is the same, to the last sample of
+-- their recordings. It is small, and holds nothing of the effect.
+contentsOf :: Effect -> IO Fingerprint
+contentsOf effect = do
+    recorded <- forM [take' | instrument <- effectInstruments effect, sample <- instrumentSamples instrument, take' <- sampleTakes sample] (pieces . recordingAudio)
+    evaluate (fingerprintFingerprints (fingerprintString (show written) : recorded))
+  where
+    written = effect {effectInstruments = [instrument {instrumentSamples = map without (instrumentSamples instrument)} | instrument <- effectInstruments effect]}
+    without sample = sample {sampleTakes = [take' {recordingAudio = Vector.empty} | take' <- sampleTakes sample]}
+    -- Each call for a short piece, because no other thread can run during one.
+    pieces audio = fingerprintFingerprints <$> forM [0, 16384 .. Vector.length audio - 1] (\start -> do
+        let piece = Vector.take 16384 (Vector.drop start audio)
+        Vector.unsafeWith piece (\samples -> fingerprintData (castPtr samples) (4 * Vector.length piece)) <* yield)
 
 oneLine :: SomeException -> String
 oneLine = unwords . lines . displayException

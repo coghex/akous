@@ -45,11 +45,12 @@ module Player
 
 import Akous (Accepted (..), LoadError, MusicState (..))
 import Control.Exception (displayException)
-import Data.List (findIndex, intercalate, stripPrefix)
+import Data.List (find, findIndex, intercalate, stripPrefix)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import qualified Data.Set as Set
 import Data.Word (Word64)
+import GHC.Fingerprint (Fingerprint)
 import Layout (clean, cut, detailPane, effectPane, wrap)
 import System.FilePath (addTrailingPathSeparator)
 import TrackList (Entry (..), Listed (..))
@@ -94,6 +95,10 @@ data Player name effect prepared = Player
     -- ^ There are none before the first search has found them.
     , versions :: Map.Map FilePath (Version effect)
     -- ^ How each of them was when it was last loaded. One that has not been is not here.
+    , playable :: Map.Map FilePath (Fingerprint, effect)
+    -- ^ The last of each path that could be played, with its contents, also while it is broken or
+    -- away. One that is loaded again with the same contents is this one, so that its limit, its
+    -- last instrument and its takes go on.
     , effectRow :: Int
     , effectReading :: Reading
     , effectLevels :: Map.Map FilePath Int
@@ -135,6 +140,11 @@ data Notice
     = NowLoading String
     -- ^ With the title.
     | Problem String
+    -- ^ With the music, or with a request.
+    | InFolder String
+    -- ^ A file or folder could not be read when the folder was last looked through.
+    | OfEffect FilePath String
+    -- ^ Why the effect with this path did not play, see 'whyNot'.
     deriving (Eq, Show)
 
 -- | What is known of a track since it was last loaded.
@@ -183,7 +193,7 @@ begin folder' (found, problems) = Player
     { folder = folder', entries = found, opened = Set.empty, row = 0, pane = Tracks, inspected = Nothing, reading = atStart, size = (80, 24)
     , levels = Map.empty, known = Map.empty, loading = Idle, notice = first, repeating = False, mayRepeat = False
     , seen = Seen Nothing Stopped 0 0 1 [] 0 0, played = Map.empty
-    , panel = Nothing, searches = 0, effects = Nothing, versions = Map.empty, effectRow = 0, effectReading = atStart
+    , panel = Nothing, searches = 0, effects = Nothing, versions = Map.empty, playable = Map.empty, effectRow = 0, effectReading = atStart
     , effectLevels = Map.empty, lights = Map.empty }
   where
     first | null problems, null found = Just (Problem ("No tracks found in " ++ folder'))
@@ -193,8 +203,8 @@ begin folder' (found, problems) = Player
 problemsOf :: [LoadError] -> Maybe Notice
 problemsOf problems = case problems of
     [] -> Nothing
-    [problem] -> Just (Problem (displayException problem))
-    problem : more -> Just (Problem (displayException problem ++ " (and " ++ show (length more) ++ " more)"))
+    [problem] -> Just (InFolder (displayException problem))
+    problem : more -> Just (InFolder (displayException problem ++ " (and " ++ show (length more) ++ " more)"))
 
 data Event name effect prepared
     = Pressed Key
@@ -206,8 +216,8 @@ data Event name effect prepared
     -- ^ It cannot, for this reason.
     | Found Int ([Listed], [LoadError])
     -- ^ What the search with this number found, as 'TrackList.listEffects' gives it.
-    | Tried Int FilePath (Version effect)
-    -- ^ The same search has loaded one of them.
+    | Tried Int FilePath (Version (Fingerprint, effect))
+    -- ^ The same search has loaded one of them. Two with the same contents sound the same.
     | Looked Look (Seen name prepared)
     | Answered (Request name effect prepared) Accepted
     deriving (Eq, Show)
@@ -265,10 +275,10 @@ step player event = case event of
         Wanted -> (player {loading = Idle, notice = Just (Problem problem)}, Nothing)
         _ -> loadNext player
     Found number (found, problems)
-        | number == searches player -> ((listed found player) {notice = maybe (notice player) Just (problemsOf problems)}, Nothing)
+        | number == searches player -> (noticed problems (listed found player), Nothing)
         | otherwise -> (player, Nothing)
     Tried number path version
-        | number == searches player -> (player {versions = Map.insert path version (versions player)}, Nothing)
+        | number == searches player -> (stillTrue (loaded path version player), Nothing)
         | otherwise -> (player, Nothing)
     Looked look now
         -- The level comes first, and the look after it is the one that a repeat is decided by.
@@ -318,6 +328,36 @@ listed found player = case findIndex ((== before) . Just . listedPath) found of
   where
     before = listedPath <$> chosenEffect player
     now = player {effects = Just found, versions = Map.restrictKeys (versions player) (Set.fromList (map listedPath found))}
+
+-- | What came of loading an effect again.
+loaded :: FilePath -> Version (Fingerprint, effect) -> Player name effect prepared -> Player name effect prepared
+loaded path version player = case version of
+    Broken problem -> player {versions = Map.insert path (Broken problem) (versions player)}
+    Version limit (contents, new) ->
+        let !effect = case Map.lookup path (playable player) of
+                Just (before, old) | before == contents -> old
+                _ -> new
+        in player {versions = Map.insert path (Version limit effect) (versions player), playable = Map.insert path (contents, effect) (playable player)}
+
+-- | The notice after a search that met these problems.
+noticed :: [LoadError] -> Player name effect prepared -> Player name effect prepared
+noticed problems player = case (problemsOf problems, notice player) of
+    (Nothing, Just (InFolder _)) -> player {notice = Nothing}
+    (Nothing, _) -> stillTrue player
+    (found, _) -> player {notice = found}
+
+-- | Without a notice about an effect that is not true any more, or with what is true of it now.
+stillTrue :: Player name effect prepared -> Player name effect prepared
+stillTrue player = case notice player of
+    Just (OfEffect path _) -> player {notice = find ((== path) . listedPath) (fromMaybe [] (effects player)) >>= whyNot player}
+    _ -> player
+
+-- | Why an effect cannot be played now, if it cannot.
+whyNot :: Player name effect prepared -> Listed -> Maybe Notice
+whyNot player (Listed title path _) = OfEffect path <$> case Map.lookup path (versions player) of
+    Nothing -> Just (title ++ " was not ready yet")
+    Just (Broken problem) -> Just problem
+    Just (Version _ _) -> Nothing
 
 -- | The track that the status names.
 current :: Ord name => Player name effect prepared -> Maybe (Loaded name prepared)
@@ -372,14 +412,13 @@ pressInPanel part key player = case key of
         _ -> player
     playEffect chosen = case chosen of
         Nothing -> (player, Nothing)
-        Just (Listed title path _) -> case Map.lookup path (versions player) of
-            Nothing -> (player {notice = Just (Problem (title ++ " was not ready yet"))}, Nothing)
-            Just (Broken problem) -> (player {notice = Just (Problem problem)}, Nothing)
-            Just (Version _ effect) -> (player {notice = withoutProblem (notice player)}, Just (Ask (Sound path title (effectLevelOf path player) effect)))
+        Just effect@(Listed title path _) -> case Map.lookup path (versions player) of
+            Just (Version _ sound) -> (player {notice = onlyLoading (notice player)}, Just (Ask (Sound path title (effectLevelOf path player) sound)))
+            _ -> (player {notice = whyNot player effect}, Nothing)
     -- A track that is being loaded goes on, and so does its notice.
-    withoutProblem shown = case shown of
-        Just (Problem _) -> Nothing
-        _ -> shown
+    onlyLoading shown = case shown of
+        Just (NowLoading _) -> shown
+        _ -> Nothing
 
 pressOutside :: Ord name => Key -> Player name effect prepared -> (Player name effect prepared, Maybe (Action name effect prepared))
 pressOutside key player = case key of
@@ -550,15 +589,18 @@ hiddenLines :: View -> Field -> Int
 hiddenLines view name = max 0 (maybe 0 (length . detailLines width name) (lookup name (details view)) - height)
   where (width, height) = room view
 
--- | The first line of the highlighted detail that is shown.
+-- | The first line of the highlighted detail that is shown. In one that stands in for the one
+-- that was moved to, that is its beginning.
 readFrom :: View -> Int
-readFrom view = min (movedTo (place view)) (hiddenLines view (highlighted view))
+readFrom view
+    | highlighted view == field (place view) = min (movedTo (place view)) (hiddenLines view (highlighted view))
+    | otherwise = 0
 
 -- | One line or one detail down or up: within a detail that is taller than the pane, and then on
 -- to the next one.
 moved :: Int -> View -> Reading
 moved by view
-    | inside == within (hiddenLines view now + 1) inside = (place view) {movedTo = inside}
+    | inside == within (hiddenLines view now + 1) inside = Reading now inside
     | otherwise = case drop (within (length fields) (length (takeWhile (/= now) fields) + by)) fields of
         next : _ | next /= now -> Reading next (if by < 0 then hiddenLines view next else 0)
         _ -> place view
@@ -586,6 +628,8 @@ statusLine player = start ++ "  ·  Repeat " ++ (if repeating player then "on" e
     start = case notice player of
         Just (NowLoading title) -> "Loading " ++ title ++ "…"
         Just (Problem problem) -> problem
+        Just (InFolder problem) -> problem
+        Just (OfEffect _ problem) -> problem
         Nothing -> show (seenMusic (seen player)) ++ maybe "" ((" · " ++) . loadedTitle) (current player)
 
 -- | The time that has passed, the share of the whole and the time that is left. There are
