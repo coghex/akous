@@ -531,24 +531,59 @@ These can be read today:
   names gives the field and then that file's whole message:
   `wall.toml: channels.3.instrument: bass.toml: oscillator 2: waveform: is required`.
 
-Effect files are still to come.
-
 `akous render TRACK OUTPUT` writes a track to a WAV file, at 48 kHz and without
 effects. The same files give the same bytes each time. A track of more than an hour,
 with its tail, is refused. The output is replaced only once it is complete, and it
 cannot be one of the files that the track was loaded from.
 
-An effect plays an instrument once, with small variations:
+### Effect files
+
+These are planned for step 4, and cannot be read yet.
+
+An effect plays one note of an instrument, with small variations:
 
 ```toml
+title = "Strike"
 instruments = ["strike-1.toml", "strike-2.toml"]
 key = "C3"
+hold_ms = 400
 pitch_variation_cents = 60
 level_variation_db = 2
 limit = 3
 ```
 
-Variation uses a seeded sequence, so a render can be repeated exactly.
+| Field | Value | When absent |
+| --- | --- | --- |
+| `title` | as in a track file | no title |
+| `instruments` | a list of instrument files, at least one | required |
+| `key` | a note name, or a whole number from 0 to 127 | required |
+| `hold_ms` | zero or more | required |
+| `velocity` | a whole number from 0 to 127 | 127 |
+| `level` | 0 to 1 | 1 |
+| `pitch_variation_cents` | 0 to 1200 | 0 |
+| `level_variation_db` | 0 to 60 | 0 |
+| `limit` | a whole number, at least 1 | no limit of its own |
+
+- Each time, one of the instruments plays, chosen at random. If there are two or more, it
+  is never the one that played the time before.
+- `hold_ms` is how long the note is held. Then its instrument's release begins. A note
+  whose recordings run out before that ends with them.
+- The pitch goes up or down by at most `pitch_variation_cents`. That moves oscillators and
+  recordings, also those without `follow_pitch`, but no noise, formant or filter.
+- `level_variation_db` only makes an effect quieter, by at most that much, so `level` is its
+  loudest.
+- At most `limit` notes of an effect sound at once, and at most 16 of all effects together.
+  A note sounds until its release has ended. One more is skipped, and those that sound go on.
+  A note that a `"mono"` instrument cuts is not counted from then on.
+- The variations come from a seed and from how many effects were triggered before, so a
+  render can be repeated exactly.
+- Paths are relative to the effect file. An instrument that would have no source at this
+  `key` and `velocity` is an error, and so is a drum kit. Files are read as strictly as
+  instrument files.
+
+`akous render --effect FILE@SECONDS TRACK OUTPUT` plays an effect over the track at that time.
+The option can be given any number of times. The command says how many effects were
+skipped, if any were.
 
 ## 5. What a game sees
 
@@ -556,7 +591,8 @@ Variation uses a seeded sequence, so a render can be repeated exactly.
 withAkous     ∷ Settings → (Akous → IO a) → IO a
 loadTrack     ∷ FilePath → IO (Either LoadError Track)
 prepareTrack  ∷ Akous → Track → IO (Either RenderError Prepared)
-loadEffect    ∷ Akous → FilePath → IO (Either LoadError Effect)
+loadEffect    ∷ FilePath → IO (Either LoadError Effect)
+prepareEffect ∷ Akous → Effect → IO (Either RenderError PreparedEffect)
 
 play          ∷ Akous → Prepared → IO Accepted
 pause         ∷ Akous → IO Accepted
@@ -564,12 +600,13 @@ resume        ∷ Akous → IO Accepted
 stop          ∷ Akous → IO Accepted
 seek          ∷ Akous → Double → IO Accepted
 setMusicLevel ∷ Akous → Double → IO Accepted
-trigger       ∷ Akous → Effect → Placement → IO Accepted
+trigger       ∷ Akous → PreparedEffect → Placement → IO Accepted
+setEffectsLevel ∷ Akous → Double → IO Accepted
 status        ∷ Akous → IO Status
 ```
 
-All of these exist today except `loadEffect` and `trigger`, which come with effects in
-step 4.
+All of these exist today except `loadEffect`, `prepareEffect`, `trigger` and
+`setEffectsLevel`, which come with effects in step 4.
 
 `prepareTrack` does the slow work, at the rate of the sound card, so that `play` can start
 a few milliseconds later. A prepared track can be played any number of times.
@@ -593,6 +630,17 @@ each one to the audio thread.
   `trackInstruments` the instrument files and kits that a track's channels name.
 - A request is either accepted or refused without any effect. It is refused when the queue is
   full, and after `withAkous` has ended.
+
+Effects are apart from the music in all of this:
+
+- `prepareEffect` does the slow work for an effect, as `prepareTrack` does for a track. An
+  effect can be triggered any number of times.
+- `trigger` starts an effect with the next block of sound. It never waits for a request about
+  the music, and has a queue of its own. It is refused when that is full. One that is accepted
+  can still be skipped, because of a limit. `status` counts those.
+- Effects sound whatever the music does, also while it is paused, stopped or replaced. What
+  is asked of the music changes no effect.
+- `setEffectsLevel` is the volume of all effects, from 0 to 1, and moves over 50 ms.
 
 `Placement` holds level and pan for now and is where spatial audio will go.
 Without a sound card, `withAkous` still runs, every call works silently, music keeps its
@@ -632,6 +680,8 @@ Space Play/Pause   s Stop   r/F −/+10s   p Restart   R Repeat
 | `p` | Play the current track from its beginning |
 | `R` | Repeat the track when it finishes, or not |
 | `-`, `+` | In the details, with Level highlighted, change it by 5 percentage points |
+| `f` | Open or close the effects panel |
+| `1` to `9` | With the panel open, play one of the first nine effects |
 | `q`, `Ctrl-C` | Quit |
 
 - `Enter` reads the track's files again, so an edited instrument is heard at once. What is
@@ -647,7 +697,15 @@ Space Play/Pause   s Stop   r/F −/+10s   p Restart   R Repeat
   to show them, and one with a single track is shown as that track.
 - A track file can have a `title`, and an `about` text for its details. Without a title its
   file name is used.
-- The effects panel comes with effects, in step 4.
+- The effects panel comes in step 4. It opens below the track details, as in Alternatim, with
+  the effect files at any depth in the folder that was opened, in the order of their names.
+  - In it `Enter` plays the highlighted effect, `l` goes to its details and `h` or `Esc` goes
+    back, and from the list closes the panel. The other keys do what they do elsewhere.
+  - A light beside an effect goes on for a moment when it is triggered. The status line says
+    when one was skipped.
+  - An effect sounds at once, as it was when the panel was opened. Closing and opening the
+    panel reads the files again.
+  - Its Level belongs to the session, like that of a track, and counts from the next time.
 
 ## 6. Recordings
 
