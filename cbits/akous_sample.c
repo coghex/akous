@@ -86,11 +86,11 @@ static double wrap(double position, size_t length, size_t period)
 
 static double ratio(Transposition by)
 {
-    return exp2(by.semitones / 12.0 + by.cents / 1200.0);
+    /* Added up first, so that those that make whole octaves together give exactly that. */
+    return exp2((100.0 * by.semitones + by.cents) / 1200.0);
 }
 
-/* Beyond any age that could be reached, but small enough to play ten octaves
- * down without overflow. Cents can take it further, to the highest end. */
+/* Beyond any age that could be reached. */
 #define LONGEST (UINT64_C(1) << 53)
 
 static void measure(Take *take, unsigned rate, unsigned recorded_rate, size_t length)
@@ -102,14 +102,17 @@ static void measure(Take *take, unsigned rate, unsigned recorded_rate, size_t le
     take->rest = rest % recorded_rate;
 }
 
-/* The first whole frame at or after the end. Whole octaves are the only
- * transpositions with a rational ratio, and their end is exact. Any other is at
- * most one frame out, for an end below 2^51 frames. */
+/* The first whole frame at or after the end, or the highest if there is no room for that.
+ * Whole octaves are the only transpositions with a rational ratio, and their end is
+ * exact. Any other is at most one frame out, for an end below 2^51 frames. */
 static uint64_t end_of(const Take *take, Transposition by)
 {
-    if (by.semitones % 12 == 0 && by.cents == 0.0) {
-        int octaves = by.semitones / 12;
+    int octaves;
+    if (frexp(ratio(by), &octaves) == 0.5) {
+        --octaves;
         unsigned down = octaves < 0 ? -octaves : 0, up = octaves > 0 ? octaves : 0;
+        if (take->whole >= UINT64_MAX >> down)
+            return UINT64_MAX;
         uint64_t rest = (take->rest << down) + take->recorded_rate - 1;
         uint64_t frames = (take->whole << down) + rest / take->recorded_rate;
         return (frames + (UINT64_C(1) << up) - 1) >> up;

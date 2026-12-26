@@ -31,6 +31,7 @@ typedef struct {
     double left, right;
     /* Null for a sine. */
     const double *tables;
+    double footage, detune;
     Pitch pitches[KEY_COUNT];
 } Oscillator;
 
@@ -523,6 +524,8 @@ int akous_oscillator(AkousInstruments *set, size_t instrument, size_t index,
     Oscillator *oscillator = &patch->oscillators[index];
     oscillator->waveform = waveform;
     balance(level, pan, &oscillator->left, &oscillator->right);
+    oscillator->footage = footage;
+    oscillator->detune = detune;
     if (waveform != 0) {
         double **bank = waveform == 1 ? &set->saw_tables : &set->square_tables;
         if (!*bank)
@@ -954,13 +957,15 @@ static void start_lanes(Voice *voice, const Sample *sample, size_t turn, const N
 }
 
 /* The pitch of an oscillator in a note. What moves it chooses the table again, so that
- * it aliases no more than any other note there. */
+ * it aliases no more than any other note there. The cents are added up first, so that one
+ * moved by whole semitones is exactly at the pitch of another key. */
 static Pitch pitch_of(const Oscillator *oscillator, const Note *note)
 {
-    Pitch pitch = oscillator->pitches[note->key];
     if (note->cents == 0.0)
-        return pitch;
-    return pitch_at(oscillator->tables, pitch.increment * exp2(note->cents / 1200.0));
+        return oscillator->pitches[note->key];
+    double cents = 100.0 * ((double)note->key - 69.0) + (oscillator->detune + note->cents);
+    double frequency = 440.0 * exp2(cents / 1200.0 + 3.0 - log2(oscillator->footage));
+    return pitch_at(oscillator->tables, frequency / note->set->rate);
 }
 
 static void start_voice(Ensemble *ensemble, Voice *voice, const Note *note)

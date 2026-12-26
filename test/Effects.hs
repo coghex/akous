@@ -152,6 +152,39 @@ spec = do
                         pure ratio
                     (minimum moved, maximum moved) `shouldSatisfy` (\(low, high) -> low < 1 && high > 1)
 
+        -- For each seed, a variation whose first trigger moves by exactly so many semitones.
+        it "play exactly what another key does when they make whole semitones" $
+            forM_ [ (0, -1, 189.27105684233507), (0, -3, 567.81317052700524), (0, -5, 946.35528421167533), (1, 1, 380.48818874048607), (3, -7, 756.26536859661724)
+                  , (3, -11, 1188.4170077946842), (12, 5, 608.09738877265613), (12, 7, 851.33634428171865), (19, 11, 1131.1912436900791) ] $ \(seed, semitones, cents) ->
+                -- At 7040 Hz the A of key 105 is at half the rate, and those below it at the limits of the tables.
+                forM_ [(rate, wanted) | rate <- [48000, 7040], wanted <- [21, 45, 57, 69, 76, 81, 93, 104, 105, 116]] $ \(rate, wanted) -> do
+                    let patches = [bare {oscillators = [Oscillator shape 8 0 0.7 0]} | shape <- [Sine, Saw, Square]]
+                            ++ [following (sampled [0] [grit own 300]) | own <- [24000, 44100, 7040]]
+                        following patch = patch {instrumentSamples = [s {sampleKey = 69, sampleFollowsPitch = True, sampleKeys = (0, 127)} | s <- instrumentSamples patch]}
+                    forM_ patches $ \patch -> do
+                        let effect key = effectOf patch key 127 (held rate 400)
+                            run it' = fst <$> play (settings rate) {noiseSeed = seed} [it'] [at 0 1] 400
+                        moved <- run (effect (wanted - semitones)) {effectPitchVariationCents = cents}
+                        unmoved <- run (effect wanted)
+                        moved `same` unmoved
+                    -- With a detuning the last bit may differ.
+                    let detuned = bare {oscillators = [Oscillator Saw 4 (-1234.5) 0.7 0]}
+                        run it' = fst <$> play (settings rate) {noiseSeed = seed} [it'] [at 0 1] 400
+                    moved <- run (effectOf detuned (wanted - semitones) 127 (held rate 400)) {effectPitchVariationCents = cents}
+                    unmoved <- run (effectOf detuned wanted 127 (held rate 400))
+                    moved `near` unmoved
+
+        it "end a recording on the exact frame when cents and semitones make an octave" $ do
+            -- The key is 13 semitones up, and the first trigger 100 cents down.
+            let audio = grit 24000 1000
+                patch = bare {instrumentSamples = [Sample 60 True (0, 127) (0, 127) 1 [0] Nothing [audio]]}
+                effect = (effectOf patch 73 127 1000) {effectPitchVariationCents = 189.27105684233507}
+                run triggers = play (settings 48000) {noiseSeed = 0, effectVoiceCount = 1} [effect] triggers 1100
+            (alone, _) <- run [at 0 1]
+            map fst (pairs alone) `shouldBe` Vector.toList (recordingAudio audio) ++ replicate 100 0
+            snd <$> run [at 0 1, at 999 1] >>= (`shouldBe` 1)
+            snd <$> run [at 0 1, at 1000 1] >>= (`shouldBe` 0)
+
         it "leave noise, formants and the filter as they are" $ do
             let vowels = [Formant 420 4 2, Formant 2300 8 0.7]
                 filtered = Just (LadderFilter 900 0.4 (Envelope 2 20 0.4 10) 2 1)

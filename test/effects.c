@@ -1,3 +1,4 @@
+#include "akous_sample.h"
 #include "orchestra.h"
 
 #include <math.h>
@@ -292,6 +293,60 @@ static void check_longest(void)
     free(audio);
 }
 
+/* Semitones and cents that make whole octaves together, in every way there is. */
+static void check_octaves(void)
+{
+    static const struct {
+        unsigned rate, recorded;
+        size_t length;
+    } takes[] = {{48000, 24000, 1000}, {48000, 44100, 1001}, {44100, 96000, 7777}, {UINT32_MAX, 1, 2097151},
+                 /* This ends a four-billionth of a frame after a whole one. */
+                 {4290559666, 4294967291, 4200812}};
+    size_t tried = 0;
+    float *audio = obtain(4200812 * sizeof(float));
+    double *kernel = akous_kernel_create();
+    if (!kernel)
+        abort();
+    for (size_t i = 0; i < sizeof(takes) / sizeof(*takes); ++i) {
+        Take take;
+        if (!akous_take_prepare(&take, kernel, takes[i].rate, takes[i].recorded, audio, takes[i].length,
+                                (Loop){0}, (Transposition){127, 1200}))
+            abort();
+        for (int semitones = -127; semitones <= 127; ++semitones) {
+            for (int octaves = -11; octaves <= 11; ++octaves) {
+                int cents = 1200 * octaves - 100 * semitones;
+                if (cents < -1200 || cents > 1200)
+                    continue;
+                ++tried;
+                Playback playback = akous_play(&take, (Transposition){semitones, cents});
+                double speed = ldexp((double)takes[i].recorded / takes[i].rate, octaves);
+                while (speed >= 2.0)
+                    speed /= 2.0;
+                EXPECT(playback.increment == speed, "%d semitones and %d cents read at %.17g, not %.17g",
+                       semitones, cents, playback.increment, speed);
+                /* The whole frames and the rest apart, since together they have no room
+                 * beside eleven octaves. */
+                uint64_t down = octaves < 0 ? UINT64_C(1) << -octaves : 1, up = octaves > 0 ? UINT64_C(1) << octaves : 1;
+                uint64_t all = (uint64_t)takes[i].length * takes[i].rate, over = takes[i].recorded;
+                uint64_t end = (all / over * down + (all % over * down + over - 1) / over + up - 1) / up;
+                EXPECT(playback.end == end, "%d semitones and %d cents end at %llu, not %llu", semitones,
+                       cents, (unsigned long long)playback.end, (unsigned long long)end);
+            }
+        }
+        akous_take_release(&take);
+    }
+    EXPECT(tried > 1000, "only %zu were tried", tried);
+    /* One second more, and eleven octaves down there is no room for its end. */
+    Take take;
+    if (!akous_take_prepare(&take, kernel, UINT32_MAX, 1, audio, 2097152, (Loop){0}, (Transposition){0, 0}))
+        abort();
+    EXPECT(akous_play(&take, (Transposition){-127, -500}).end == UINT64_MAX, "the longest ends too soon");
+    EXPECT(akous_play(&take, (Transposition){-120, 0}).end == UINT64_C(1) << 63, "ten octaves down are not exact");
+    akous_take_release(&take);
+    free(kernel);
+    free(audio);
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -301,6 +356,7 @@ static const struct {
     {"are prepared, played and freed while others go on", check_freed},
     {"stay as they were prepared, so that two can play them", check_shared_effect},
     {"play a recording that lasts longer than can be counted", check_longest},
+    {"read and end a recording exactly wherever semitones and cents make whole octaves", check_octaves},
 };
 
 const char *test_effect_name(size_t index)
