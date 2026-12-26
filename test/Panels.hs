@@ -1,0 +1,504 @@
+-- | What the player decides about the effects panel, on the stand-in of "Players".
+module Panels (spec) where
+
+import Akous.LoadError (loadError)
+import Control.Monad
+import Data.IORef
+import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
+import Player
+import Players hiding (spec)
+import Test.Hspec hiding (before)
+import TrackList (Entry (..), Listed (..))
+
+pathOf :: String -> FilePath
+pathOf title = "music/effects/" ++ title ++ ".toml"
+
+listed :: String -> Listed
+listed title = Listed title (pathOf title) Nothing
+
+found :: Stage -> Int -> [String] -> IO ()
+found stage number titles = happens stage (Found number (map listed titles, []))
+
+works :: Stage -> Int -> String -> Int -> IO ()
+works stage number title effect = happens stage (Tried number (pathOf title) (Version Nothing effect))
+
+breaks :: Stage -> Int -> String -> String -> IO ()
+breaks stage number title problem = happens stage (Tried number (pathOf title) (Broken problem))
+
+sound :: String -> Int -> Int -> Action Int Int Int
+sound title level' effect = Ask (Sound (pathOf title) title level' effect)
+
+-- What there is to see: each effect with its light, and the details of the highlighted one.
+shows' :: Stage -> [(String, Light)] -> Expectation
+shows' stage expected = do
+    state <- readIORef (now stage)
+    [(listedName effect, lit (listedPath effect) state) | effects' <- maybe [] pure (effects state), effect <- effects'] `shouldBe` expected
+
+detailsAre :: Stage -> [(Field, String)] -> Expectation
+detailsAre stage expected = details . effectView <$> readIORef (now stage) `shouldReturn` expected
+
+using :: Stage -> Maybe Panel -> Expectation
+using stage expected = panel <$> readIORef (now stage) `shouldReturn` expected
+
+-- The effects that the player holds, wherever a version can be.
+held :: Stage -> [Int] -> Expectation
+held stage expected = (\state -> [effect | Version _ effect <- Map.elems (versions state)]) <$> readIORef (now stage) `shouldReturn` expected
+
+onRow :: Stage -> Int -> Expectation
+onRow stage expected = effectRow <$> readIORef (now stage) `shouldReturn` expected
+
+-- The panel is open on three effects, which are ready as 1, 2 and 3.
+opening :: Stage -> IO ()
+opening stage = do
+    press stage [EffectsKey]
+    found stage 1 three
+    zipWithM_ (works stage 1) three [1 ..]
+    writeIORef (actions stage) []
+
+three :: [String]
+three = ["Buzz", "Strike", "Tick"]
+
+withPanel :: (Stage -> IO a) -> IO a
+withPanel action = withA $ \stage -> opening stage >> action stage
+
+forward :: Stage -> Int -> IO ()
+forward stage ms = modifyIORef' (time stage) (+ fromIntegral ms * 1000000)
+
+spec :: Spec
+spec = do
+    describe "opening and closing" $ do
+        it "goes to the list, and back to the pane that was in use" $ forM_ [Tracks, Details] $ \before -> forM_ [[EffectsKey], [Back], [Browse], [Open, EffectsKey], [Open, Back, Back], [Open, Browse, Browse]] $ \keys -> onStage abc $ \stage -> do
+            press stage (Down : [Open | before == Details])
+            press stage [Down | before == Details]
+            was <- readIORef (now stage)
+            opening stage
+            using stage (Just InList)
+            press stage keys
+            using stage Nothing
+            is <- readIORef (now stage)
+            is {effects = effects was, versions = versions was, searches = searches was, effectReading = effectReading was} `shouldBe` was
+            -- The keys belong to that pane again.
+            press stage [Up]
+            (\state -> (row state, highlighted (trackView state))) <$> readIORef (now stage) `shouldReturn` (if before == Tracks then (0, Title) else (1, Title))
+
+        it "leaves the track details at the place that was read, with fewer lines to be seen" $ onStage [Track (Listed "Wall" "music/w.toml" (Just (unlines (replicate 40 "A line."))))] $ \stage -> do
+            press stage (Open : replicate 14 Down)
+            let reads' lines' line = (\view -> (room view, highlighted view, readFrom view)) . trackView <$> readIORef (now stage) `shouldReturn` ((44, lines'), About, line)
+            reads' 17 11
+            press stage [EffectsKey] >> reads' 8 11
+            press stage [EffectsKey] >> reads' 17 11
+
+        it "looks for effects each time, with a new number" $ onStage abc $ \stage -> do
+            press stage (concat (replicate 3 [EffectsKey, EffectsKey]) ++ [EffectsKey, Back, EffectsKey])
+            did stage (map Search [1 .. 5])
+
+    describe "each key" $ do
+        -- In all that the music can do, with the second effect highlighted.
+        let panelKeys = [Down, Up, Open, Back, Browse, Enter, EffectsKey, Quieter, Louder, Repeat] ++ [One .. Nine]
+        it "is in the tables of this test" $ [key | key <- [minBound ..], key `notElem` (map fst musicKeys ++ panelKeys)] `shouldBe` []
+        forM_ [Tracks, Details] $ \behind -> forM_ [InList, InDetails] $ \part -> forM_ (zip [0 ..] situations) $ \(index, (name, prepare, withCurrent)) ->
+            it ("does what it should " ++ show part ++ " over " ++ show behind ++ ", " ++ name) $
+                forM_ (map (fmap (!! index)) musicKeys ++ map (, []) panelKeys) $ \(key, music) ->
+                    (if withCurrent then withA else onStage abc . (\act stage -> press stage [Down] >> act stage)) $ \stage -> do
+                        press stage [Open]
+                        () <- prepare stage
+                        when (behind == Tracks) (press stage [Browse])
+                        opening stage
+                        press stage (Down : [Open | part == InDetails])
+                        before <- readIORef (now stage)
+                        press stage [key]
+                        done <- reverse <$> readIORef (actions stage)
+                        let effect = lookup key ([(Enter, sound "Strike" 100 2)] ++ [(One, sound "Buzz" 100 1), (Two, sound "Strike" 100 2), (Three, sound "Tick" 100 3)])
+                            -- Down does not leave the first detail, which the last keys were about.
+                            inDetails = part == InDetails
+                        (key, filter (/= LookAgain) done) `shouldBe` (key, music ++ maybe [] pure effect)
+                        state <- readIORef (now stage)
+                        (key, panel state, effectRow state, highlighted (effectView state)) `shouldBe` case key of
+                            Down | inDetails -> (key, Just InDetails, 1, File)
+                                 | otherwise -> (key, Just InList, 2, Level)
+                            Up | not inDetails -> (key, Just InList, 0, Level)
+                            Open -> (key, Just InDetails, 1, Level)
+                            EffectsKey -> (key, Nothing, 1, Level)
+                            _ | key `elem` [Back, Browse] -> (key, if inDetails then Just InList else Nothing, 1, Level)
+                            _ -> (key, Just part, 1, Level)
+                        effectLevels state `shouldBe` Map.fromList [(pathOf "Strike", 95) | key == Quieter, inDetails] <> Map.fromList [(pathOf "Strike", 100) | key == Louder, inDetails]
+                        -- Nothing behind the panel moves.
+                        (key, pane state, row state, levels state, highlighted (trackView state), listedName <$> inspected state)
+                            `shouldBe` (key, behind, 1, Map.empty, Title, Just "B")
+                        repeating state `shouldBe` (key == Repeat)
+                        (key, loading state) `shouldBe` (key, if key `notElem` [Space, StopKey, Restart] then loading before
+                            else if loading before == Wanted then Unwanted Nothing
+                            else if not (null music) && not withCurrent then Wanted else Idle)
+
+        it "for playing gives up what is loaded first, and then plays the highlighted track, with the panel in use" $
+            forM_ [Space, Restart] $ \key -> forM_ [InList, InDetails] $ \part -> forM_ [Tracks, Details] $ \behind -> onStage abc $ \stage -> do
+                press stage (Down : [Open | behind == Details])
+                opening stage
+                press stage [Open | part == InDetails]
+                let same = (\state -> (panel state, pane state, row state)) <$> readIORef (now stage) `shouldReturn` (Just part, behind, 1)
+                    loads' = says stage "Loading B…" >> same
+                press stage [key] >> did stage [Load "music/B.toml"] >> loads'
+                -- Its details are to be seen above the panel.
+                fmap listedName . inspected <$> readIORef (now stage) `shouldReturn` Just "B"
+                press stage [key] >> did stage [] >> says stage "Stopped" >> same
+                press stage [key] >> did stage [] >> loads'
+                1 <- ready stage "B" 60
+                did stage [Load "music/B.toml"]
+                2 <- ready stage "B" 60
+                did stage [playing 2 "B"] >> says stage "Playing · B" >> same
+
+        it "for playing does nothing over a heading" $ forM_ [Space, Restart] $ \key -> onStage [Heading "H" "music/h" [Listed "One" "music/h/1.toml" Nothing]] $ \stage -> do
+            opening stage
+            press stage [key]
+            did stage []
+
+        it "does nothing but close the panel and act on the music where there are no effects" $ forM_ [Nothing, Just []] $ \none ->
+            forM_ [key | key <- [minBound ..], key `notElem` map fst musicKeys] $ \key -> withA $ \stage -> do
+                press stage [EffectsKey]
+                forM_ none (found stage 1)
+                writeIORef (actions stage) []
+                before <- readIORef (now stage)
+                press stage [key]
+                did stage []
+                state <- readIORef (now stage)
+                (key, state {repeating = False}) `shouldBe` (key, if key `elem` [Back, Browse, EffectsKey] then before {panel = Nothing} else before)
+                detailsAre stage []
+
+    describe "the list" $ do
+        it "is empty before the effects are found, and then has them all, whatever becomes of them" $ onStage abc $ \stage -> do
+            press stage [EffectsKey]
+            effects <$> readIORef (now stage) `shouldReturn` Nothing
+            found stage 1 three
+            shows' stage [(name, NotReady) | name <- three]
+            works stage 1 "Buzz" 1
+            breaks stage 1 "Strike" "strike.toml: key: is required"
+            shows' stage [("Buzz", Usable), ("Strike", Faulty), ("Tick", NotReady)]
+            says stage "Stopped"
+        it "stops at both ends" $ withPanel $ \stage -> do
+            press stage [Up] >> onRow stage 0
+            press stage [Down, Down] >> onRow stage 2
+            press stage [Down] >> onRow stage 2
+        it "gives the first nine a number, whichever is highlighted" $ forM_ [1, 8, 9, 10, 12] $ \count -> withA $ \stage -> do
+            let names = [['E', letter] | letter <- take count ['a' ..]]
+            press stage [EffectsKey]
+            found stage 1 names
+            zipWithM_ (works stage 1) names [1 ..]
+            forM_ [[], [Down], replicate 20 Down] $ \keys -> do
+                press stage keys
+                writeIORef (actions stage) []
+                forM_ (zip [One .. Nine] [1 ..]) $ \(key, number) -> do
+                    press stage [key]
+                    did stage [sound name 100 number | name <- take 1 (drop (number - 1) names)]
+            -- The others are played by Enter.
+            onRow stage (count - 1)
+            press stage [Enter] >> did stage [sound (last names) 100 count]
+        it "shows what was wrong while the effects were looked for" $ withA $ \stage -> do
+            press stage [EffectsKey]
+            let bad file = loadError file "is bad"
+            happens stage (Found 1 ([listed "Buzz"], [bad "a.toml"]))
+            says stage "a.toml: is bad"
+            shows' stage [("Buzz", NotReady)]
+            press stage [EffectsKey, EffectsKey]
+            happens stage (Found 2 ([], [bad "a.toml", bad "b.toml", bad "c.toml"]))
+            says stage "a.toml: is bad (and 2 more)"
+
+    describe "playing an effect" $ do
+        let ways = [([], Enter), ([Open], Enter), ([], One), ([Open], One)]
+        it "that is not ready does nothing but say so" $ forM_ ways $ \(keys, key) -> withA $ \stage -> do
+            press stage [EffectsKey]
+            found stage 1 three
+            press stage keys
+            writeIORef (actions stage) []
+            before <- readIORef (now stage)
+            press stage [key]
+            did stage []
+            says stage "Buzz was not ready yet"
+            (\state -> state {notice = notice before}) <$> readIORef (now stage) `shouldReturn` before
+            -- It does not play later by itself.
+            works stage 1 "Buzz" 1 >> tick stage >> did stage []
+            press stage [key] >> did stage [sound "Buzz" 100 1]
+            says stage "Playing · A"
+        it "that has an error shows it, and what is playing goes on" $ forM_ ways $ \(keys, key) -> withA $ \stage -> do
+            press stage [EffectsKey]
+            found stage 1 three >> breaks stage 1 "Buzz" "music/effects/Buzz.toml: key: is required"
+            says stage "Playing · A"
+            press stage keys
+            writeIORef (actions stage) []
+            press stage [key]
+            did stage []
+            says stage "music/effects/Buzz.toml: key: is required"
+            detailsAre stage [(Error, "music/effects/Buzz.toml: key: is required")]
+            shows' stage [("Buzz", Faulty), ("Strike", NotReady), ("Tick", NotReady)]
+        it "that is refused says so, and changes nothing" $ forM_ ways $ \(keys, key) -> withPanel $ \stage -> do
+            press stage keys
+            writeIORef (places stage) [False]
+            before <- readIORef (now stage)
+            press stage [key]
+            did stage [sound "Buzz" 100 1]
+            says stage (queueFull "Playing Buzz")
+            (\state -> state {notice = notice before}) <$> readIORef (now stage) `shouldReturn` before
+            tick stage >> tick stage >> did stage []
+        it "gives its notices by the rules of the others" $ withPanel $ \stage -> do
+            let refuse = writeIORef (places stage) [False] >> press stage [Enter]
+            -- Keys that are not about playing leave it, and any that is removes it.
+            refuse
+            press stage [Down, Up, Open, Down, Up, Quieter, Louder, Back, Repeat, Repeat, Rewind, EffectsKey, EffectsKey]
+            says stage (queueFull "Playing Buzz")
+            forM_ [Space, StopKey, Restart, Enter, One] $ \key -> do
+                refuse
+                notice <$> readIORef (now stage) `shouldReturn` Just (Problem (queueFull "Playing Buzz"))
+                press stage [key]
+                notice <$> readIORef (now stage) `shouldReturn` Nothing
+            -- A track that is being loaded is still said to be.
+            press stage [EffectsKey, Enter, EffectsKey, Enter, Two]
+            says stage "Loading B…"
+            2 <- ready stage "B" 60
+            says stage "Playing · B"
+
+    describe "effects that are skipped" $ do
+        let skipped = "An effect was skipped, because too many sound at once"
+            more stage count = modifyIORef' (skips stage) (+ count)
+        it "are noticed at the look that counts more of them, and at no other" $ withPanel $ \stage -> do
+            press stage [Enter] >> tick stage
+            says stage "Playing · A"
+            more stage 1 >> says stage "Playing · A"
+            tick stage >> says stage skipped
+            tick stage >> says stage skipped
+            press stage [StopKey] >> tick stage
+            says stage "Stopped · A"
+            more stage 3 >> tick stage >> says stage skipped
+            press stage [One] >> tick stage >> says stage "Stopped · A"
+        it "are noticed by the look after a request too, and with the panel closed" $ withPanel $ \stage -> do
+            press stage [Enter, EffectsKey]
+            more stage 1
+            press stage [Forward] >> says stage skipped
+        it "are no news if the count goes back" $ withPanel $ \stage -> do
+            more stage 5 >> tick stage >> press stage [StopKey]
+            writeIORef (skips stage) 0 >> tick stage >> says stage "Stopped · A"
+
+    describe "the light" $ do
+        let lightsAre stage expected = map snd . (\state -> [(effect, lit (listedPath effect) state) | effects' <- maybe [] pure (effects state), effect <- effects']) <$> readIORef (now stage) `shouldReturn` expected
+        it "is on for 180 ms after a trigger that was accepted" $ withPanel $ \stage -> do
+            -- The look before was some time ago.
+            forward stage 60
+            press stage [Enter] >> lightsAre stage [On, Usable, Usable]
+            forward stage 100 >> tick stage >> lightsAre stage [On, Usable, Usable]
+            modifyIORef' (time stage) (+ 79999999) >> tick stage >> lightsAre stage [On, Usable, Usable]
+            modifyIORef' (time stage) (+ 1) >> tick stage >> lightsAre stage [Usable, Usable, Usable]
+            lights <$> readIORef (now stage) `shouldReturn` Map.empty
+            press stage [Enter] >> lightsAre stage [On, Usable, Usable]
+            forward stage 5000 >> tick stage >> lightsAre stage [Usable, Usable, Usable]
+        it "is on for as long after the last of two" $ withPanel $ \stage -> do
+            press stage [Two]
+            forward stage 100 >> press stage [Two]
+            forward stage 100 >> tick stage >> lightsAre stage [Usable, On, Usable]
+            forward stage 79 >> tick stage >> lightsAre stage [Usable, On, Usable]
+            forward stage 1 >> tick stage >> lightsAre stage [Usable, Usable, Usable]
+        it "is each effect's own, and goes off with the panel closed too" $ withPanel $ \stage -> do
+            press stage [One]
+            forward stage 100 >> press stage [Three]
+            lightsAre stage [On, Usable, On]
+            press stage [EffectsKey]
+            forward stage 100 >> tick stage >> lightsAre stage [Usable, Usable, On]
+            forward stage 100 >> tick stage >> lightsAre stage [Usable, Usable, Usable]
+        it "stays off for a trigger that was refused, and leaves one that is on as it was" $ withPanel $ \stage -> do
+            press stage [Two]
+            forward stage 100
+            writeIORef (places stage) [False, False]
+            press stage [One, Two]
+            lightsAre stage [Usable, On, Usable]
+            forward stage 80 >> tick stage >> lightsAre stage [Usable, Usable, Usable]
+
+    describe "the details" $ do
+        it "are the level, the limit if there is one, and the file, or else what is wrong" $ onStage abc $ \stage -> do
+            press stage [EffectsKey] >> detailsAre stage []
+            found stage 1 three
+            detailsAre stage [(Level, "100%"), (File, "effects/Buzz.toml")]
+            happens stage (Tried 1 (pathOf "Buzz") (Version (Just 3) 1))
+            detailsAre stage [(Level, "100%"), (Limit, "3"), (File, "effects/Buzz.toml")]
+            works stage 1 "Buzz" 1
+            detailsAre stage [(Level, "100%"), (File, "effects/Buzz.toml")]
+            breaks stage 1 "Strike" "no good"
+            press stage [Down] >> detailsAre stage [(Error, "no good")]
+            highlighted . effectView <$> readIORef (now stage) `shouldReturn` Error
+            press stage [Open, Down, Up, Quieter] >> detailsAre stage [(Error, "no good")]
+            effectLevels <$> readIORef (now stage) `shouldReturn` Map.empty
+        it "begin at the first one for each effect" $ withPanel $ \stage -> do
+            let at' expected = highlighted . effectView <$> readIORef (now stage) `shouldReturn` expected
+            press stage [Open, Down] >> at' File
+            press stage [Back] >> at' File
+            press stage [Open] >> at' Level
+            press stage [Down, Back, Down] >> at' Level
+        it "can be read to their end when one is taller than the pane" $ onStage abc $ \stage -> do
+            press stage [EffectsKey]
+            found stage 1 three >> breaks stage 1 "Buzz" (unwords ["part-" ++ show n | n <- [1 .. 40 :: Int]])
+            press stage [Open]
+            let at' expected = readFrom . effectView <$> readIORef (now stage) `shouldReturn` expected
+                lines' = (\state -> let view = effectView state in length (concat [detailLines (fst (room view)) name text | (name, text) <- details view]) - snd (room view)) <$> readIORef (now stage)
+            -- 80 by 24 leaves 9 rows for the panel, 7 of them within its frame.
+            room . effectView <$> readIORef (now stage) `shouldReturn` (21, 7)
+            hidden <- lines'
+            hidden `shouldSatisfy` (> 5)
+            forM_ ([1 .. hidden] ++ [hidden, hidden]) $ \expected -> press stage [Down] >> at' expected
+            forM_ ([hidden - 1, hidden - 2 .. 0] ++ [0]) $ \expected -> press stage [Up] >> at' expected
+            -- A larger terminal shows more of it.
+            press stage (replicate 100 Down)
+            happens stage (Resized (80, 60))
+            room . effectView <$> readIORef (now stage) `shouldReturn` (21, 8)
+            at' (hidden - 1)
+
+    describe "a level" $ do
+        it "goes from 0 to 100 percent in steps of 5, and counts from the next time" $ withPanel $ \stage -> do
+            press stage [Down, Open, Louder, Enter] >> did stage [sound "Strike" 100 2]
+            press stage [Quieter] >> did stage []
+            press stage [Enter, Two, One] >> did stage [sound "Strike" 95 2, sound "Strike" 95 2, sound "Buzz" 100 1]
+            detailsAre stage [(Level, "95%"), (File, "effects/Strike.toml")]
+            press stage (replicate 25 Quieter ++ [Enter]) >> did stage [sound "Strike" 0 2]
+            detailsAre stage [(Level, "0%"), (File, "effects/Strike.toml")]
+            press stage [Louder, Enter] >> did stage [sound "Strike" 5 2]
+            press stage (replicate 25 Louder ++ [Enter]) >> did stage [sound "Strike" 100 2]
+        it "changes only where it is highlighted, and never that of the track behind the panel" $ withA $ \stage -> do
+            press stage [Down]
+            highlighted . trackView <$> readIORef (now stage) `shouldReturn` Level
+            opening stage
+            press stage [Quieter, Open, Down, Quieter, Louder, Back, Quieter]
+            state <- readIORef (now stage)
+            (levels state, effectLevels state) `shouldBe` (Map.empty, Map.empty)
+        it "stays with the path of its effect, also while that is away" $ withPanel $ \stage -> do
+            press stage [Down, Open, Quieter, Quieter, EffectsKey, EffectsKey]
+            found stage 2 ["Ash", "Buzz", "Strike"]
+            zipWithM_ (works stage 2) ["Ash", "Buzz", "Strike"] [4 ..]
+            writeIORef (actions stage) []
+            press stage [One, Two, Three] >> did stage [sound "Ash" 100 4, sound "Buzz" 100 5, sound "Strike" 90 6]
+            press stage [EffectsKey, EffectsKey]
+            found stage 3 ["Ash"]
+            press stage [EffectsKey, EffectsKey]
+            found stage 4 ["Strike"] >> works stage 4 "Strike" 7
+            writeIORef (actions stage) []
+            press stage [One] >> did stage [sound "Strike" 90 7]
+
+    describe "opening the panel again" $ do
+        it "plays each earlier version until the new one is ready" $ withPanel $ \stage -> do
+            press stage [EffectsKey, EffectsKey] >> did stage [Search 2]
+            let plays = press stage [One, Two, Three]
+            shows' stage [(name, Usable) | name <- three]
+            plays >> did stage [sound "Buzz" 100 1, sound "Strike" 100 2, sound "Tick" 100 3]
+            -- Buzz is gone, Strike is edited, Tick is broken now, and Vent is new.
+            found stage 2 ["Strike", "Tick", "Vent"]
+            held stage [2, 3]
+            forward stage 1000 >> tick stage
+            shows' stage [("Strike", Usable), ("Tick", Usable), ("Vent", NotReady)]
+            plays >> did stage [sound "Strike" 100 2, sound "Tick" 100 3]
+            says stage "Vent was not ready yet"
+            works stage 2 "Strike" 12
+            plays >> did stage [sound "Strike" 100 12, sound "Tick" 100 3]
+            breaks stage 2 "Tick" "tick.toml: is broken"
+            press stage [One, Two] >> did stage [sound "Strike" 100 12]
+            says stage "tick.toml: is broken"
+            works stage 2 "Vent" 14
+            plays >> did stage [sound "Strike" 100 12, sound "Vent" 100 14]
+            held stage [12, 14]
+            -- And one that is right again.
+            press stage [EffectsKey, EffectsKey] >> found stage 3 ["Strike", "Tick", "Vent"]
+            works stage 3 "Tick" 23
+            writeIORef (actions stage) []
+            press stage [Two] >> did stage [sound "Tick" 100 23]
+        it "leaves the highlighted effect highlighted if it is still there" $ forM_ [InList, InDetails] $ \part -> withPanel $ \stage -> do
+            press stage [Down, EffectsKey, EffectsKey]
+            onRow stage 1
+            press stage (if part == InDetails then [Open, Down] else [])
+            found stage 2 ["Ash", "Buzz", "Mast", "Strike"]
+            onRow stage 3
+            using stage (Just part)
+            highlighted . effectView <$> readIORef (now stage) `shouldReturn` (if part == InDetails then File else Level)
+            -- If it is gone, another is, and its details are not in use.
+            press stage [EffectsKey, EffectsKey]
+            press stage (if part == InDetails then [Open, Down] else [])
+            found stage 3 ["Ash", "Buzz"]
+            onRow stage 1
+            using stage (Just InList)
+            highlighted . effectView <$> readIORef (now stage) `shouldReturn` Level
+            press stage [EffectsKey, EffectsKey]
+            found stage 4 [] >> onRow stage 0 >> detailsAre stage []
+            press stage [Down, Up, Open, Enter, One] >> using stage (Just InList)
+        it "counts only what the last search gives, whichever ends first" $ forM_ [True, False] $ \closed -> onStage abc $ \stage -> do
+            press stage [EffectsKey]
+            found stage 1 three
+            works stage 1 "Buzz" 1
+            press stage [EffectsKey, EffectsKey]
+            -- What the first search has given is an earlier version. The rest of it comes too late.
+            shows' stage [("Buzz", Usable), ("Strike", NotReady), ("Tick", NotReady)]
+            works stage 1 "Strike" 2
+            shows' stage [("Buzz", Usable), ("Strike", NotReady), ("Tick", NotReady)]
+            found stage 2 ["Buzz", "Strike", "Vent"]
+            works stage 2 "Buzz" 11 >> breaks stage 2 "Strike" "new error" >> works stage 2 "Vent" 13
+            when closed (press stage [EffectsKey])
+            writeIORef (actions stage) []
+            before <- readIORef (now stage)
+            found stage 1 three
+            happens stage (Found 1 ([], [loadError "a" "is bad"]))
+            works stage 1 "Buzz" 1 >> breaks stage 1 "Buzz" "old error" >> works stage 1 "Strike" 2 >> works stage 1 "Tick" 3
+            readIORef (now stage) `shouldReturn` before
+            unless closed $ do
+                press stage [One, Two, Three] >> did stage [sound "Buzz" 100 11, sound "Vent" 100 13]
+                detailsAre stage [(Level, "100%"), (File, "effects/Buzz.toml")]
+        it "has what was loaded while it was closed" $ onStage abc $ \stage -> do
+            press stage [EffectsKey, EffectsKey]
+            found stage 1 three >> works stage 1 "Buzz" 1
+            using stage Nothing
+            press stage [One] >> did stage [Search 1]
+            press stage [EffectsKey, One] >> did stage [Search 2, sound "Buzz" 100 1]
+
+    it "lets the player be left while effects are looked for and loaded" $ forM_ [0 .. 2 :: Int] $ \far -> withA $ \stage -> do
+        press stage [EffectsKey]
+        when (far > 0) (found stage 1 three)
+        when (far > 1) (works stage 1 "Buzz" 1)
+        press stage [Leave] >> did stage [Search 1, Quit]
+
+    it "never shows, holds or plays what is not there, in any order of things" $ do
+        played' <- forM [1 .. 4000] $ \seed -> onStage abc $ \stage -> do
+            dice <- newIORef (seed * 7919 :: Int)
+            let roll sides = do
+                    modifyIORef' dice (\n -> (n * 1103515245 + 12345) `mod` 2147483648)
+                    (\n -> n `div` 65536 `mod` sides) <$> readIORef dice
+                titles = [[letter] | letter <- "abcdefghijkl"]
+            -- Of the last search: what it found, and what came of each.
+            truth <- newIORef (0 :: Int, Nothing :: Maybe [String], Map.empty :: Map.Map String (Version Int))
+            replicateM_ 120 $ do
+                last' <- searches <$> readIORef (now stage)
+                chance <- roll 10
+                number <- (\late -> if late == 0 then max 0 (last' - 1) else last') <$> roll 4
+                case chance of
+                    0 -> do
+                        names <- filterM (const ((< 2) <$> roll 3)) titles
+                        when (last' > 0) $ do
+                            found stage number names
+                            when (number == last') $ modifyIORef' truth (\(_, _, old) -> (number, Just names, Map.filterWithKey (\name _ -> name `elem` names) old))
+                    n | n < 4 -> do
+                        (known', names, _) <- readIORef truth
+                        forM_ (if known' == last' then names else Nothing) $ \there -> unless (null there) $ do
+                            name <- (there !!) <$> roll (length there)
+                            version <- (\good -> if good == 0 then Broken (name ++ " is broken") else Version Nothing (seed * 1000 + good)) <$> roll 5
+                            happens stage (Tried number (pathOf name) version)
+                            when (number == last') $ modifyIORef' truth (\(a, b, old) -> (a, b, Map.insert name version old))
+                    4 -> forward stage 70 >> tick stage
+                    5 -> roll 60 >>= \width -> roll 30 >>= \height -> happens stage (Resized (width, height))
+                    n | n < 8 -> roll 6 >>= \key -> press stage [[EffectsKey, Open, Enter, One, Two, Three] !! key]
+                    _ -> roll (fromEnum (maxBound :: Key) + 1) >>= \key -> press stage [toEnum key]
+                state <- readIORef (now stage)
+                (_, names, versions') <- readIORef truth
+                done <- readIORef (actions stage)
+                writeIORef (actions stage) []
+                forM_ [(title, effect) | Ask (Sound _ title _ effect) <- done] $ \(title, effect) ->
+                    (seed, Map.lookup title versions') `shouldBe` (seed, Just (Version Nothing effect))
+                (seed, versions state) `shouldBe` (seed, Map.mapKeys pathOf versions')
+                (seed, map listedName <$> effects state) `shouldBe` (seed, names)
+                let count = maybe 0 length names
+                (seed, effectRow state) `shouldSatisfy` (\(_, at') -> at' >= 0 && at' <= max 0 (count - 1))
+                when (panel state == Just InDetails) $ (seed, count) `shouldSatisfy` ((> 0) . snd)
+                (seed, null (details (effectView state))) `shouldBe` (seed, count == 0)
+                unless (count == 0) $ (seed, isJust (lookup (highlighted (effectView state)) (details (effectView state)))) `shouldBe` (seed, True)
+            history <- readIORef (log' stage)
+            pure (length [() | Right (Ask Sound {}) <- history])
+        sum played' `shouldSatisfy` (> 4000)
