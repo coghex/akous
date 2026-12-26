@@ -679,7 +679,7 @@ Playing · First wall  ·  Repeat off
 0:42   ██████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   −1:24
 ↑↓/j/k Move   ←/h Back   →/l Open   Esc Tracks   Enter Toggle/Play
 Space Play/Pause   s Stop   r/F −/+10s   p Restart   R Repeat
-−/+ Level   q Quit
+−/+ Level   f Effects   q Quit
 ```
 
 | Key | Action |
@@ -712,14 +712,29 @@ Space Play/Pause   s Stop   r/F −/+10s   p Restart   R Repeat
   to show them, and one with a single track is shown as that track.
 - A track file can have a `title`, and an `about` text for its details. Without a title its
   file name is used.
-- The effects panel comes in step 4. It opens below the track details, as in Alternatim, with
-  the effect files at any depth in the folder that was opened, in the order of their names.
+- The effects panel opens below the track details, as in Alternatim, with the effect files at any
+  depth in the folder that was opened, in the order of their names.
   - In it `Enter` plays the highlighted effect, `l` goes to its details and `h` or `Esc` goes
     back, and from the list closes the panel. The other keys do what they do elsewhere.
-  - A light beside an effect goes on for a moment when it is triggered. The status line says
-    when one was skipped.
-  - An effect sounds at once, as it was when the panel was opened. Closing and opening the
-    panel reads the files again.
+  - The panel has half of the rows there, but at most 10. When a notice or a problem needs more
+    lines, the track details give up theirs first, down to 5, and then the panel does. Where
+    there are not 5 for each, the panel takes the place of the track details.
+  - The sign beside an effect is `●` for 180 ms after it was triggered, `○` when it is ready, `·`
+    until it is loaded, and `!` if it has an error, which its details show.
+  - The status line says when one was refused or skipped, and that one was not ready yet. It
+    tells one thing, in this order: what a key or the music gave last, then the track that is
+    being loaded, then what the last search of the folder could not read, then the state. A key
+    that plays, pauses or stops takes away the first or the third, whichever is shown. So what a
+    search could not read waits, and is never lost before it was told. It also goes when a later
+    search can read all, and a notice about an effect goes when it is not true any more.
+  - Opening the panel reads all effects again, in the background. Until one is ready its earlier
+    version plays. If the panel is opened again meanwhile, only what the last search finds counts.
+  - Until then it also has its earlier title, so the list always says what plays. The rows are in
+    the order of the titles that they show, and the numbers go with the rows. The highlighted
+    effect stays highlighted wherever its row goes.
+  - An effect whose files say what they said before goes on as it was, with its limit, its last
+    instrument and its takes. One that has changed begins anew. If one was broken or away, or was
+    changed back, it goes on if it still sounds. Nothing else is held of what is not in the list.
   - Its Level belongs to the session, like that of a track, and counts from the next time.
 
 ## 6. Recordings
